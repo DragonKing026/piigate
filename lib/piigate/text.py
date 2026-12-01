@@ -58,10 +58,15 @@ def _skip_pseudonyms(fragments: list[Fragment], text: str) -> list[Fragment]:
     return [f for f in fragments if not any(s <= f.start and f.end <= k for s, k in taken)]
 
 
+BIRTH_CELL_RE = re.compile(rf"(?:{rules.BIRTH_MARKER_RE.pattern})|\bur\b")  # the marker of rules, also a bare `ur` label
+CELL_SEPARATORS_RE = re.compile(r"[|\t]")
+
+
 def _drop_numeric_cells(text: str, fragments: list[Fragment]) -> list[Fragment]:
     """NER takes a whole-number cell of a table (`| 2024 |`, minutes of the day, a foreign key) for a date — the cell is a number.
-    Only a DATE hit that is nothing but 3-4 digits and a whole cell between `|` or tabs is dropped; a date with separators, a
-    year in a sentence and anything after a birth marker stays (issue #47)."""
+    Only a DATE hit that is nothing but 3-4 digits and a whole cell between `|` or tabs is dropped. It stays a date when
+    the line carries a birth marker (`| rok_urodzenia | 1985 |`, `urodzony<TAB>1985`) or the header of its column does
+    (the first line of the table block); a date with separators and a year in a sentence are not touched (issue #47)."""
 
     def cell(f: Fragment) -> bool:
         if f.type_ != "DATE" or not re.fullmatch(r"\d{3,4}", text[f.start : f.end]):
@@ -72,7 +77,25 @@ def _drop_numeric_cells(text: str, fragments: list[Fragment]) -> list[Fragment]:
         before, after = text[line_start : f.start].rstrip(" "), text[f.end : line_start + len(line)].lstrip(" ")
         if "|" not in line and "\t" not in line:
             return False
-        return before.endswith(("|", "\t")) and (after == "" or after.startswith(("|", "\t", "\r")))
+        if not (before.endswith(("|", "\t")) and (after == "" or after.startswith(("|", "\t", "\r")))):
+            return False
+        if BIRTH_CELL_RE.search(line.casefold()):
+            return False
+        # the header of the column: the first line of the block of table lines above (frame lines skipped)
+        above = text[:line_start].split("\n")[:-1]
+        block: list[str] = []
+        for previous in reversed(above):
+            if CELL_SEPARATORS_RE.search(previous) or re.fullmatch(r"[\s+|-]*", previous) and previous.strip():
+                block.append(previous)
+            else:
+                break
+        header = next((ln for ln in reversed(block) if not re.fullmatch(r"[\s+|-]*", ln)), None)
+        if header is not None:
+            column = len(CELL_SEPARATORS_RE.split(text[line_start : f.start]))
+            parts = CELL_SEPARATORS_RE.split(header)
+            if BIRTH_CELL_RE.search((parts[column - 1] if column - 1 < len(parts) else "").casefold()):
+                return False
+        return True
 
     return [f for f in fragments if not cell(f)]
 

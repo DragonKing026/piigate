@@ -456,7 +456,8 @@ def _identity_key(key: str) -> bool:
 
 
 # a canonical UUID (8-4-4-4-12 hex, any version) is a record identifier, not personal data: a recogniser that hits a piece
-# of one (a phone number, a date, a long number in its hex digits) is wrong — issue #47
+# of one (a phone number, a date, a long number in its hex digits) is wrong — issue #47. A conscious limit: a string of this
+# shape passes in plain text, and it can carry data written in hexadecimal (32 hex digits fit a name or a number).
 UUID_RE = re.compile(r"(?<![\w-])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![\w-])")
 
 

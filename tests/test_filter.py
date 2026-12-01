@@ -278,6 +278,24 @@ class TestTables(unittest.TestCase):
         self.assertEqual([u for u in uuids if u not in result], [])
         self.assertNotRegex(result, r"t:[0-9a-f]{6}")
 
+    def test_expanded_psql_wrapped_values_and_odd_lines(self):
+        """Review of #47: a wrapped value (`text+`, indented continuation) is part of the value, never a header; a value with
+        `RECORD` or `|` is a value; a key that is no identifier is dropped. Headers are the only text shown unmasked."""
+        name = dt.PATIENTS[1]["surname"].lower()
+        email = dt.PATIENTS[1]["email"]
+        for name_, content in (
+            ("border 1", f"-[ RECORD 1 ]--\nid | 5\nnote | zadzwonic+\n     | do pani {name}+\n     | {email}\nzip | 00950\n"),
+            ("border 2", f"+-[ RECORD 1 ]-+---+\n| id   | 5 |\n| note | zadzwonic+ |\n|      | do pani {name} |\n| zip  | 00950 |\n+---+---+\n"),
+            ("pipe and RECORD in a value", f"-[ RECORD 1 ]--\nid | 5\nnote | a | {name} | b+\n     -[ RECORD 7 ]-+\n     | {name}\nzip | 00950\n"),
+        ):
+            with self.subTest(name_):
+                tables = table.from_text(content)
+                self.assertEqual(len(tables[0].rows), 1, tables[0].rows)
+                self.assertEqual([h for h in tables[0].headers if h not in ("id", "note", "zip")], [])
+                result = table.describe(tables, CONFIG, source="SQL result", sample_rows=3, safe_plain=True)
+                self.assertNotIn(name, result.lower())
+                self.assertNotIn(email, result)
+
     def test_framed_and_expanded_psql_recognized(self):
         uuids = self.synthetic_uuids(3)
         framed = self.framed(["uuid", "id"], [[u, "1080"] for u in uuids])
@@ -387,6 +405,20 @@ class TestText(unittest.TestCase):
         pseudonyms = set(re.findall(r"PERSON_\d+", result))
         self.assertEqual(len(pseudonyms), 1, result)
 
+
+    def test_birth_year_cells_stay_masked(self):
+        """Review of #47: a whole-number cell is a number — unless a birth marker is in its line or in its column's header."""
+        masked = [
+            "| rok_urodzenia | 1985 |", "| data_urodzenia | 1985 |", "| ur | 1985 |", "urodzony\t1985", "| dob | 1985 |",
+            "| data urodzenia | id |\n+---+---+\n| 1985 | 7 |", "| id | data urodzenia |\n+---+---+\n| 7 | 1985 |",
+            "data urodzenia\tid\n1985\t7",
+        ]
+        for case in masked:
+            with self.subTest(case):
+                self.assertRegex(text.filter_text(case, CONFIG)[0], r"DATE_\d")
+        for case in ("| Jan Kowalski | 1985 |", "| fk | 2024 |", "| id | minutes |\n| 7 | 1080 |"):
+            with self.subTest(case):
+                self.assertNotIn("DATE_", text.filter_text(case, CONFIG)[0])
 
     def test_uuids_and_integer_cells_pass(self):
         """issue #47: a canonical UUID is not cut by a phone/date/number hit; a whole-number cell (a foreign key 2024, minutes

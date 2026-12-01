@@ -244,21 +244,38 @@ def _symfony(lines: list[str]) -> list[list[str]] | None:
 FRAME_RE = re.compile(r"\s*(?:\+(?:-+\+)+|-+(?:\+-+)+)\s*")  # mysql +----+ (also one column), psql ----+----
 
 
-RECORD_RE = re.compile(r"\s*\+?-\[ RECORD \d+ \][-+]*\s*")  # psql expanded (\x): -[ RECORD 1 ]---- (border 2: +-[ RECORD 1 ]-+---+)
+RECORD_RE = re.compile(r"\+?-\[ RECORD \d+ \][-+]*\s*")  # at position 0: -[ RECORD 1 ]---- (border 2: +-[ RECORD 1 ]-+---+)
+EXPANDED_KEY_RE = re.compile(r"[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+")  # camelCase; the rest of the identifiers is CODE_RE
+
+
+def _expanded_key(key: str) -> bool:
+    return bool(CODE_RE.fullmatch(key) or EXPANDED_KEY_RE.fullmatch(key))
 
 
 def _expanded(lines: list[str]) -> list[list[str]] | None:
-    """psql expanded output (`\\x`, `\\pset border 1/2`): a block `-[ RECORD n ]-` and `column | value` lines per record."""
+    """psql expanded output (`\\x`, `\\pset border 1/2`): a block `-[ RECORD n ]-` and `column | value` lines per record.
+    A value that psql wrapped (`text+` and a line with an empty key) is joined to the previous value; a line whose key is
+    not an identifier is dropped — a header is the only text that is shown, so it must never be a value."""
     records: list[dict[str, str]] = []
     keys: list[str] = []
+    last = ""
     for ln in lines:
-        if RECORD_RE.fullmatch(ln):
+        if RECORD_RE.match(ln):  # position 0: a wrapped value is indented
             records.append({})
+            last = ""
         elif records and "|" in ln and not FRAME_RE.fullmatch(ln):
-            key, _, value = ln.strip().removeprefix("|").removesuffix("|").partition("|")
-            key = key.strip()
+            key, _, value = ln.rstrip().removeprefix("|").removesuffix("|").partition("|")
+            key, value = key.strip(), value.strip()
+            if not key:  # continuation of the previous value
+                if last and last in records[-1]:
+                    records[-1][last] = records[-1][last].removesuffix("+") + "\n" + value
+                continue
+            if not _expanded_key(key):
+                last = ""
+                continue
             if key not in records[-1]:
-                records[-1][key] = value.strip()
+                records[-1][key] = value
+            last = key
             if key not in keys:
                 keys.append(key)
     if not records or not keys:
@@ -268,7 +285,7 @@ def _expanded(lines: list[str]) -> list[list[str]] | None:
 
 def _framed(lines: list[str]) -> list[list[str]] | None:
     """mysql (+----+) and psql (----+----, rows with |)."""
-    if any(RECORD_RE.fullmatch(ln) for ln in lines):
+    if any(RECORD_RE.match(ln) for ln in lines):
         return None  # psql expanded: `column | value` lines are not rows of a table
     if not any(FRAME_RE.fullmatch(ln) for ln in lines):
         return None
