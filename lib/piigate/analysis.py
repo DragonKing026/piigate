@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 from . import FilterError, anonymization, config, files, table, text
 from .pseudonym_map import PseudonymMap
@@ -253,11 +254,17 @@ def mail_servers(cfg: dict) -> list[list[str]]:
     return servers
 
 
+URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+
+
 class MailClient:
     """Minimal stdio MCP client of a Thunderbird MCP server — only searchMessages and getMessage."""
 
     TIMEOUT_S = 60
     REASON_MAX = 200
+    # an encoded string too short for hook.ENCODED_RUN (a base64 surname: `S293YWxza2k=`, one quoted-printable byte): a word of
+    # 8+ characters with a digit, a symbol of base64 or a capital letter inside, or any `=XX` byte
+    SHORT_ENCODED_RE = re.compile(r"(?<![\w+/=])(?=[A-Za-z0-9+/]*[0-9+/])[A-Za-z0-9+/]{8,}={0,2}|(?<![\w+/=])[A-Za-z][a-z]*[A-Z][A-Za-z0-9]{6,}|=[0-9A-F]{2}")
 
     def __init__(self, command: list[str], cfg: dict | None = None, pseudonym_map: PseudonymMap | None = None):
         # cfg: the configuration for filtering the server's error text (without it a refusal carries no reason)
@@ -310,19 +317,30 @@ class MailClient:
                     raise FilterError(f"Thunderbird MCP: error {m['error'].get('code')}")
                 return m["result"]
 
-    def _reason(self, error_text: str) -> str:
-        """` (reason)` from the error text of the server: through the text filter, then cut to REASON_MAX characters. The raw
-        text is never returned — when it cannot be filtered (no configuration, engine down), there is no reason."""
+    def _reason(self, error_text: str, arguments: dict) -> str:
+        """` (reason)` from the error text of the server, only after the same treatment as the output of a mail tool: the
+        identifiers of the call (resolved message id and folder URI, also percent-encoded) back to MAILREF handles, percent
+        encoding decoded so that the rules see an address, the mail filter (`hook._filtered_mail_block`), encoded runs hidden,
+        then cut to REASON_MAX characters. The raw text is never returned — when it cannot be treated (no configuration,
+        engine down), there is no reason."""
         if self.cfg is None or not error_text.strip():
             return ""
         try:
+            import hook  # lib/hook.py: the filter of mail tool outputs (on sys.path in the server, the hooks and the CLI)
+
             try:
                 parsed = json.loads(error_text)
                 if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
                     error_text = parsed["error"]
             except ValueError:
                 pass
-            shown = text.filter_text(" ".join(error_text.split()), self.cfg, source="mail", pseudonym_map=self.pseudonym_map)[0]
+            values = {v for v in arguments.values() if isinstance(v, str) and len(v) >= 3}
+            for value in sorted(values | {unquote(v) for v in values} | {quote(v, safe="") for v in values}, key=len, reverse=True):
+                error_text = error_text.replace(value, self.pseudonym_map.mail_handle(value))
+            # a URI the call did not carry (account, host and path of another folder) is not shown at all
+            error_text = unquote(URI_RE.sub("[uri hidden]", " ".join(error_text.split())))
+            shown = hook._filtered_mail_block(error_text, self.cfg, self.pseudonym_map)[0]
+            shown = self.SHORT_ENCODED_RE.sub("[encoded content hidden by piigate]", hook._hide_encoded(shown))
         except Exception:  # noqa: BLE001 — a failed filter must not leak the text; the refusal stays without a reason
             return ""
         shown = shown[: self.REASON_MAX] + ("…" if len(shown) > self.REASON_MAX else "")
@@ -332,7 +350,7 @@ class MailClient:
         result = self._rpc("tools/call", {"name": name, "arguments": arguments})
         text_ = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
         if result.get("isError"):
-            raise FilterError(f"Thunderbird MCP: {name} returned an error{self._reason(text_)}")
+            raise FilterError(f"Thunderbird MCP: {name} returned an error{self._reason(text_, arguments)}")
         try:
             return json.loads(text_)
         except ValueError:

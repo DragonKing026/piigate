@@ -275,31 +275,65 @@ class TestPiigateServer(unittest.TestCase):
         self.assertNotIn("przyklad-firma", str(caught.exception))
         self.assertIn("mail server #", str(caught.exception))  # a number, never the server's command
 
-    def test_mail_get_error_reason_is_filtered(self):
-        """Issue #44: an `isError` result of the mail server gives the refusal a short reason — the server's error text
-        through the text filter, cut to 200 characters; never the raw text."""
-        from piigate import FilterError, analysis
-        from piigate.pseudonym_map import PseudonymMap
-
-        message_id, folder = self.handles()
-        email = "jan.syntetyczny@example.com"
-        error = f"Folder not found for {email} " + "x" * 400
-        server = ["python3", "-I", "-c", (
+    def _error_server(self, template: str) -> list[str]:
+        """A mail server whose every tool call is an `isError` result; `template` is its error text with {folder}, {id} (the
+        arguments of the call, as received) in it."""
+        return ["python3", "-I", "-c", (
             "import json,sys\nfor l in sys.stdin:\n m=json.loads(l); i=m.get('id')\n"
             " if m.get('method')=='initialize': r={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'x','version':'0'}}\n"
-            f" elif m.get('method')=='tools/call': r={{'isError':True,'content':[{{'type':'text','text':json.dumps({{'error':{error!r}}})}}]}}\n"
+            " elif m.get('method')=='tools/call':\n"
+            "  a=m['params']['arguments']\n"
+            f"  e={template!r}.format(folder=a['folderPath'], id=a['messageId'])\n"
+            "  r={'isError':True,'content':[{'type':'text','text':json.dumps({'error':e})}]}\n"
             " else: continue\n"
             " print(json.dumps({'jsonrpc':'2.0','id':i,'result':r}),flush=True)\n"
         )]
+
+    def _error_reason(self, template: str) -> str:
+        from piigate import FilterError, analysis
+        from piigate.pseudonym_map import PseudonymMap
+
+        pseudonym_map = PseudonymMap()
         cfg = config.load()
-        cfg["anonymization"]["mail_mcp"] = [server]
+        cfg["anonymization"]["mail_mcp"] = [self._error_server(template)]
         with self.assertRaises(FilterError) as caught:
-            analysis.get_mail(message_id, folder, cfg, PseudonymMap())
-        shown = str(caught.exception)
+            analysis.get_mail(pseudonym_map.mail_handle(FAKE_MESSAGE_ID), pseudonym_map.mail_handle(FAKE_FOLDER), cfg, pseudonym_map)
+        return str(caught.exception)
+
+    def test_mail_get_error_reason_is_filtered(self):
+        """Issue #44: an `isError` result of the mail server gives the refusal a short reason — the server's error text
+        through the mail filter, cut to 200 characters; never the raw text."""
+        email = "jan.syntetyczny@example.com"
+        shown = self._error_reason(f"Folder not found for {email} " + "x " * 300)
         self.assertIn("Folder not found", shown)  # the reason is there
-        self.assertNotIn(email, shown)  # ...masked
-        self.assertNotIn("jan.syntetyczny", shown)
+        self.assertNotIn("jan.syntetyczny", shown)  # ...masked
         self.assertLess(len(shown), 400)  # ...and short
+
+    def test_mail_get_error_reason_hides_identifiers_and_encoded_data(self):
+        """Review of #44: the error text is treated like a mail tool's output — the echoed identifiers of the call (the
+        folder URI with a percent-encoded address, also decoded) return as handles; a surname in base64 or quoted-printable
+        is hidden; nothing from the fixtures survives."""
+        import base64
+
+        surname = dt.PATIENTS[0]["surname"]
+        cases = {
+            "echo of the resolved folder": "Folder not found: {folder}",
+            "echo of the id and the folder decoded": "No message {id} in {folder}",
+            "percent-encoded address": "Folder not found: imap://rozliczenia%40przyklad-firma.test@mail.przyklad-firma.test/X",
+            "decoded address": "Cannot open imap://rozliczenia@przyklad-firma.test@mail.przyklad-firma.test/INBOX",
+            "base64 surname": "Bad request: " + base64.b64encode(surname.encode()).decode(),
+            "quoted-printable surname": "Bad request: " + "".join(f"={b:02X}" for b in surname.encode()),
+        }
+        for name, template in cases.items():
+            with self.subTest(name):
+                shown = self._error_reason(template)
+                self.assertNotIn("przyklad-firma", shown)
+                self.assertNotIn(FAKE_MESSAGE_ID.split("@")[0], shown)
+                self.assertNotIn(base64.b64encode(surname.encode()).decode(), shown)
+                self.assertEqual(leaks(shown), [])
+                self.assertNotIn("%40", shown)
+                self.assertNotIn("=C5", shown)
+        self.assertIn("MAILREF_", self._error_reason(cases["echo of the resolved folder"]))
 
     @unittest.skipUnless(PRESIDIO, "the Presidio container is not reachable")
     def test_search(self):
