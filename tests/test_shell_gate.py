@@ -30,7 +30,7 @@ except shell.ParseError:
 
 
 class TestNoProductionImport(unittest.TestCase):
-    """The tree front-end only watches: the one place that may import it is `lib/piigate/shadow.py` (inside functions, so
+    """The tree front-end only watches: the places that may import it are `lib/piigate/shadow.py` and `shadow_skeleton.py` (only loaded from it) (inside functions, so
     nothing loads it unless the shadow mode is on); the gate, the server and the hooks never do."""
 
     SHADOW = {"shell", "shell_gate"}
@@ -48,7 +48,7 @@ class TestNoProductionImport(unittest.TestCase):
         return found
 
     def test_production_code_does_not_import_the_shadow_modules(self):
-        files = [p for p in (ROOT / "lib").rglob("*.py") if p.name not in ("shell.py", "shell_gate.py", "shadow.py")]
+        files = [p for p in (ROOT / "lib").rglob("*.py") if p.name not in ("shell.py", "shell_gate.py", "shadow.py", "shadow_skeleton.py")]
         files += [ROOT / "server.py", *sorted((ROOT / "hooks").glob("*.py"))]
         self.assertGreater(len(files), 10)
         for path in files:
