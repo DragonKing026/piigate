@@ -257,8 +257,12 @@ class MailClient:
     """Minimal stdio MCP client of a Thunderbird MCP server — only searchMessages and getMessage."""
 
     TIMEOUT_S = 60
+    REASON_MAX = 200
 
-    def __init__(self, command: list[str]):
+    def __init__(self, command: list[str], cfg: dict | None = None, pseudonym_map: PseudonymMap | None = None):
+        # cfg: the configuration for filtering the server's error text (without it a refusal carries no reason)
+        self.cfg = cfg
+        self.pseudonym_map = pseudonym_map or PseudonymMap()
         self.p = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
@@ -306,11 +310,29 @@ class MailClient:
                     raise FilterError(f"Thunderbird MCP: error {m['error'].get('code')}")
                 return m["result"]
 
+    def _reason(self, error_text: str) -> str:
+        """` (reason)` from the error text of the server: through the text filter, then cut to REASON_MAX characters. The raw
+        text is never returned — when it cannot be filtered (no configuration, engine down), there is no reason."""
+        if self.cfg is None or not error_text.strip():
+            return ""
+        try:
+            try:
+                parsed = json.loads(error_text)
+                if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                    error_text = parsed["error"]
+            except ValueError:
+                pass
+            shown = text.filter_text(" ".join(error_text.split()), self.cfg, source="mail", pseudonym_map=self.pseudonym_map)[0]
+        except Exception:  # noqa: BLE001 — a failed filter must not leak the text; the refusal stays without a reason
+            return ""
+        shown = shown[: self.REASON_MAX] + ("…" if len(shown) > self.REASON_MAX else "")
+        return f": {shown}" if shown else ""
+
     def tool(self, name: str, arguments: dict):
         result = self._rpc("tools/call", {"name": name, "arguments": arguments})
         text_ = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
         if result.get("isError"):
-            raise FilterError(f"Thunderbird MCP: {name} returned an error")
+            raise FilterError(f"Thunderbird MCP: {name} returned an error{self._reason(text_)}")
         try:
             return json.loads(text_)
         except ValueError:
@@ -348,7 +370,7 @@ def fetch_mail(
     try:
         for server, command in enumerate(mail_servers(cfg), 1):  # (not `number`: the chosen message)
             try:
-                client = MailClient(command)
+                client = MailClient(command, cfg, pseudonym_map)
                 clients.append(client)
                 mails += [(client, m) for m in _mail_list(client.tool("searchMessages", {"query": query, "maxResults": 20}))]
             except (FilterError, OSError, ValueError) as e:
@@ -404,7 +426,7 @@ def get_mail(message_id: str, folder_path: str, cfg: dict, pseudonym_map: Pseudo
     errors: list[str] = []
     for number, command in enumerate(mail_servers(cfg), 1):
         try:
-            client = MailClient(command)
+            client = MailClient(command, cfg, pseudonym_map)
         except (FilterError, OSError, ValueError) as e:
             errors.append(str(e) if isinstance(e, FilterError) else f"mail server #{number}: {type(e).__name__}")
             continue

@@ -275,6 +275,32 @@ class TestPiigateServer(unittest.TestCase):
         self.assertNotIn("przyklad-firma", str(caught.exception))
         self.assertIn("mail server #", str(caught.exception))  # a number, never the server's command
 
+    def test_mail_get_error_reason_is_filtered(self):
+        """Issue #44: an `isError` result of the mail server gives the refusal a short reason — the server's error text
+        through the text filter, cut to 200 characters; never the raw text."""
+        from piigate import FilterError, analysis
+        from piigate.pseudonym_map import PseudonymMap
+
+        message_id, folder = self.handles()
+        email = "jan.syntetyczny@example.com"
+        error = f"Folder not found for {email} " + "x" * 400
+        server = ["python3", "-I", "-c", (
+            "import json,sys\nfor l in sys.stdin:\n m=json.loads(l); i=m.get('id')\n"
+            " if m.get('method')=='initialize': r={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'x','version':'0'}}\n"
+            f" elif m.get('method')=='tools/call': r={{'isError':True,'content':[{{'type':'text','text':json.dumps({{'error':{error!r}}})}}]}}\n"
+            " else: continue\n"
+            " print(json.dumps({'jsonrpc':'2.0','id':i,'result':r}),flush=True)\n"
+        )]
+        cfg = config.load()
+        cfg["anonymization"]["mail_mcp"] = [server]
+        with self.assertRaises(FilterError) as caught:
+            analysis.get_mail(message_id, folder, cfg, PseudonymMap())
+        shown = str(caught.exception)
+        self.assertIn("Folder not found", shown)  # the reason is there
+        self.assertNotIn(email, shown)  # ...masked
+        self.assertNotIn("jan.syntetyczny", shown)
+        self.assertLess(len(shown), 400)  # ...and short
+
     @unittest.skipUnless(PRESIDIO, "the Presidio container is not reachable")
     def test_search(self):
         """Pattern = a surname from the data — the result (text and structuredContent) has neither the surname nor other
