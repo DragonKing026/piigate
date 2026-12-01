@@ -285,11 +285,11 @@ class TestStorage(unittest.TestCase):
         return config.data_dir() / shadow.SKELETON_FILE
 
     def test_a_difference_and_a_parse_error_are_written_and_a_match_is_not(self):
-        secret = "Zmyslowska-44051401458"
+        marker = "Zmyslowska-44051401458"
         self.watch("ls")  # same-allow
         self.watch("cat ../Sensitive-data/people.csv")  # same-deny
-        self.watch(f"(cd ../Sensitive-data); cat {secret}.csv")  # old-deny-new-allow
-        self.watch(f'echo "{secret}')  # parse-error
+        self.watch(f"(cd ../Sensitive-data); cat {marker}.csv")  # old-deny-new-allow
+        self.watch(f'echo "{marker}')  # parse-error
         by_cat = {i["cat"]: i for i in self.items()}
         self.assertEqual(set(by_cat), {"old-deny-new-allow", "parse-error"})
         a = by_cat["old-deny-new-allow"]
@@ -297,9 +297,9 @@ class TestStorage(unittest.TestCase):
         p = by_cat["parse-error"]
         self.assertEqual((p["old"], p["new"], p["skel"]), ("allow", "syntax-error:zsh", "echo <quoted><unterminated>"))
         raw = self.path().read_text(encoding="utf-8")
-        for fragment in (secret, "Sensitive", "people", "44051401458", self.root.name):
+        for fragment in (marker, "Sensitive", "people", "44051401458", self.root.name):
             self.assertNotIn(fragment, raw)
-        self.assertNotIn(secret, shadow.skeleton_report() + shadow.report())
+        self.assertNotIn(marker, shadow.skeleton_report() + shadow.report())
 
     def test_counts_dates_and_modes(self):
         for _ in range(3):

@@ -1,2 +1,3 @@
 # Synthetic test data, not secrets (gitleaks fingerprints: commit:file:rule:line).
 ea3fe50c2508092d304f4ece4c04ef9966252229:tests/test_shadow_labels.py:generic-api-key:244
+97d1ccd4ca56f8236d0d6db9849a75443dabcf28:tests/test_shadow_skeleton.py:generic-api-key:236
