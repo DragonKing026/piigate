@@ -19,6 +19,7 @@ python3 -I "$dir/test_engine.py"  # unix socket, engine modes, pins of the conta
 python3 -I "$dir/test_shell.py"
 python3 -I "$dir/test_shadow.py"
 python3 -I "$dir/test_shadow_labels.py"  # every denial of both Bash gates has a label of its own, `other` is the net
+python3 -I "$dir/test_shadow_skeleton.py"  # anonymous skeletons of the commands the gates judge differently; the property tests need hypothesis
 (ulimit -v 4000000; exec timeout 600 python3 -I "$dir/test_shell_gate.py")  # ~3 min with the matrix; skips what lacks zsh
 if command -v uv >/dev/null; then
     uv run --quiet --script "$dir/test_mcp.py"

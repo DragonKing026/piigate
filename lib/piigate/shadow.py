@@ -1,5 +1,7 @@
 """Shadow mode for the Bash gate (issue 340): the syntax-tree gate (`shell_gate.AstGate`) judges every Bash command NEXT TO the
-old gate, and only NUMBERS are kept — never the command, a path, a name, an argument or the text of a reason.
+old gate, and only NUMBERS and anonymous SKELETONS are kept — never the command, a path, a name, an argument or the text of a
+reason. A skeleton (task 380, `shadow_skeleton.py`) is the structure of a command with every word turned into a class
+(`<word>`, `<path>`, `<quoted>`…); it is written only for a command on which the two gates differ or the parser failed.
 
 The old gate decides, always: its result is final. The shadow runs in a forked child, after the decision is made; the hook
 does not wait for it. An exception, a timeout or a hang of `shfmt` in the child changes nothing (the hook has already
@@ -8,6 +10,9 @@ answered), and the child kills itself after `BUDGET_S` seconds. It is OFF until 
 
 File: `shell-shadow.json` in the filter's data directory (where the map and the key are; the gate treats it as a filter file:
 the model can neither read nor write it). Mode 0600, written under a lock, replaced atomically, ~10 KB at most.
+Next to it `shell-shadow-skeletons.json` (same directory, lock and mode): at most `SKELETON_LIMIT` different skeletons, each with
+the category, the codes of both gates, a count and the first and last DAY seen (no time of a single call); beyond the limit only
+a counter of the skipped ones grows. `shadow-reset` deletes both.
 """
 
 from __future__ import annotations
@@ -26,6 +31,9 @@ from pathlib import Path
 from . import config
 
 FILE = "shell-shadow.json"
+SKELETON_FILE = "shell-shadow-skeletons.json"
+SKELETON_LIMIT = 500  # different skeletons kept; later new ones only add to `skipped`
+SKELETON_CATEGORIES = ("old-deny-new-allow", "old-allow-new-deny", "parse-error")
 BUDGET_S = 1.0  # the shadow's whole life: after this the child kills itself (a hung shfmt included)
 SHFMT_TIMEOUT_S = 0.5  # shfmt inside the shadow (the gate itself keeps its own limit)
 KEEP_DAYS = 60
@@ -191,9 +199,9 @@ def _lock(folder: str):
             time.sleep(0.01)
 
 
-def _update(change) -> bool:
-    """Applies `change(data)` to the counters under an exclusive lock; False when the lock is busy (nothing is written —
-    the shadow only counts, a lost count is acceptable, a wait is not)."""
+def _update(change, name: str = FILE, cleaner=None) -> bool:
+    """Applies `change(data)` to the file `name` (the counters, or the skeletons with their `cleaner`) under an exclusive lock;
+    False when the lock is busy (nothing is written — the shadow only counts, a lost count is acceptable, a wait is not)."""
     global _HOLDING, _TMP
     folder = str(config.data_dir())
     os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -204,20 +212,21 @@ def _update(change) -> bool:
     tmp = None
     try:
         try:
-            with open(os.path.join(folder, FILE), encoding="utf-8") as f:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
                 loaded = json.load(f)
         except (OSError, ValueError, RecursionError):
             loaded = None
-        data = clean(loaded)
+        data = (cleaner or clean)(loaded)
         change(data)
-        days = data["days"]
-        for old in sorted(days)[:-KEEP_DAYS]:
-            del days[old]
+        if "days" in data:
+            days = data["days"]
+            for old in sorted(days)[:-KEEP_DAYS]:
+                del days[old]
         out, tmp = tempfile.mkstemp(prefix=FILE + ".", dir=folder)  # 0600, an unpredictable name in the same directory
         _TMP = tmp
         with os.fdopen(out, "w", encoding="utf-8") as f:
             json.dump(data, f, sort_keys=True)
-        os.replace(tmp, os.path.join(folder, FILE))
+        os.replace(tmp, os.path.join(folder, name))
         tmp = _TMP = None
         return True
     finally:
@@ -257,6 +266,104 @@ def record(
     return _update(lambda data: _bump(data["days"].setdefault(today, _empty_day()), category, ms, cause, old, new, kind))
 
 
+# ------------------------------------------------------------------------------------------------------- skeletons
+
+
+def _empty_skeletons() -> dict:
+    return {"version": 1, "skipped": 0, "errors": 0, "items": []}
+
+
+def _item_ok(it) -> bool:
+    """One stored skeleton as the schema allows it: every field from a fixed list, the skeleton itself checked again."""
+    from . import shadow_skeleton
+
+    return (
+        isinstance(it, dict)
+        and it.get("cat") in SKELETON_CATEGORIES
+        and it.get("old") in (*REASON_LABELS, "allow")
+        and it.get("new") in (*REASON_LABELS, *parse_labels(), "allow")
+        and it.get("cause") in (*CAUSES, "")
+        and it.get("at") in (*shadow_skeleton.AT_TOKENS, "")
+        and shadow_skeleton.is_clean(it.get("skel"))
+        and type(it.get("n")) is int
+        and it["n"] > 0
+        and all(isinstance(it.get(k), str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", it[k]) for k in ("first", "last"))
+    )
+
+
+def clean_skeletons(loaded) -> dict:
+    """The skeleton file as the schema allows it (a corrupt or alien file starts again from what is valid, at most
+    `SKELETON_LIMIT` items — never an exception)."""
+    data = _empty_skeletons()
+    if not isinstance(loaded, dict):
+        return data
+    for k in ("skipped", "errors"):
+        v = loaded.get(k)
+        data[k] = v if type(v) is int and v >= 0 else 0
+    items = loaded.get("items")
+    if isinstance(items, list):
+        keep = ("cat", "old", "new", "cause", "at", "skel", "n", "first", "last")
+        data["items"] = [{k: it[k] for k in keep} for it in items[: SKELETON_LIMIT * 2] if _item_ok(it)][:SKELETON_LIMIT]
+    return data
+
+
+def _bump_skeleton(data: dict, fields: dict, today: str) -> None:
+    key = tuple(fields[k] for k in ("cat", "old", "new", "cause", "at", "skel"))
+    for it in data["items"]:
+        if tuple(it[k] for k in ("cat", "old", "new", "cause", "at", "skel")) == key:
+            it["n"] += 1
+            it["last"] = today
+            return
+    if len(data["items"]) >= SKELETON_LIMIT:
+        data["skipped"] += 1
+        return
+    data["items"].append({**fields, "n": 1, "first": today, "last": today})
+
+
+def record_skeleton(category: str, old: str, new: str, cause: str | None, skel: str, at: str = "") -> bool:
+    """Counts one skeleton. A field outside the fixed lists, or a skeleton that is not clean, raises ValueError (the caller
+    counts it as a skeleton error and writes nothing)."""
+    fields = {"cat": category, "old": old, "new": new, "cause": cause or "", "at": at, "skel": skel}
+    if not _item_ok({**fields, "n": 1, "first": "2000-01-01", "last": "2000-01-01"}):
+        raise ValueError("a skeleton field outside the fixed lists")
+    today = time.strftime("%Y-%m-%d")
+    return _update(lambda data: _bump_skeleton(data, fields, today), SKELETON_FILE, clean_skeletons)
+
+
+def record_skeleton_error() -> bool:
+    def bump(data: dict) -> None:
+        data["errors"] += 1
+
+    return _update(bump, SKELETON_FILE, clean_skeletons)
+
+
+def _skeleton_fields(category, old_reason, cause, old, new, kind) -> tuple[str, str, str | None]:
+    """(old code, new code, cause) of the two gates for a skeleton. `allow`: that gate let the command through."""
+    if category == "parse-error":
+        return (_label(old_reason) if old_reason else "allow"), kind or "other", None
+    if category == "old-deny-new-allow":
+        return old or "other", "allow", cause
+    return "allow", new or "other", None
+
+
+def observe_skeleton(command: str, category: str, old_reason, cause, old, new, kind, detail: str | None) -> None:
+    """The skeleton of a command on which the gates differ or the parser failed. Whatever goes wrong here is only counted
+    (`errors`); it cannot reach the decision (the hook has answered, and this runs in the shadow's child)."""
+    if category not in SKELETON_CATEGORIES:
+        return
+    try:
+        from . import shadow_skeleton
+
+        skel, at = shadow_skeleton.skeleton(command, detail if category == "parse-error" else None)
+        o, n, c = _skeleton_fields(category, old_reason, cause, old, new, kind)
+        record_skeleton(category, o, n, c, skel, at)
+    except Exception:  # noqa: BLE001 — a bug in the skeleton must not matter; it is counted
+        try:
+            record_skeleton_error()
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+
 def classify_cause(cfg: dict, cwd: str, command: str, files: bool, dialect: str | None = None) -> str:
     """Why the syntax-tree gate allows what the old gate denies: switch one of its features off at a time and see which one
     brings the denial back. A command that no feature explains is `other`."""
@@ -272,8 +379,11 @@ def classify_cause(cfg: dict, cwd: str, command: str, files: bool, dialect: str 
     return "other"
 
 
-def judge(cfg: dict, cwd: str, command: str, files: bool, old_reason: str | None) -> tuple[str, float, str | None, str | None, str | None, str | None]:
-    """(category, ms, cause, old label, new label, parse kind) of one command — the work of the child."""
+def judge(
+    cfg: dict, cwd: str, command: str, files: bool, old_reason: str | None
+) -> tuple[str, float, str | None, str | None, str | None, str | None, str | None]:
+    """(category, ms, cause, old label, new label, parse kind, parse message) of one command — the work of the child. The parse
+    message is only for the position of the error in a skeleton: it is never stored."""
     from . import shell, shell_gate
 
     shell.SHFMT_TIMEOUT = SHFMT_TIMEOUT_S
@@ -282,17 +392,17 @@ def judge(cfg: dict, cwd: str, command: str, files: bool, old_reason: str | None
     new_reason = gate.bash(command, files)
     ms = (time.perf_counter() - start) * 1000
     if gate.internal_error:
-        return "shadow-error", ms, None, None, None, None
+        return "shadow-error", ms, None, None, None, None, None
     if gate.parse_error:
         kind = gate.parse_kind if gate.parse_kind in parse_labels() else "other"  # a fixed label, whatever the gate holds
-        return "parse-error", ms, None, None, None, kind
+        return "parse-error", ms, None, None, None, kind, gate.parse_error
     if old_reason is None and new_reason is None:
-        return "same-allow", ms, None, None, None, None
+        return "same-allow", ms, None, None, None, None, None
     if old_reason is not None and new_reason is not None:
-        return "same-deny", ms, None, None, None, None
+        return "same-deny", ms, None, None, None, None, None
     if old_reason is not None:
-        return "old-deny-new-allow", ms, classify_cause(cfg, cwd, command, files), _label(old_reason), None, None
-    return "old-allow-new-deny", ms, None, None, _label(new_reason), None
+        return "old-deny-new-allow", ms, classify_cause(cfg, cwd, command, files), _label(old_reason), None, None, None
+    return "old-allow-new-deny", ms, None, None, _label(new_reason), None, None
 
 
 def _drop_tmp() -> None:
@@ -338,8 +448,9 @@ def _child(cfg: dict, cwd: str, command: str, files: bool, old_reason: str | Non
     signal.signal(signal.SIGALRM, too_slow)
     signal.setitimer(signal.ITIMER_REAL, BUDGET_S)
     try:
-        category, ms, cause, old, new, kind = judge(cfg, cwd, command, files, old_reason)
+        category, ms, cause, old, new, kind, detail = judge(cfg, cwd, command, files, old_reason)
         record(category, ms, cause, old, new, kind)
+        observe_skeleton(command, category, old_reason, cause, old, new, kind, detail)
     except Exception:  # noqa: BLE001 — the shadow must never matter; it only counts that it failed
         try:
             record("shadow-error")
@@ -420,6 +531,50 @@ def report() -> str:
     lines.append(f"  reasons of the new gate in old-allow-new-deny: {_sorted(reasons['old-allow-new-deny'])}")
     lines.append(f"  kinds of parse-error: {_sorted(kinds)}")
     lines.append(f"  time (ms) histogram: {dict(sorted(ms.items()))}")
+    sk = read_skeletons()
+    lines.append(
+        f"  skeletons stored: {len(sk['items'])} different (limit {SKELETON_LIMIT}; skipped {sk['skipped']}, errors {sk['errors']})"
+        " — `piigate shadow --skeletons`"
+    )
+    return "\n".join(lines)
+
+
+def read_skeletons() -> dict:
+    try:
+        return clean_skeletons(json.loads(Path(config.data_dir() / SKELETON_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError, RecursionError):
+        return clean_skeletons(None)
+
+
+def skeleton_report(top: int = 30) -> str:
+    """The most frequent skeletons, per category and per pair of codes (the old gate, the new one): `COUNT× first … last  skeleton`."""
+    sk = read_skeletons()
+    if not sk["items"]:
+        return "shadow skeletons: none yet (they are written only when the two gates differ or the parser fails)"
+    top = max(int(top), 1)
+    lines = [
+        f"shadow skeletons: {len(sk['items'])} different (limit {SKELETON_LIMIT}), skipped after the limit: {sk['skipped']}, "
+        f"skeleton errors: {sk['errors']}"
+    ]
+    for category in SKELETON_CATEGORIES:
+        items = [it for it in sk["items"] if it["cat"] == category]
+        if not items:
+            continue
+        groups: dict[tuple, list] = {}
+        for it in items:
+            groups.setdefault((it["old"], it["new"], it["cause"]), []).append(it)
+        ordered = sorted(groups.items(), key=lambda kv: (-sum(i["n"] for i in kv[1]), kv[0]))
+        lines.append(f"{category}: {sum(i['n'] for i in items)}× in {len(items)} skeletons")
+        left = top
+        for (old, new, cause), group in ordered:
+            if left <= 0:
+                break
+            head = f"  old gate: {old}; new gate: {new}" + (f"; cause: {cause}" if cause else "") + f"  ({sum(i['n'] for i in group)}×)"
+            lines.append(head)
+            for it in sorted(group, key=lambda i: (-i["n"], i["skel"]))[:left]:
+                at = f"   [error at: {it['at']}]" if it["at"] else ""
+                lines.append(f"    {it['n']:>5}×  {it['first']} … {it['last']}  {it['skel']}{at}")
+                left -= 1
     return "\n".join(lines)
 
 
@@ -430,7 +585,7 @@ def reset() -> None:
     except OSError:
         return
     for name in names:
-        if name == FILE or name.startswith(FILE + ".") and name != FILE + ".lock":
+        if name in (FILE, SKELETON_FILE) or name.startswith((FILE + ".", SKELETON_FILE + ".")) and name != FILE + ".lock":
             try:
                 os.unlink(os.path.join(folder, name))
             except OSError:

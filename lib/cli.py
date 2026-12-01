@@ -37,8 +37,10 @@ piigate — sensitive data (PHI/PII) through a filter before it reaches the mode
   piigate project                                project filters (.claude/piigate.json): in force and pending
   piigate project approve                        HUMAN ONLY: the current project file becomes the approved snapshot
                                                  (only then do removed entries stop applying)
-  piigate shadow                                 shadow mode of the Bash gate: counts only (no commands, no paths)
-  piigate shadow-on | shadow-off | shadow-reset  HUMAN ONLY: switch the shadow mode on / off, clear its counts
+  piigate shadow [--skeletons [--top N]]         shadow mode of the Bash gate: counts, and with --skeletons the anonymous
+                                                 skeletons of the commands the two gates judged differently (every word
+                                                 a class; no commands, no paths, no names)
+  piigate shadow-on | shadow-off | shadow-reset  HUMAN ONLY: switch the shadow mode on / off, clear its counts and skeletons
   piigate reverse [FILE|-] [-o OUTPUT]           HUMAN ONLY: pseudonyms → originals (in the terminal or into a
                                                  file in a sensitive directory); an agent is denied
 """
@@ -249,24 +251,27 @@ def project_cmd(arg, cfg: dict) -> int:
 def shadow_cmd(arg, cfg: dict) -> int:
     from piigate import shadow
 
+    if arg.command == "shadow" and arg.skeletons:
+        print(shadow.skeleton_report(arg.top))
+        return 0
     if arg.command == "shadow":
         print(shadow.report())
         print(f"shadow mode: {'ON' if shadow.enabled(cfg) else 'off'} (`shell_shadow` in {config.config_dir() / 'config.json'})")
         return 0
     if _agent():
         print(
-            f"piigate {arg.command}: denied — the command was run by an AI agent. Switching the shadow mode or clearing its counts "
+            f"piigate {arg.command}: denied — the command was run by an AI agent. Switching the shadow mode or clearing its counts and skeletons "
             "is for a human only, in their own terminal.",
             file=sys.stderr,
         )
         return 4
-    what = {"shadow-on": "switch the shadow mode ON (the new gate will judge every Bash command next to the old one; counts only)",
-            "shadow-off": "switch the shadow mode off", "shadow-reset": "delete the shadow counts"}[arg.command]
+    what = {"shadow-on": "switch the shadow mode ON (the new gate will judge every Bash command next to the old one; it keeps counts and anonymous skeletons)",
+            "shadow-off": "switch the shadow mode off", "shadow-reset": "delete the shadow counts and skeletons"}[arg.command]
     if not _confirm(arg.command, what):
         return 4
     if arg.command == "shadow-reset":
         shadow.reset()
-        print("shadow counts deleted")
+        print("shadow counts and skeletons deleted")
         return 0
     target = config.config_dir() / "config.json"
     data = {}
@@ -331,6 +336,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--question", dest="question", default="")
     p.add_argument("--mail", dest="mail_query")
     p.add_argument("--mask-columns", dest="mask_columns", default="")
+    p.add_argument("--skeletons", dest="skeletons", action="store_true")
+    p.add_argument("--top", dest="top", type=int, default=30)
     p.add_argument("-h", "--help", action="store_true")
     arg = p.parse_args(argv)
     if arg.help or arg.command == "help":
