@@ -323,6 +323,45 @@ class TestPiigateServer(unittest.TestCase):
                 self.assertNotIn("przyklad-firma", shown)
                 self.assertNotIn(FAKE_MESSAGE_ID.split("@")[0], shown)
 
+    def test_mail_get_protocol_errors_quote_nothing(self):
+        """Review of #44: a JSON-RPC error or a malformed answer puts nothing of the remote text into the refusal (and the log)
+        but fixed words; a numeric code is the only thing that passes."""
+        from piigate import FilterError, analysis
+        from piigate.pseudonym_map import PseudonymMap
+
+        email = "jan.syntetyczny@example.com"
+        cases = {
+            "code as text": ({"code": email, "message": email}, "error"),
+            "code bool": ({"code": True}, "error"),
+            "error as text": (email, "error"),
+            "numeric code": ({"code": -32000, "message": email}, "error -32000"),
+        }
+        for name, (error, expected) in cases.items():
+            with self.subTest(name):
+                server = ["python3", "-I", "-c", (
+                    "import json,sys\nfor l in sys.stdin:\n m=json.loads(l); i=m.get('id')\n"
+                    " if m.get('method')=='initialize': print(json.dumps({'jsonrpc':'2.0','id':i,'result':{'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'x','version':'0'}}}),flush=True)\n"
+                    f" elif m.get('method')=='tools/call': print(json.dumps({{'jsonrpc':'2.0','id':i,'error':{error!r}}}),flush=True)\n"
+                )]
+                cfg = config.load()
+                cfg["anonymization"]["mail_mcp"] = [server]
+                with self.assertRaises(FilterError) as caught:
+                    analysis.get_mail("12345", "INBOX", cfg, PseudonymMap())
+                self.assertTrue(str(caught.exception).endswith(f"Thunderbird MCP: {expected}"), str(caught.exception))
+        for name, result in (("content text", {"isError": True, "content": [email]}), ("content str", {"isError": True, "content": email})):
+            with self.subTest(name):
+                server = ["python3", "-I", "-c", (
+                    "import json,sys\nfor l in sys.stdin:\n m=json.loads(l); i=m.get('id')\n"
+                    " r={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'x','version':'0'}}\n"
+                    f" if m.get('method')=='tools/call': r={result!r}\n"
+                    " if m.get('method')!='notifications/initialized': print(json.dumps({'jsonrpc':'2.0','id':i,'result':r}),flush=True)\n"
+                )]
+                cfg = config.load()
+                cfg["anonymization"]["mail_mcp"] = [server]
+                with self.assertRaises(FilterError) as caught:
+                    analysis.get_mail("12345", "INBOX", cfg, PseudonymMap())
+                self.assertNotIn("syntetyczny", str(caught.exception))
+
     def test_mail_get_error_reason_never_quotes_the_server(self):
         """Review of #44: the error text of the server is never shown or logged, in whatever encoding — an address
         (percent, double percent, HTML entities, `[at]`, spaced letters, `\\u0040`, hex, base64), a surname in base64 or

@@ -317,9 +317,18 @@ class MailClient:
             if not line.strip():
                 continue
             m = json.loads(line)
+            if not isinstance(m, dict):
+                continue
             if m.get("id") == self.n:
+                # nothing of the remote answer goes into a refusal (and the log) but fixed words and a numeric code
                 if "error" in m:
-                    raise FilterError(f"Thunderbird MCP: error {m['error'].get('code')}")
+                    error = m["error"]
+                    code = error.get("code") if isinstance(error, dict) else None
+                    if isinstance(code, int) and not isinstance(code, bool):
+                        raise FilterError(f"Thunderbird MCP: error {code}")
+                    raise FilterError("Thunderbird MCP: error")
+                if not isinstance(m.get("result"), dict):
+                    raise FilterError("Thunderbird MCP: malformed response")
                 return m["result"]
 
     def _reason(self, error_text: str, arguments: dict | None = None) -> str:
@@ -331,7 +340,9 @@ class MailClient:
 
     def tool(self, name: str, arguments: dict):
         result = self._rpc("tools/call", {"name": name, "arguments": arguments})
-        text_ = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+        content = result.get("content")
+        blocks = [c for c in content if isinstance(c, dict) and c.get("type") == "text"] if isinstance(content, list) else []
+        text_ = "".join(c["text"] for c in blocks if isinstance(c.get("text"), str))
         if result.get("isError"):
             raise FilterError(f"Thunderbird MCP: {name} returned an error{self._reason(text_, arguments)}")
         try:
@@ -391,7 +402,7 @@ def fetch_mail(
         resp = client.tool(
             "getMessage", {"messageId": m.get("id") or m.get("messageId"), "folderPath": m["folderPath"], "rawSource": True}
         )
-        if not isinstance(resp, dict) or not resp.get("rawSource"):
+        if not isinstance(resp, dict) or not isinstance(resp.get("rawSource"), str) or not resp["rawSource"]:
             raise FilterError("Thunderbird MCP: no message source (encrypted, or no offline copy)")
         return "message.eml", resp["rawSource"].encode("latin-1", "replace")
     finally:
