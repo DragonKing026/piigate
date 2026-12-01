@@ -259,7 +259,11 @@ def create_server() -> MCPServer:
             import hook  # lib/hook.py: the same filter as for the output of a mail MCP tool
 
             pseudonym_map = PseudonymMap()
-            message = analysis.get_mail(message_id, folder_path, cfg, pseudonym_map)
+            try:
+                message = analysis.get_mail(message_id, folder_path, cfg, pseudonym_map)
+            except FilterError as e:  # the reason is a fixed kind of error (analysis.MailClient)
+                hook._log({"hook": "mail-get", "decision": "denied", "reason": str(e)[:400]})
+                raise
             shown, counts = hook._filtered_mail_block(json.dumps(message, ensure_ascii=False), cfg, pseudonym_map)
             shown = hook._hide_encoded(shown) + "\n" + text.summary(counts)
             return _result(shown, {"report": shown})

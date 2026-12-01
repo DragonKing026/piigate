@@ -34,6 +34,7 @@ TYPES = [
     ("datetime", re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?")),
     ("time", re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")),
     ("boolean", re.compile(r"(?i)true|false|prawda|fałsz|tak|nie")),
+    ("uuid", rules.UUID_RE),  # a record identifier (any version), not personal data
     ("email", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
     ("NULL", re.compile(r"(?i)null|nil|none")),
 ]
@@ -243,8 +244,58 @@ def _symfony(lines: list[str]) -> list[list[str]] | None:
 FRAME_RE = re.compile(r"\s*(?:\+(?:-+\+)+|-+(?:\+-+)+)\s*")  # mysql +----+ (also one column), psql ----+----
 
 
+RECORD_RE = re.compile(r"\+?-\[ RECORD \d+ \][-+]*\s*")  # at position 0: -[ RECORD 1 ]---- (border 2: +-[ RECORD 1 ]-+---+)
+EXPANDED_KEY_RE = re.compile(r"[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+")  # camelCase; the rest of the identifiers is CODE_RE
+
+
+def _expanded_key(key: str) -> bool:
+    return bool(CODE_RE.fullmatch(key) or EXPANDED_KEY_RE.fullmatch(key))
+
+
+def _personal_word(key: str) -> bool:
+    """Whether a part of an identifier (split on `_.-` and camelCase) is a first name or has a surname ending — as in
+    `_safe_value`."""
+    parts = [w for k in re.split(r"[_.-]", key) for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+", k)]
+    return any(w.casefold() in rules.first_names() or rules.SURNAME_SUFFIXES.fullmatch(w.capitalize()) for w in parts)
+
+
+def _expanded(lines: list[str]) -> list[list[str]] | None:
+    """psql expanded output (`\\x`, `\\pset border 1/2`): a block `-[ RECORD n ]-` and `column | value` lines per record.
+    The columns are those of the first record; a later line with another key is a continuation of the previous value, as is a
+    wrapped value (`text+` and a line with an empty key). A key must be an identifier; a key that looks like a name is a
+    column `column_N` in the first record (a header is the only text that is shown unmasked) and a continuation later."""
+    records: list[dict[str, str]] = []
+    keys: list[str] = []  # as they stand in the output (a personal one masked)
+    real: dict[str, str] = {}  # key of the text -> its name in the output
+    last = ""
+    for ln in lines:
+        if RECORD_RE.match(ln):  # position 0: a wrapped value is indented
+            records.append({})
+            last = ""
+        elif records and "|" in ln and not FRAME_RE.fullmatch(ln):
+            key, _, value = ln.rstrip().removeprefix("|").removesuffix("|").partition("|")
+            key, value = key.strip(), value.strip()
+            name = real.get(key)
+            if name is None and key and _expanded_key(key) and len(records) == 1:
+                name = f"column_{len(keys) + 1}" if _personal_word(key) else key
+                real[key] = name
+                keys.append(name)
+            if name is None:  # no key of the table: the line continues the previous value
+                if last in records[-1]:
+                    records[-1][last] = records[-1][last].removesuffix("+") + "\n" + (f"{key} | {value}" if key else value)
+                continue
+            if name not in records[-1]:
+                records[-1][name] = value
+            last = name
+    if not records or not keys:
+        return None
+    return [keys] + [[r.get(k, "") for k in keys] for r in records]
+
+
 def _framed(lines: list[str]) -> list[list[str]] | None:
     """mysql (+----+) and psql (----+----, rows with |)."""
+    if any(RECORD_RE.match(ln) for ln in lines):
+        return None  # psql expanded: `column | value` lines are not rows of a table
     if not any(FRAME_RE.fullmatch(ln) for ln in lines):
         return None
     result = []
@@ -315,7 +366,7 @@ def _records(pairs: list[tuple[str, str]]) -> list[list[str]] | None:
 def from_text(content: str, name: str = "result") -> list[Table]:
     """Recognises a table in command output. Not recognized → FilterError (no guessing, the text is not returned)."""
     lines = content.splitlines()
-    for parser, fmt in ((_symfony, "symfony"), (_framed, "framed"), (_psql_one_column, "psql")):
+    for parser, fmt in ((_symfony, "symfony"), (_expanded, "psql expanded"), (_framed, "framed"), (_psql_one_column, "psql")):
         rows = parser(lines)
         if rows:
             return [Table(name, rows[0], rows[1:], fmt)]
@@ -460,7 +511,7 @@ def is_personal_column(name: str) -> bool:
 def _safe_value(v: str, column: str, cfg: dict) -> bool:
     v = v.strip()
     type_ = value_type(v)
-    if type_ in ("NULL", "boolean"):
+    if type_ in ("NULL", "boolean", "uuid"):
         return True
     if type_ in ("integer", "decimal"):
         return len(re.sub(r"\D", "", v.split(".")[0].split(",")[0])) <= 8

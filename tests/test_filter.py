@@ -251,6 +251,89 @@ class TestTables(unittest.TestCase):
         self.assertEqual(leaks(w.stdout + w.stderr), [])
 
 
+    # --- issue #47: UUIDs, expanded and framed psql output --------------------------------------------------------------
+
+    @staticmethod
+    def synthetic_uuids(n: int = 60) -> list[str]:
+        import random
+        import uuid
+
+        generator = random.Random(47)
+        return [str(uuid.UUID(int=generator.getrandbits(128))) for _ in range(n)]
+
+    @staticmethod
+    def framed(headers: list[str], rows: list[list[str]], border: int = 2) -> str:
+        """psql `\\pset border 2` (or 1) output of a table, as printed with the footer."""
+        widths = [max(len(c) for c in col) for col in zip(headers, *rows)]
+        rule = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+        line = lambda cells: "| " + " | ".join(c.ljust(w) for c, w in zip(cells, widths)) + " |"  # noqa: E731
+        return "\n".join([rule, line(headers), rule, *(line(r) for r in rows), rule, f"({len(rows)} rows)", ""])
+
+    def test_uuid_column_is_consistently_plain(self):
+        """issue #47: canonical UUIDs (also v7, also starting with a digit) are record identifiers — all of one column pass,
+        none of them masked."""
+        uuids = self.synthetic_uuids()
+        content = self.framed(["uuid", "id"], [[u, str(1000 + i)] for i, u in enumerate(uuids)])
+        result = table.describe(table.from_text(content), CONFIG, source="SQL result", sample_rows=len(uuids), safe_plain=True)
+        self.assertEqual([u for u in uuids if u not in result], [])
+        self.assertNotRegex(result, r"t:[0-9a-f]{6}")
+
+    def test_expanded_psql_wrapped_values_and_odd_lines(self):
+        """Review of #47: a wrapped value (`text+`, indented continuation) is part of the value, never a header; a value with
+        `RECORD` or `|` is a value; a key that is no identifier is dropped. Headers are the only text shown unmasked."""
+        name = dt.PATIENTS[1]["surname"].lower()
+        email = dt.PATIENTS[1]["email"]
+        for name_, content in (
+            ("border 1", f"-[ RECORD 1 ]--\nid | 5\nnote | zadzwonic+\n     | do pani {name}+\n     | {email}\nzip | 00950\n"),
+            ("border 2", f"+-[ RECORD 1 ]-+---+\n| id   | 5 |\n| note | zadzwonic+ |\n|      | do pani {name} |\n| zip  | 00950 |\n+---+---+\n"),
+            ("pipe and RECORD in a value", f"-[ RECORD 1 ]--\nid | 5\nnote | a | {name} | b+\n     -[ RECORD 7 ]-+\n     | {name}\nzip | 00950\n"),
+        ):
+            with self.subTest(name_):
+                tables = table.from_text(content)
+                self.assertEqual(len(tables[0].rows), 1, tables[0].rows)
+                self.assertEqual([h for h in tables[0].headers if h not in ("id", "note", "zip")], [])
+                result = table.describe(tables, CONFIG, source="SQL result", sample_rows=3, safe_plain=True)
+                self.assertNotIn(name, result.lower())
+                self.assertNotIn(email, result)
+
+    def test_expanded_psql_keys_come_from_the_first_record(self):
+        """Review of #47: the columns are those of the first record; a later line with another key continues a value; a key that
+        looks like a name is `column_N` (first record) or a continuation (later) — never a header."""
+        names = [dt.PATIENTS[1]["surname"].lower(), "jan_" + dt.PATIENTS[2]["surname"].lower(), "zenobia.przykladowska", "janKowalski"]
+        for name in names:
+            content = f"-[ RECORD 1 ]--\nid | 5\nnote | a\n{name} | x\nzip | 00950\n-[ RECORD 2 ]--\nid | 6\nnote | b\n{name} | y\nother | z\nzip | 1\n"
+            with self.subTest(name):
+                tables = table.from_text(content)
+                self.assertEqual(tables[0].headers, ["id", "note", "column_3", "zip"])
+                self.assertEqual(len(tables[0].rows), 2)
+                self.assertNotIn(name.lower(), table.describe(tables, CONFIG, source="SQL result", sample_rows=3, safe_plain=True).lower())
+        later = f"-[ RECORD 1 ]--\nid | 5\nnote | a\n-[ RECORD 2 ]--\nid | 6\nnote | b\n{names[0]} | y\n"
+        tables = table.from_text(later)
+        self.assertEqual(tables[0].headers, ["id", "note"])
+        self.assertIn(names[0], tables[0].rows[1][1])  # a value, so masked like one
+        self.assertNotIn(names[0], table.describe(tables, CONFIG, source="SQL result", sample_rows=3, safe_plain=True).lower())
+
+    def test_framed_and_expanded_psql_recognized(self):
+        uuids = self.synthetic_uuids(3)
+        framed = self.framed(["uuid", "id"], [[u, "1080"] for u in uuids])
+        expanded1 = "".join(f"-[ RECORD {i} ]" + "-" * 30 + f"\nuuid | {u}\nid   | 1080\n" for i, u in enumerate(uuids, 1))
+        expanded2 = "".join(
+            f"+-[ RECORD {i} ]-+" + "-" * 38 + f"+\n| uuid          | {u} |\n| id            | 1080{' ' * 33} |\n"
+            for i, u in enumerate(uuids, 1)
+        ) + "+---------------+" + "-" * 38 + "+\n"
+        for name, content in (("border 2", framed), ("expanded", expanded1), ("expanded border 2", expanded2)):
+            with self.subTest(name):
+                tables = table.from_text(content)
+                self.assertEqual(tables[0].headers, ["uuid", "id"])
+                self.assertEqual([r[0] for r in tables[0].rows], uuids)
+                w = subprocess.run(
+                    [str(ROOT / "bin" / "piigate"), "table", "--rows", "3"],
+                    input=content, capture_output=True, text=True, timeout=60, check=False,
+                )
+                self.assertEqual(w.returncode, 0, w.stderr)
+                self.assertTrue(all(u in w.stdout for u in uuids), w.stdout)
+
+
 @unittest.skipUnless(PRESIDIO, PRESIDIO_SKIP)
 class TestText(unittest.TestCase):
     """Free text: Presidio + Polish rules, stable pseudonyms, reversing."""
@@ -338,6 +421,48 @@ class TestText(unittest.TestCase):
         )
         pseudonyms = set(re.findall(r"PERSON_\d+", result))
         self.assertEqual(len(pseudonyms), 1, result)
+
+
+    def test_numeric_cells_only_under_a_technical_header(self):
+        """Review of #47: a whole-number cell stops being a DATE only in a table with a header, a row of the header's width and
+        a technical column (id, *_id, fk, minutes, count, status…). Everything else is as before: no header, a column shifted by
+        a `|` in a value, a birth or any other header."""
+        passes = [
+            "| id | fk |\n+---+---+\n| 7 | 2024 |", "| id | user_id |\n| 7 | 1080 |", "| id | minutes |\n| 7 | 1080 |",
+            "id\tfk\n7\t2024", "| id | fk_user |\n| 7 | 1999 |", "id | qty\n7 | 2024",
+        ]
+        stays = [
+            "| fk | 2024 |", "| 2024 |", "| rok_urodzenia | 1985 |", "| ur | 1985 |", "urodzony\t1985",
+            "| id | rok |\n| 7 | 1985 |", "| id | data urodzenia |\n+---+---+\n| 7 | 1985 |",
+            "| id | opis | fk |\n| 7 | a | b | 2024 |",  # a `|` in a value shifts the columns
+            "| id | born |\n| 7 | 1985 |", "| id | rocznik |\n| 7 | 1985 |", "| id | yob |\n| 7 | 1985 |",
+            "| id | fk |\n| 7 | 2024 | extra |", "| nr_urodzenia | x |\n| 1985 | 2 |",
+        ]
+        for case in passes:
+            with self.subTest(case):
+                self.assertNotIn("DATE_", text.filter_text(case, CONFIG)[0])
+        # the same lines under the old rules are the verdict of the engine: whatever it says stays
+        engine = {c: [f.type_ for f in engines.presidio(c, CONFIG)] for c in stays}
+        for case in stays:
+            with self.subTest(case):
+                kept = text.filter_text(case, CONFIG)[0]
+                self.assertEqual("DATE_" in kept, "DATE" in engine[case], kept)
+
+    def test_uuids_and_integer_cells_pass(self):
+        """issue #47: a canonical UUID is not cut by a phone/date/number hit; a whole-number cell (a foreign key 2024, minutes
+        1080) is not a DATE — in the library and in `piigate text`. Real dates stay masked."""
+        uuids = TestTables.synthetic_uuids(300)
+        for u in uuids:
+            self.assertEqual(text.filter_text(u, CONFIG)[0], u, u)
+            self.assertEqual(text.filter_text(f"id: {u}", CONFIG)[0], f"id: {u}", u)
+        content = TestTables.framed(["uuid", "fk", "minutes"], [[uuids[0], "2024", "1080"], [uuids[1], "1999", "1200"]])
+        self.assertEqual(text.filter_text(content, CONFIG)[0], content)
+        w = subprocess.run([str(ROOT / "bin" / "piigate"), "text"], input=content, capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(w.returncode, 0, w.stderr)
+        self.assertTrue(all(c in w.stdout for c in (uuids[0], uuids[1], "2024", "1999", "1080", "1200")), w.stdout)
+        for kept in ("Pacjent urodzony 12.03.1985 r.", "data: 2024-05-01", "ur. 01.05.2024", "| 01.05.2024 |", "| 2024-05-01 |"):
+            with self.subTest(kept):
+                self.assertRegex(text.filter_text(kept, CONFIG)[0], r"DATE_\d")
 
 
 class TestGate(unittest.TestCase):

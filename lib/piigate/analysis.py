@@ -257,6 +257,22 @@ class MailClient:
     """Minimal stdio MCP client of a Thunderbird MCP server — only searchMessages and getMessage."""
 
     TIMEOUT_S = 60
+    # Kinds of an `isError` result of getMessage, from the messages of Thunderbird MCP 0.10.0 (extension/mcp_server/api.js);
+    # (substring of the server's text in lower case, the fixed words shown). Only these words ever leave: the text of the
+    # server may carry any data in any encoding, so it is never quoted, filtered or logged — a closed list, not a filter.
+    ERROR_KINDS = (
+        ("is disabled in extension options", "tool disabled in the add-on options"),
+        ("folder not found", "folder not found"),
+        ("message not found", "message not found"),
+        ("not accessible", "account not accessible"),
+        ("too large", "message too large"),
+        ("exceeds the", "message too large"),
+        ("deadline exceeded", "timeout"),
+        ("timed out", "timeout"),
+        ("failed to", "read failed"),
+        ("zero size", "read failed"),
+        ("could not access", "read failed"),
+    )
 
     def __init__(self, command: list[str]):
         self.p = subprocess.Popen(
@@ -275,8 +291,11 @@ class MailClient:
             raise
 
     def _send(self, o: dict) -> None:
-        self.p.stdin.write((json.dumps(o) + "\n").encode("utf-8"))
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write((json.dumps(o) + "\n").encode("utf-8"))
+            self.p.stdin.flush()
+        except BrokenPipeError:  # the server exited before it read the request
+            raise FilterError("Thunderbird MCP: no response (is Thunderbird running?)") from None
 
     def _line(self) -> bytes:
         """One line from the server; own buffer over the raw descriptor, so select() sees every pending byte."""
@@ -301,16 +320,34 @@ class MailClient:
             if not line.strip():
                 continue
             m = json.loads(line)
+            if not isinstance(m, dict):
+                continue
             if m.get("id") == self.n:
+                # nothing of the remote answer goes into a refusal (and the log) but fixed words and a numeric code
                 if "error" in m:
-                    raise FilterError(f"Thunderbird MCP: error {m['error'].get('code')}")
+                    error = m["error"]
+                    code = error.get("code") if isinstance(error, dict) else None
+                    if isinstance(code, int) and not isinstance(code, bool):
+                        raise FilterError(f"Thunderbird MCP: error {code}")
+                    raise FilterError("Thunderbird MCP: error")
+                if not isinstance(m.get("result"), dict):
+                    raise FilterError("Thunderbird MCP: malformed response")
                 return m["result"]
+
+    def _reason(self, error_text: str, arguments: dict | None = None) -> str:
+        """` (kind)` of an error of the server: fixed words of the recognised kind (ERROR_KINDS), else `unrecognized error`.
+        Nothing of the server's text or of the call's arguments is returned."""
+        lowered = error_text.lower()
+        kind = next((words for needle, words in self.ERROR_KINDS if needle in lowered), "unrecognized error")
+        return f": {kind}"
 
     def tool(self, name: str, arguments: dict):
         result = self._rpc("tools/call", {"name": name, "arguments": arguments})
-        text_ = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+        content = result.get("content")
+        blocks = [c for c in content if isinstance(c, dict) and c.get("type") == "text"] if isinstance(content, list) else []
+        text_ = "".join(c["text"] for c in blocks if isinstance(c.get("text"), str))
         if result.get("isError"):
-            raise FilterError(f"Thunderbird MCP: {name} returned an error")
+            raise FilterError(f"Thunderbird MCP: {name} returned an error{self._reason(text_, arguments)}")
         try:
             return json.loads(text_)
         except ValueError:
@@ -368,7 +405,7 @@ def fetch_mail(
         resp = client.tool(
             "getMessage", {"messageId": m.get("id") or m.get("messageId"), "folderPath": m["folderPath"], "rawSource": True}
         )
-        if not isinstance(resp, dict) or not resp.get("rawSource"):
+        if not isinstance(resp, dict) or not isinstance(resp.get("rawSource"), str) or not resp["rawSource"]:
             raise FilterError("Thunderbird MCP: no message source (encrypted, or no offline copy)")
         return "message.eml", resp["rawSource"].encode("latin-1", "replace")
     finally:

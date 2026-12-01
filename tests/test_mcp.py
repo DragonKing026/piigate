@@ -275,6 +275,129 @@ class TestPiigateServer(unittest.TestCase):
         self.assertNotIn("przyklad-firma", str(caught.exception))
         self.assertIn("mail server #", str(caught.exception))  # a number, never the server's command
 
+    def _error_server(self, template: str) -> list[str]:
+        """A mail server whose every tool call is an `isError` result; `template` is its error text with {folder}, {id} (the
+        arguments of the call, as received) in it."""
+        return ["python3", "-I", "-c", (
+            "import json,sys\nfor l in sys.stdin:\n m=json.loads(l); i=m.get('id')\n"
+            " if m.get('method')=='initialize': r={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'x','version':'0'}}\n"
+            " elif m.get('method')=='tools/call':\n"
+            "  a=m['params']['arguments']\n"
+            f"  e={template!r}.format(folder=a['folderPath'], id=a['messageId'])\n"
+            "  r={'isError':True,'content':[{'type':'text','text':json.dumps({'error':e})}]}\n"
+            " else: continue\n"
+            " print(json.dumps({'jsonrpc':'2.0','id':i,'result':r}),flush=True)\n"
+        )]
+
+    def _error_reason(self, template: str) -> str:
+        from piigate import FilterError, analysis
+        from piigate.pseudonym_map import PseudonymMap
+
+        pseudonym_map = PseudonymMap()
+        cfg = config.load()
+        cfg["anonymization"]["mail_mcp"] = [self._error_server(template)]
+        with self.assertRaises(FilterError) as caught:
+            analysis.get_mail(pseudonym_map.mail_handle(FAKE_MESSAGE_ID), pseudonym_map.mail_handle(FAKE_FOLDER), cfg, pseudonym_map)
+        return str(caught.exception)
+
+    def test_mail_get_error_reason_is_a_known_kind(self):
+        """Issue #44: every message of Thunderbird MCP 0.10.0 gives its kind (fixed words) in the refusal."""
+        known = {
+            "Tool 'getMessage' is disabled in extension options": "tool disabled",
+            "Folder not found: {folder}": "folder not found",
+            "Message not found: {id}": "message not found",
+            "Account not accessible for folder: {folder}": "account not accessible",
+            "message too large (> 52428800 bytes)": "message too large",
+            "Message structured output exceeds the 50 MiB output budget": "message too large",
+            "message read deadline exceeded": "timeout",
+            "Failed to get message": "read failed",
+            "Failed to read raw source": "read failed",
+            "Message has zero size - cannot read raw source": "read failed",
+            "Could not access folder database": "read failed",
+            "something nobody has seen": "unrecognized error",
+        }
+        for message, kind in known.items():
+            with self.subTest(message):
+                shown = self._error_reason(message)
+                self.assertTrue(shown.endswith(f"returned an error: {kind}") or kind in shown, shown)
+                self.assertNotIn("przyklad-firma", shown)
+                self.assertNotIn(FAKE_MESSAGE_ID.split("@")[0], shown)
+
+    def test_mail_get_protocol_errors_quote_nothing(self):
+        """Review of #44: a JSON-RPC error or a malformed answer puts nothing of the remote text into the refusal (and the log)
+        but fixed words; a numeric code is the only thing that passes."""
+        from piigate import FilterError, analysis
+        from piigate.pseudonym_map import PseudonymMap
+
+        email = "jan.syntetyczny@example.com"
+        cases = {
+            "code as text": ({"code": email, "message": email}, "error"),
+            "code bool": ({"code": True}, "error"),
+            "error as text": (email, "error"),
+            "numeric code": ({"code": -32000, "message": email}, "error -32000"),
+        }
+        for name, (error, expected) in cases.items():
+            with self.subTest(name):
+                server = ["python3", "-I", "-c", (
+                    "import json,sys\nfor l in sys.stdin:\n m=json.loads(l); i=m.get('id')\n"
+                    " if m.get('method')=='initialize': print(json.dumps({'jsonrpc':'2.0','id':i,'result':{'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'x','version':'0'}}}),flush=True)\n"
+                    f" elif m.get('method')=='tools/call': print(json.dumps({{'jsonrpc':'2.0','id':i,'error':{error!r}}}),flush=True)\n"
+                )]
+                cfg = config.load()
+                cfg["anonymization"]["mail_mcp"] = [server]
+                with self.assertRaises(FilterError) as caught:
+                    analysis.get_mail("12345", "INBOX", cfg, PseudonymMap())
+                self.assertTrue(str(caught.exception).endswith(f"Thunderbird MCP: {expected}"), str(caught.exception))
+        for name, result in (("content text", {"isError": True, "content": [email]}), ("content str", {"isError": True, "content": email})):
+            with self.subTest(name):
+                server = ["python3", "-I", "-c", (
+                    "import json,sys\nfor l in sys.stdin:\n m=json.loads(l); i=m.get('id')\n"
+                    " r={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'x','version':'0'}}\n"
+                    f" if m.get('method')=='tools/call': r={result!r}\n"
+                    " if m.get('method')!='notifications/initialized': print(json.dumps({'jsonrpc':'2.0','id':i,'result':r}),flush=True)\n"
+                )]
+                cfg = config.load()
+                cfg["anonymization"]["mail_mcp"] = [server]
+                with self.assertRaises(FilterError) as caught:
+                    analysis.get_mail("12345", "INBOX", cfg, PseudonymMap())
+                self.assertNotIn("syntetyczny", str(caught.exception))
+
+    def test_mail_get_error_reason_never_quotes_the_server(self):
+        """Review of #44: the error text of the server is never shown or logged, in whatever encoding — an address
+        (percent, double percent, HTML entities, `[at]`, spaced letters, `\\u0040`, hex, base64), a surname in base64 or
+        quoted-printable (also in lower case), the call's own identifiers."""
+        import base64
+        import urllib.parse
+
+        email, name = "jan.syntetyczny@example.com", dt.PATIENTS[0]["surname"]
+        cases = [
+            f"No user {email}",
+            "No user jan.syntetyczny&#64;example.com",
+            "No user jan.syntetyczny&commat;example.com",
+            "".join(f"&#{ord(c)};" for c in email),
+            urllib.parse.quote(email, safe=""),
+            urllib.parse.quote(urllib.parse.quote(email, safe=""), safe=""),
+            "No user jan.syntetyczny [at] example.com",
+            "No user " + " ".join(email),
+            "No user jan.syntetyczny\\u0040example.com",
+            "No user " + email.encode().hex(),
+            "No user " + base64.b64encode(email.encode()).decode(),
+            "Bad " + base64.b64encode(name.encode()).decode(),
+            "Bad " + "".join(f"={b:02x}" for b in name.encode()),
+            "Bad " + "".join(f"={b:02X}" for b in name.encode()),
+            "Folder not found: imap://rozliczenia%40przyklad-firma.test@mail.przyklad-firma.test/X",
+            "Folder not found: imap:/rozliczenia@przyklad-firma.test/X",
+            "Folder not found: {folder}",
+            "Message not found: {id}",
+        ]
+        for template in cases:
+            with self.subTest(template):
+                shown = self._error_reason(template)
+                self.assertRegex(shown, r"returned an error: [a-z' -]+$")
+                for part in ("syntetyczny", "przyklad-firma", "example", "rozliczenia", name, name.lower(), "MAILREF", "imap"):
+                    self.assertNotIn(part, shown)
+                self.assertEqual(leaks(shown), [])
+
     @unittest.skipUnless(PRESIDIO, "the Presidio container is not reachable")
     def test_search(self):
         """Pattern = a surname from the data — the result (text and structuredContent) has neither the surname nor other
