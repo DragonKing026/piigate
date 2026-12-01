@@ -291,8 +291,11 @@ class MailClient:
             raise
 
     def _send(self, o: dict) -> None:
-        self.p.stdin.write((json.dumps(o) + "\n").encode("utf-8"))
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write((json.dumps(o) + "\n").encode("utf-8"))
+            self.p.stdin.flush()
+        except BrokenPipeError:  # the server exited before it read the request
+            raise FilterError("Thunderbird MCP: no response (is Thunderbird running?)") from None
 
     def _line(self) -> bytes:
         """One line from the server; own buffer over the raw descriptor, so select() sees every pending byte."""
