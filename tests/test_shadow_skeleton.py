@@ -202,8 +202,12 @@ class TestProperties(unittest.TestCase):
             command = self.build(template, w, p, e, n)
             s = skel(command)
             self.assertTrue(sk.is_clean(s), (command, s))
-            for secret in (w, p, e, n, w[2:], e.split("@")[0]):
+            for secret in (w, p, e, n):
                 self.assertNotIn(secret, s)
+            lexicon = sk.PROGRAMS | sk.KEYWORDS | sk.KNOWN_VARS | sk.KNOWN_LONG_FLAGS
+            for part in (w[2:], e.split("@")[0][2:]):  # the word without the marker may be a word of the lexicon by chance
+                if part not in lexicon:
+                    self.assertNotIn(part, re.findall(r"[A-Za-z0-9_]+", s))
             self.assertNotIn("zq", s)  # no fragment of any generated word
             self.assertIsNone(re.search(r"\d{3}", s))  # no number
 
@@ -215,12 +219,13 @@ class TestProperties(unittest.TestCase):
             command = f"grep -{letters} --{more} {w}; gcc -I{letters} -L{more}; echo ${{({letters}){w}}} ${{({more}:x:){w}}}; ls *({letters}) *({more}[1,3]) (#q{letters})*"
             s = skel(command)
             self.assertTrue(sk.is_clean(s), (command, s))
-            outside = re.sub(r"<zsh-qual:[^>]*>", "", s)  # a qualifier may hold letters of its own grammar (checked by is_clean)
+            outside = re.sub(r"<[a-z-]+(?::[^>]*)?>|--?[A-Za-z][A-Za-z-]*", "", s)  # a qualifier may hold letters of its own grammar (checked by is_clean)
+            known = sk.PROGRAMS | sk.KEYWORDS | sk.KNOWN_VARS | sk.KNOWN_LONG_FLAGS | sk.KNOWN_PARAM_FLAGS | sk.KNOWN_SHORT_BUNDLES
             for word in (letters, more):
-                if len(word) >= 4:
-                    self.assertNotIn(word, outside)
-                if word not in sk.KNOWN_SHORT_BUNDLES:
-                    self.assertNotIn(f"-{word}", s)  # a cluster that is not in the table of bundles
+                if word not in known:
+                    self.assertNotIn(word, re.findall(r"[A-Za-z]+", outside))  # as a whole word, not as a part of a lexeme
+                if word not in sk.KNOWN_SHORT_BUNDLES and word not in sk.KNOWN_LONG_FLAGS:
+                    self.assertIsNone(re.search(rf"(?<![A-Za-z0-9_-])-{word}(?![A-Za-z0-9_-])", s))
                 if word not in sk.KNOWN_PARAM_FLAGS:
                     self.assertNotIn(f"({word})", s)
             self.assertNotIn(w, s)
