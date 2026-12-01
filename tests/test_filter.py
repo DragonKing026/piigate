@@ -296,6 +296,23 @@ class TestTables(unittest.TestCase):
                 self.assertNotIn(name, result.lower())
                 self.assertNotIn(email, result)
 
+    def test_expanded_psql_keys_come_from_the_first_record(self):
+        """Review of #47: the columns are those of the first record; a later line with another key continues a value; a key that
+        looks like a name is `column_N` (first record) or a continuation (later) — never a header."""
+        names = [dt.PATIENTS[1]["surname"].lower(), "jan_" + dt.PATIENTS[2]["surname"].lower(), "zenobia.przykladowska", "janKowalski"]
+        for name in names:
+            content = f"-[ RECORD 1 ]--\nid | 5\nnote | a\n{name} | x\nzip | 00950\n-[ RECORD 2 ]--\nid | 6\nnote | b\n{name} | y\nother | z\nzip | 1\n"
+            with self.subTest(name):
+                tables = table.from_text(content)
+                self.assertEqual(tables[0].headers, ["id", "note", "column_3", "zip"])
+                self.assertEqual(len(tables[0].rows), 2)
+                self.assertNotIn(name.lower(), table.describe(tables, CONFIG, source="SQL result", sample_rows=3, safe_plain=True).lower())
+        later = f"-[ RECORD 1 ]--\nid | 5\nnote | a\n-[ RECORD 2 ]--\nid | 6\nnote | b\n{names[0]} | y\n"
+        tables = table.from_text(later)
+        self.assertEqual(tables[0].headers, ["id", "note"])
+        self.assertIn(names[0], tables[0].rows[1][1])  # a value, so masked like one
+        self.assertNotIn(names[0], table.describe(tables, CONFIG, source="SQL result", sample_rows=3, safe_plain=True).lower())
+
     def test_framed_and_expanded_psql_recognized(self):
         uuids = self.synthetic_uuids(3)
         framed = self.framed(["uuid", "id"], [[u, "1080"] for u in uuids])
@@ -406,19 +423,30 @@ class TestText(unittest.TestCase):
         self.assertEqual(len(pseudonyms), 1, result)
 
 
-    def test_birth_year_cells_stay_masked(self):
-        """Review of #47: a whole-number cell is a number — unless a birth marker is in its line or in its column's header."""
-        masked = [
-            "| rok_urodzenia | 1985 |", "| data_urodzenia | 1985 |", "| ur | 1985 |", "urodzony\t1985", "| dob | 1985 |",
-            "| data urodzenia | id |\n+---+---+\n| 1985 | 7 |", "| id | data urodzenia |\n+---+---+\n| 7 | 1985 |",
-            "data urodzenia\tid\n1985\t7",
+    def test_numeric_cells_only_under_a_technical_header(self):
+        """Review of #47: a whole-number cell stops being a DATE only in a table with a header, a row of the header's width and
+        a technical column (id, *_id, fk, minutes, count, status…). Everything else is as before: no header, a column shifted by
+        a `|` in a value, a birth or any other header."""
+        passes = [
+            "| id | fk |\n+---+---+\n| 7 | 2024 |", "| id | user_id |\n| 7 | 1080 |", "| id | minutes |\n| 7 | 1080 |",
+            "id\tfk\n7\t2024", "| id | fk_user |\n| 7 | 1999 |", "id | qty\n7 | 2024",
         ]
-        for case in masked:
-            with self.subTest(case):
-                self.assertRegex(text.filter_text(case, CONFIG)[0], r"DATE_\d")
-        for case in ("| Jan Kowalski | 1985 |", "| fk | 2024 |", "| id | minutes |\n| 7 | 1080 |"):
+        stays = [
+            "| fk | 2024 |", "| 2024 |", "| rok_urodzenia | 1985 |", "| ur | 1985 |", "urodzony\t1985",
+            "| id | rok |\n| 7 | 1985 |", "| id | data urodzenia |\n+---+---+\n| 7 | 1985 |",
+            "| id | opis | fk |\n| 7 | a | b | 2024 |",  # a `|` in a value shifts the columns
+            "| id | born |\n| 7 | 1985 |", "| id | rocznik |\n| 7 | 1985 |", "| id | yob |\n| 7 | 1985 |",
+            "| id | fk |\n| 7 | 2024 | extra |", "| nr_urodzenia | x |\n| 1985 | 2 |",
+        ]
+        for case in passes:
             with self.subTest(case):
                 self.assertNotIn("DATE_", text.filter_text(case, CONFIG)[0])
+        # the same lines under the old rules are the verdict of the engine: whatever it says stays
+        engine = {c: [f.type_ for f in engines.presidio(c, CONFIG)] for c in stays}
+        for case in stays:
+            with self.subTest(case):
+                kept = text.filter_text(case, CONFIG)[0]
+                self.assertEqual("DATE_" in kept, "DATE" in engine[case], kept)
 
     def test_uuids_and_integer_cells_pass(self):
         """issue #47: a canonical UUID is not cut by a phone/date/number hit; a whole-number cell (a foreign key 2024, minutes

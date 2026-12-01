@@ -58,15 +58,32 @@ def _skip_pseudonyms(fragments: list[Fragment], text: str) -> list[Fragment]:
     return [f for f in fragments if not any(s <= f.start and f.end <= k for s, k in taken)]
 
 
-BIRTH_CELL_RE = re.compile(rf"(?:{rules.BIRTH_MARKER_RE.pattern})|\bur\b")  # the marker of rules, also a bare `ur` label
-CELL_SEPARATORS_RE = re.compile(r"[|\t]")
+# headers of columns that hold a technical number (a key, a count, minutes of the day, a position): the only columns whose
+# whole-number cells are not taken for a date; any other header — also none — leaves the NER verdict as it is
+TECHNICAL_HEADER_RE = re.compile(
+    r"(?i)(?:id|[\w.]*_id|id_[\w.]+|[a-z]+Id|fk|[\w.]*_fk|fk_[\w.]+|minutes|minuty|[\w.]*_min|count|liczba|qty"
+    r"|sort|position|order|kolejnosc|status|version|port|code|number|nr)"
+)
+FRAME_LINE_RE = re.compile(r"[\s+|-]*")
+
+
+def _cells(line: str) -> list[str]:
+    line = line.strip()
+    if "|" in line:
+        return [c.strip() for c in line.removeprefix("|").removesuffix("|").split("|")]
+    return [c.strip() for c in line.split("\t")]
 
 
 def _drop_numeric_cells(text: str, fragments: list[Fragment]) -> list[Fragment]:
-    """NER takes a whole-number cell of a table (`| 2024 |`, minutes of the day, a foreign key) for a date — the cell is a number.
-    Only a DATE hit that is nothing but 3-4 digits and a whole cell between `|` or tabs is dropped. It stays a date when
-    the line carries a birth marker (`| rok_urodzenia | 1985 |`, `urodzony<TAB>1985`) or the header of its column does
-    (the first line of the table block); a date with separators and a year in a sentence are not touched (issue #47)."""
+    """NER takes a whole-number cell of a table (`| 2024 |`, minutes of the day, a foreign key) for a date. Such a DATE hit
+    (only 3-4 digits, a whole cell between `|` or tabs) is dropped ONLY when the table block above has a recognised header
+    (its first line that is not a frame), the row has as many cells as the header and the header of this column is a
+    technical identifier (TECHNICAL_HEADER_RE, not a personal or birth column). In every other case — no header, a shifted
+    column (a `|` in a value), any other header — the hit stays as it was (issue #47)."""
+    from . import table  # table imports this module
+
+    def technical(header: str) -> bool:
+        return bool(TECHNICAL_HEADER_RE.fullmatch(header)) and not table.is_personal_column(header) and not rules.BIRTH_MARKER_RE.search(header.casefold())
 
     def cell(f: Fragment) -> bool:
         if f.type_ != "DATE" or not re.fullmatch(r"\d{3,4}", text[f.start : f.end]):
@@ -79,23 +96,23 @@ def _drop_numeric_cells(text: str, fragments: list[Fragment]) -> list[Fragment]:
             return False
         if not (before.endswith(("|", "\t")) and (after == "" or after.startswith(("|", "\t", "\r")))):
             return False
-        if BIRTH_CELL_RE.search(line.casefold()):
-            return False
-        # the header of the column: the first line of the block of table lines above (frame lines skipped)
-        above = text[:line_start].split("\n")[:-1]
         block: list[str] = []
-        for previous in reversed(above):
-            if CELL_SEPARATORS_RE.search(previous) or re.fullmatch(r"[\s+|-]*", previous) and previous.strip():
+        for previous in reversed(text[:line_start].split("\n")[:-1]):
+            if previous.strip() and ("|" in previous or "\t" in previous or FRAME_LINE_RE.fullmatch(previous)):
                 block.append(previous)
             else:
                 break
-        header = next((ln for ln in reversed(block) if not re.fullmatch(r"[\s+|-]*", ln)), None)
-        if header is not None:
-            column = len(CELL_SEPARATORS_RE.split(text[line_start : f.start]))
-            parts = CELL_SEPARATORS_RE.split(header)
-            if BIRTH_CELL_RE.search((parts[column - 1] if column - 1 < len(parts) else "").casefold()):
-                return False
-        return True
+        header = next((ln for ln in reversed(block) if not FRAME_LINE_RE.fullmatch(ln)), None)
+        if header is None:
+            return False
+        names, row = _cells(header), _cells(line)
+        if len(names) != len(row) or not all(n and not n.isdigit() for n in names):
+            return False
+        column = len(re.split(r"[|\t]", text[line_start : f.start]))
+        if "|" in line:
+            column -= 1 if line.lstrip().startswith("|") else 0
+        index = column - 1
+        return 0 <= index < len(names) and technical(names[index])
 
     return [f for f in fragments if not cell(f)]
 

@@ -252,12 +252,21 @@ def _expanded_key(key: str) -> bool:
     return bool(CODE_RE.fullmatch(key) or EXPANDED_KEY_RE.fullmatch(key))
 
 
+def _personal_word(key: str) -> bool:
+    """Whether a part of an identifier (split on `_.-` and camelCase) is a first name or has a surname ending — as in
+    `_safe_value`."""
+    parts = [w for k in re.split(r"[_.-]", key) for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+", k)]
+    return any(w.casefold() in rules.first_names() or rules.SURNAME_SUFFIXES.fullmatch(w.capitalize()) for w in parts)
+
+
 def _expanded(lines: list[str]) -> list[list[str]] | None:
     """psql expanded output (`\\x`, `\\pset border 1/2`): a block `-[ RECORD n ]-` and `column | value` lines per record.
-    A value that psql wrapped (`text+` and a line with an empty key) is joined to the previous value; a line whose key is
-    not an identifier is dropped — a header is the only text that is shown, so it must never be a value."""
+    The columns are those of the first record; a later line with another key is a continuation of the previous value, as is a
+    wrapped value (`text+` and a line with an empty key). A key must be an identifier; a key that looks like a name is a
+    column `column_N` in the first record (a header is the only text that is shown unmasked) and a continuation later."""
     records: list[dict[str, str]] = []
-    keys: list[str] = []
+    keys: list[str] = []  # as they stand in the output (a personal one masked)
+    real: dict[str, str] = {}  # key of the text -> its name in the output
     last = ""
     for ln in lines:
         if RECORD_RE.match(ln):  # position 0: a wrapped value is indented
@@ -266,18 +275,18 @@ def _expanded(lines: list[str]) -> list[list[str]] | None:
         elif records and "|" in ln and not FRAME_RE.fullmatch(ln):
             key, _, value = ln.rstrip().removeprefix("|").removesuffix("|").partition("|")
             key, value = key.strip(), value.strip()
-            if not key:  # continuation of the previous value
-                if last and last in records[-1]:
-                    records[-1][last] = records[-1][last].removesuffix("+") + "\n" + value
+            name = real.get(key)
+            if name is None and key and _expanded_key(key) and len(records) == 1:
+                name = f"column_{len(keys) + 1}" if _personal_word(key) else key
+                real[key] = name
+                keys.append(name)
+            if name is None:  # no key of the table: the line continues the previous value
+                if last in records[-1]:
+                    records[-1][last] = records[-1][last].removesuffix("+") + "\n" + (f"{key} | {value}" if key else value)
                 continue
-            if not _expanded_key(key):
-                last = ""
-                continue
-            if key not in records[-1]:
-                records[-1][key] = value
-            last = key
-            if key not in keys:
-                keys.append(key)
+            if name not in records[-1]:
+                records[-1][name] = value
+            last = name
     if not records or not keys:
         return None
     return [keys] + [[r.get(k, "") for k in keys] for r in records]
