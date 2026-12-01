@@ -386,7 +386,7 @@ decided. The gate's answer is final: the second judge runs in a forked child tha
 after one second (a hung `shfmt` included), and an error or timeout in it changes nothing. It exists to measure, on your
 own commands, how often the two front-ends differ — it is not a new gate and nothing here promises that it becomes one.
 
-What is stored — numbers only, in `shell-shadow.json` in the filter's data directory (mode 0600, written under a lock,
+What is stored — numbers in `shell-shadow.json` in the filter's data directory (mode 0600, written under a lock,
 at most 60 days, a few KB, in a directory created with mode 0700; a busy lock or a failed write only loses a count — the shadow never waits; the gate treats it like the map: the agent can neither read nor write it):
 
 - per day, a count for each of: `same-allow`, `same-deny`, `old-deny-new-allow`, `old-allow-new-deny`, `parse-error`,
@@ -401,13 +401,42 @@ at most 60 days, a few KB, in a directory created with mode 0700; a busy lock or
 - for `parse-error`, the kind of the error as a fixed label (`syntax-error:bash`, `syntax-error:zsh`, `too-long`, `shfmt-timeout`, `unsupported-word-part:<shfmt node type>`, …; a node type only from a closed list, else `other`; never the shfmt message);
 - a histogram of the time in milliseconds, in fixed buckets.
 
-Never stored: the command, a path, a file or variable name, an argument, or the text of a reason.
+Second file, next to it: `shell-shadow-skeletons.json` (same directory, lock and mode 0600) — anonymous **skeletons** of the
+commands on which the two gates differ (`old-deny-new-allow`, `old-allow-new-deny`) or the parser failed (`parse-error`), so
+that a fix can be aimed at the right construct. At most 500 different skeletons; each has the category, the codes of the two
+gates (the same fixed labels as above; `allow` for a gate that let the command through), for `old-deny-new-allow` the cause, for
+`parse-error` the operator or keyword at the position `shfmt` reported (never a word), a count, and the first and last **day**
+seen (no time of a single call). Beyond the limit only a counter of the skipped ones grows; a failure to build a skeleton only
+raises an error counter and never touches the decision. A skeleton keeps the structure of the command and turns every word into
+a class:
+
+```text
+ls -la /home/<user>/x | grep secret > out.txt 2>&1   →   ls -la <path> | grep <word> > <word> 2>&1
+FOO=1 ./run.sh --token=abc $(cat f)                  →   <var>=<number> <cmd> <word> $(cat <word>)
+for f in **/*.csv(.N); do print ${(f)$(cat $f)}; done →   for <var> in **/*<word><zsh-qual:.N> ; do print ${(f)<sub>} ; done
+cat <<EOF … body … EOF                               →   cat << <heredoc>
+```
+
+What a skeleton can hold, and nothing else: a program name only at a command position and only from a closed list of shells,
+builtins and common tools (any other is `<cmd>`); a flag only after such a program, without its value, and only from a closed list
+of long options or a short cluster of a few plain letters (any other is `<flag>`); operators and constructs (`|`, `&&`, `;`,
+redirections, `$(…)`, backticks, `<(…)`, `=(…)`, `for`/`while`/`if`/`case`/`function`, `${…}` as its kind with the zsh flag
+letters but not the operand, `*`, `**`, `?`, `[]`, zsh qualifiers as `<zsh-qual:flags>` with letters and no value or code);
+`NAME=` or `$NAME` only for a name from a closed list of well-known variables, else `<var>`; every other word as `<word>`,
+`<path>`, `<quoted>`, `<number>`; a heredoc body is never read. So an argument, a path, a file name, the value of a variable, the
+text of a quote or a heredoc, and the length of any of them, are not in it. The skeleton is built by a small lexer over the raw
+text (`lib/piigate/shadow_skeleton.py`), not from the syntax tree, so it exists also when `shfmt` could not parse the line; it
+is checked against the same closed lists before it is written and again when it is read, and an item that fails is dropped.
+
+Never stored: the command, a path, a file or variable name (outside the closed lists), an argument, a quoted text or heredoc
+body, or the text of a reason.
 
 ```bash
-piigate shadow          # the totals, the reasons and the parse-error kinds (counts only; also allowed for the agent)
+piigate shadow          # the totals, the reasons and the parse-error kinds, and how many skeletons are stored (also allowed for the agent)
+piigate shadow --skeletons [--top N]   # the most frequent skeletons per category and pair of gate codes (default 30 per category)
 piigate shadow-on       # sets "shell_shadow": true in ~/.config/piigate/config.json (human only)
 piigate shadow-off      # sets it back to false (human only)
-piigate shadow-reset    # deletes the counts (human only)
+piigate shadow-reset    # deletes the counts and the skeletons (human only)
 ```
 
 Or edit `~/.config/piigate/config.json` yourself: `{"shell_shadow": true}`. `shfmt` v3.14.1 is bundled for linux and
