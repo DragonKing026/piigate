@@ -24,7 +24,6 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import quote, unquote
 
 from . import FilterError, anonymization, config, files, table, text
 from .pseudonym_map import PseudonymMap
@@ -254,22 +253,28 @@ def mail_servers(cfg: dict) -> list[list[str]]:
     return servers
 
 
-URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
-
-
 class MailClient:
     """Minimal stdio MCP client of a Thunderbird MCP server — only searchMessages and getMessage."""
 
     TIMEOUT_S = 60
-    REASON_MAX = 200
-    # an encoded string too short for hook.ENCODED_RUN (a base64 surname: `S293YWxza2k=`, one quoted-printable byte): a word of
-    # 8+ characters with a digit, a symbol of base64 or a capital letter inside, or any `=XX` byte
-    SHORT_ENCODED_RE = re.compile(r"(?<![\w+/=])(?=[A-Za-z0-9+/]*[0-9+/])[A-Za-z0-9+/]{8,}={0,2}|(?<![\w+/=])[A-Za-z][a-z]*[A-Z][A-Za-z0-9]{6,}|=[0-9A-F]{2}")
+    # Kinds of an `isError` result of getMessage, from the messages of Thunderbird MCP 0.10.0 (extension/mcp_server/api.js);
+    # (substring of the server's text in lower case, the fixed words shown). Only these words ever leave: the text of the
+    # server may carry any data in any encoding, so it is never quoted, filtered or logged — a closed list, not a filter.
+    ERROR_KINDS = (
+        ("is disabled in extension options", "tool disabled in the add-on options"),
+        ("folder not found", "folder not found"),
+        ("message not found", "message not found"),
+        ("not accessible", "account not accessible"),
+        ("too large", "message too large"),
+        ("exceeds the", "message too large"),
+        ("deadline exceeded", "timeout"),
+        ("timed out", "timeout"),
+        ("failed to", "read failed"),
+        ("zero size", "read failed"),
+        ("could not access", "read failed"),
+    )
 
-    def __init__(self, command: list[str], cfg: dict | None = None, pseudonym_map: PseudonymMap | None = None):
-        # cfg: the configuration for filtering the server's error text (without it a refusal carries no reason)
-        self.cfg = cfg
-        self.pseudonym_map = pseudonym_map or PseudonymMap()
+    def __init__(self, command: list[str]):
         self.p = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
@@ -317,34 +322,12 @@ class MailClient:
                     raise FilterError(f"Thunderbird MCP: error {m['error'].get('code')}")
                 return m["result"]
 
-    def _reason(self, error_text: str, arguments: dict) -> str:
-        """` (reason)` from the error text of the server, only after the same treatment as the output of a mail tool: the
-        identifiers of the call (resolved message id and folder URI, also percent-encoded) back to MAILREF handles, percent
-        encoding decoded so that the rules see an address, the mail filter (`hook._filtered_mail_block`), encoded runs hidden,
-        then cut to REASON_MAX characters. The raw text is never returned — when it cannot be treated (no configuration,
-        engine down), there is no reason."""
-        if self.cfg is None or not error_text.strip():
-            return ""
-        try:
-            import hook  # lib/hook.py: the filter of mail tool outputs (on sys.path in the server, the hooks and the CLI)
-
-            try:
-                parsed = json.loads(error_text)
-                if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
-                    error_text = parsed["error"]
-            except ValueError:
-                pass
-            values = {v for v in arguments.values() if isinstance(v, str) and len(v) >= 3}
-            for value in sorted(values | {unquote(v) for v in values} | {quote(v, safe="") for v in values}, key=len, reverse=True):
-                error_text = error_text.replace(value, self.pseudonym_map.mail_handle(value))
-            # a URI the call did not carry (account, host and path of another folder) is not shown at all
-            error_text = unquote(URI_RE.sub("[uri hidden]", " ".join(error_text.split())))
-            shown = hook._filtered_mail_block(error_text, self.cfg, self.pseudonym_map)[0]
-            shown = self.SHORT_ENCODED_RE.sub("[encoded content hidden by piigate]", hook._hide_encoded(shown))
-        except Exception:  # noqa: BLE001 — a failed filter must not leak the text; the refusal stays without a reason
-            return ""
-        shown = shown[: self.REASON_MAX] + ("…" if len(shown) > self.REASON_MAX else "")
-        return f": {shown}" if shown else ""
+    def _reason(self, error_text: str, arguments: dict | None = None) -> str:
+        """` (kind)` of an error of the server: fixed words of the recognised kind (ERROR_KINDS), else `unrecognized error`.
+        Nothing of the server's text or of the call's arguments is returned."""
+        lowered = error_text.lower()
+        kind = next((words for needle, words in self.ERROR_KINDS if needle in lowered), "unrecognized error")
+        return f": {kind}"
 
     def tool(self, name: str, arguments: dict):
         result = self._rpc("tools/call", {"name": name, "arguments": arguments})
@@ -388,7 +371,7 @@ def fetch_mail(
     try:
         for server, command in enumerate(mail_servers(cfg), 1):  # (not `number`: the chosen message)
             try:
-                client = MailClient(command, cfg, pseudonym_map)
+                client = MailClient(command)
                 clients.append(client)
                 mails += [(client, m) for m in _mail_list(client.tool("searchMessages", {"query": query, "maxResults": 20}))]
             except (FilterError, OSError, ValueError) as e:
@@ -444,7 +427,7 @@ def get_mail(message_id: str, folder_path: str, cfg: dict, pseudonym_map: Pseudo
     errors: list[str] = []
     for number, command in enumerate(mail_servers(cfg), 1):
         try:
-            client = MailClient(command, cfg, pseudonym_map)
+            client = MailClient(command)
         except (FilterError, OSError, ValueError) as e:
             errors.append(str(e) if isinstance(e, FilterError) else f"mail server #{number}: {type(e).__name__}")
             continue

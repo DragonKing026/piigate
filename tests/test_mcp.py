@@ -300,40 +300,64 @@ class TestPiigateServer(unittest.TestCase):
             analysis.get_mail(pseudonym_map.mail_handle(FAKE_MESSAGE_ID), pseudonym_map.mail_handle(FAKE_FOLDER), cfg, pseudonym_map)
         return str(caught.exception)
 
-    def test_mail_get_error_reason_is_filtered(self):
-        """Issue #44: an `isError` result of the mail server gives the refusal a short reason — the server's error text
-        through the mail filter, cut to 200 characters; never the raw text."""
-        email = "jan.syntetyczny@example.com"
-        shown = self._error_reason(f"Folder not found for {email} " + "x " * 300)
-        self.assertIn("Folder not found", shown)  # the reason is there
-        self.assertNotIn("jan.syntetyczny", shown)  # ...masked
-        self.assertLess(len(shown), 400)  # ...and short
-
-    def test_mail_get_error_reason_hides_identifiers_and_encoded_data(self):
-        """Review of #44: the error text is treated like a mail tool's output — the echoed identifiers of the call (the
-        folder URI with a percent-encoded address, also decoded) return as handles; a surname in base64 or quoted-printable
-        is hidden; nothing from the fixtures survives."""
-        import base64
-
-        surname = dt.PATIENTS[0]["surname"]
-        cases = {
-            "echo of the resolved folder": "Folder not found: {folder}",
-            "echo of the id and the folder decoded": "No message {id} in {folder}",
-            "percent-encoded address": "Folder not found: imap://rozliczenia%40przyklad-firma.test@mail.przyklad-firma.test/X",
-            "decoded address": "Cannot open imap://rozliczenia@przyklad-firma.test@mail.przyklad-firma.test/INBOX",
-            "base64 surname": "Bad request: " + base64.b64encode(surname.encode()).decode(),
-            "quoted-printable surname": "Bad request: " + "".join(f"={b:02X}" for b in surname.encode()),
+    def test_mail_get_error_reason_is_a_known_kind(self):
+        """Issue #44: every message of Thunderbird MCP 0.10.0 gives its kind (fixed words) in the refusal."""
+        known = {
+            "Tool 'getMessage' is disabled in extension options": "tool disabled",
+            "Folder not found: {folder}": "folder not found",
+            "Message not found: {id}": "message not found",
+            "Account not accessible for folder: {folder}": "account not accessible",
+            "message too large (> 52428800 bytes)": "message too large",
+            "Message structured output exceeds the 50 MiB output budget": "message too large",
+            "message read deadline exceeded": "timeout",
+            "Failed to get message": "read failed",
+            "Failed to read raw source": "read failed",
+            "Message has zero size - cannot read raw source": "read failed",
+            "Could not access folder database": "read failed",
+            "something nobody has seen": "unrecognized error",
         }
-        for name, template in cases.items():
-            with self.subTest(name):
-                shown = self._error_reason(template)
+        for message, kind in known.items():
+            with self.subTest(message):
+                shown = self._error_reason(message)
+                self.assertTrue(shown.endswith(f"returned an error: {kind}") or kind in shown, shown)
                 self.assertNotIn("przyklad-firma", shown)
                 self.assertNotIn(FAKE_MESSAGE_ID.split("@")[0], shown)
-                self.assertNotIn(base64.b64encode(surname.encode()).decode(), shown)
+
+    def test_mail_get_error_reason_never_quotes_the_server(self):
+        """Review of #44: the error text of the server is never shown or logged, in whatever encoding — an address
+        (percent, double percent, HTML entities, `[at]`, spaced letters, `\\u0040`, hex, base64), a surname in base64 or
+        quoted-printable (also in lower case), the call's own identifiers."""
+        import base64
+        import urllib.parse
+
+        email, name = "jan.syntetyczny@example.com", dt.PATIENTS[0]["surname"]
+        cases = [
+            f"No user {email}",
+            "No user jan.syntetyczny&#64;example.com",
+            "No user jan.syntetyczny&commat;example.com",
+            "".join(f"&#{ord(c)};" for c in email),
+            urllib.parse.quote(email, safe=""),
+            urllib.parse.quote(urllib.parse.quote(email, safe=""), safe=""),
+            "No user jan.syntetyczny [at] example.com",
+            "No user " + " ".join(email),
+            "No user jan.syntetyczny\\u0040example.com",
+            "No user " + email.encode().hex(),
+            "No user " + base64.b64encode(email.encode()).decode(),
+            "Bad " + base64.b64encode(name.encode()).decode(),
+            "Bad " + "".join(f"={b:02x}" for b in name.encode()),
+            "Bad " + "".join(f"={b:02X}" for b in name.encode()),
+            "Folder not found: imap://rozliczenia%40przyklad-firma.test@mail.przyklad-firma.test/X",
+            "Folder not found: imap:/rozliczenia@przyklad-firma.test/X",
+            "Folder not found: {folder}",
+            "Message not found: {id}",
+        ]
+        for template in cases:
+            with self.subTest(template):
+                shown = self._error_reason(template)
+                self.assertRegex(shown, r"returned an error: [a-z' -]+$")
+                for part in ("syntetyczny", "przyklad-firma", "example", "rozliczenia", name, name.lower(), "MAILREF", "imap"):
+                    self.assertNotIn(part, shown)
                 self.assertEqual(leaks(shown), [])
-                self.assertNotIn("%40", shown)
-                self.assertNotIn("=C5", shown)
-        self.assertIn("MAILREF_", self._error_reason(cases["echo of the resolved folder"]))
 
     @unittest.skipUnless(PRESIDIO, "the Presidio container is not reachable")
     def test_search(self):

@@ -261,7 +261,7 @@ def create_server() -> MCPServer:
             pseudonym_map = PseudonymMap()
             try:
                 message = analysis.get_mail(message_id, folder_path, cfg, pseudonym_map)
-            except FilterError as e:  # the reason is already filtered (analysis.MailClient); the log has no content otherwise
+            except FilterError as e:  # the reason is a fixed kind of error (analysis.MailClient)
                 hook._log({"hook": "mail-get", "decision": "denied", "reason": str(e)[:400]})
                 raise
             shown, counts = hook._filtered_mail_block(json.dumps(message, ensure_ascii=False), cfg, pseudonym_map)
