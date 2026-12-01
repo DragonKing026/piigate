@@ -455,6 +455,20 @@ def _identity_key(key: str) -> bool:
     return bool(_IDENTITY_KEY_RE.search(re.sub(r"[\W_]", "", key).lower()))
 
 
+# a canonical UUID (8-4-4-4-12 hex, any version) is a record identifier, not personal data: a recogniser that hits a piece
+# of one (a phone number, a date, a long number in its hex digits) is wrong — issue #47
+UUID_RE = re.compile(r"(?<![\w-])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![\w-])")
+
+
+def drop_inside_uuids(text: str, fragments: list[Fragment]) -> list[Fragment]:
+    """Without the fragments that lie wholly inside a canonical UUID (one that reaches beyond it, e.g. an e-mail address with
+    a UUID as the local part, stays)."""
+    spans = [m.span() for m in UUID_RE.finditer(text)]
+    if not spans:
+        return fragments
+    return [f for f in fragments if not any(s <= f.start and f.end <= k for s, k in spans)]
+
+
 def detect(text: str, *, dates: str = "all", drugs: bool = True) -> list[Fragment]:
     result: list[Fragment] = []
     lists = [m.span() for m in NUMBER_LIST_RE.finditer(text) if not PHONE_LABEL_RE.search(text, max(0, m.start() - 24), m.start())]
@@ -511,6 +525,7 @@ def detect(text: str, *, dates: str = "all", drugs: bool = True) -> list[Fragmen
                 result.append(Fragment(m.start(1), m.end(1), "DRUG", 2))
 
     result += find_persons(text)
+    result = drop_inside_uuids(text, result)
     return sql.drop_identifiers(text, result)  # table and column names of a SQL script are not people or places
 
 

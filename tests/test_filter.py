@@ -251,6 +251,54 @@ class TestTables(unittest.TestCase):
         self.assertEqual(leaks(w.stdout + w.stderr), [])
 
 
+    # --- issue #47: UUIDs, expanded and framed psql output --------------------------------------------------------------
+
+    @staticmethod
+    def synthetic_uuids(n: int = 60) -> list[str]:
+        import random
+        import uuid
+
+        generator = random.Random(47)
+        return [str(uuid.UUID(int=generator.getrandbits(128))) for _ in range(n)]
+
+    @staticmethod
+    def framed(headers: list[str], rows: list[list[str]], border: int = 2) -> str:
+        """psql `\\pset border 2` (or 1) output of a table, as printed with the footer."""
+        widths = [max(len(c) for c in col) for col in zip(headers, *rows)]
+        rule = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+        line = lambda cells: "| " + " | ".join(c.ljust(w) for c, w in zip(cells, widths)) + " |"  # noqa: E731
+        return "\n".join([rule, line(headers), rule, *(line(r) for r in rows), rule, f"({len(rows)} rows)", ""])
+
+    def test_uuid_column_is_consistently_plain(self):
+        """issue #47: canonical UUIDs (also v7, also starting with a digit) are record identifiers — all of one column pass,
+        none of them masked."""
+        uuids = self.synthetic_uuids()
+        content = self.framed(["uuid", "id"], [[u, str(1000 + i)] for i, u in enumerate(uuids)])
+        result = table.describe(table.from_text(content), CONFIG, source="SQL result", sample_rows=len(uuids), safe_plain=True)
+        self.assertEqual([u for u in uuids if u not in result], [])
+        self.assertNotRegex(result, r"t:[0-9a-f]{6}")
+
+    def test_framed_and_expanded_psql_recognized(self):
+        uuids = self.synthetic_uuids(3)
+        framed = self.framed(["uuid", "id"], [[u, "1080"] for u in uuids])
+        expanded1 = "".join(f"-[ RECORD {i} ]" + "-" * 30 + f"\nuuid | {u}\nid   | 1080\n" for i, u in enumerate(uuids, 1))
+        expanded2 = "".join(
+            f"+-[ RECORD {i} ]-+" + "-" * 38 + f"+\n| uuid          | {u} |\n| id            | 1080{' ' * 33} |\n"
+            for i, u in enumerate(uuids, 1)
+        ) + "+---------------+" + "-" * 38 + "+\n"
+        for name, content in (("border 2", framed), ("expanded", expanded1), ("expanded border 2", expanded2)):
+            with self.subTest(name):
+                tables = table.from_text(content)
+                self.assertEqual(tables[0].headers, ["uuid", "id"])
+                self.assertEqual([r[0] for r in tables[0].rows], uuids)
+                w = subprocess.run(
+                    [str(ROOT / "bin" / "piigate"), "table", "--rows", "3"],
+                    input=content, capture_output=True, text=True, timeout=60, check=False,
+                )
+                self.assertEqual(w.returncode, 0, w.stderr)
+                self.assertTrue(all(u in w.stdout for u in uuids), w.stdout)
+
+
 @unittest.skipUnless(PRESIDIO, PRESIDIO_SKIP)
 class TestText(unittest.TestCase):
     """Free text: Presidio + Polish rules, stable pseudonyms, reversing."""
@@ -338,6 +386,23 @@ class TestText(unittest.TestCase):
         )
         pseudonyms = set(re.findall(r"PERSON_\d+", result))
         self.assertEqual(len(pseudonyms), 1, result)
+
+
+    def test_uuids_and_integer_cells_pass(self):
+        """issue #47: a canonical UUID is not cut by a phone/date/number hit; a whole-number cell (a foreign key 2024, minutes
+        1080) is not a DATE — in the library and in `piigate text`. Real dates stay masked."""
+        uuids = TestTables.synthetic_uuids(300)
+        for u in uuids:
+            self.assertEqual(text.filter_text(u, CONFIG)[0], u, u)
+            self.assertEqual(text.filter_text(f"id: {u}", CONFIG)[0], f"id: {u}", u)
+        content = TestTables.framed(["uuid", "fk", "minutes"], [[uuids[0], "2024", "1080"], [uuids[1], "1999", "1200"]])
+        self.assertEqual(text.filter_text(content, CONFIG)[0], content)
+        w = subprocess.run([str(ROOT / "bin" / "piigate"), "text"], input=content, capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(w.returncode, 0, w.stderr)
+        self.assertTrue(all(c in w.stdout for c in (uuids[0], uuids[1], "2024", "1999", "1080", "1200")), w.stdout)
+        for kept in ("Pacjent urodzony 12.03.1985 r.", "data: 2024-05-01", "ur. 01.05.2024", "| 01.05.2024 |", "| 2024-05-01 |"):
+            with self.subTest(kept):
+                self.assertRegex(text.filter_text(kept, CONFIG)[0], r"DATE_\d")
 
 
 class TestGate(unittest.TestCase):

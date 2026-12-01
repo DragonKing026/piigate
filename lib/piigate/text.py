@@ -58,6 +58,25 @@ def _skip_pseudonyms(fragments: list[Fragment], text: str) -> list[Fragment]:
     return [f for f in fragments if not any(s <= f.start and f.end <= k for s, k in taken)]
 
 
+def _drop_numeric_cells(text: str, fragments: list[Fragment]) -> list[Fragment]:
+    """NER takes a whole-number cell of a table (`| 2024 |`, minutes of the day, a foreign key) for a date — the cell is a number.
+    Only a DATE hit that is nothing but 3-4 digits and a whole cell between `|` or tabs is dropped; a date with separators, a
+    year in a sentence and anything after a birth marker stays (issue #47)."""
+
+    def cell(f: Fragment) -> bool:
+        if f.type_ != "DATE" or not re.fullmatch(r"\d{3,4}", text[f.start : f.end]):
+            return False
+        line_start = text.rfind("\n", 0, f.start) + 1
+        line_end = text.find("\n", f.end)
+        line = text[line_start : len(text) if line_end < 0 else line_end]
+        before, after = text[line_start : f.start].rstrip(" "), text[f.end : line_start + len(line)].lstrip(" ")
+        if "|" not in line and "\t" not in line:
+            return False
+        return before.endswith(("|", "\t")) and (after == "" or after.startswith(("|", "\t", "\r")))
+
+    return [f for f in fragments if not cell(f)]
+
+
 def filter_text(
     text: str,
     cfg: dict,
@@ -87,7 +106,7 @@ def filter_text(
             for s, k in rules.suspicious_name_words(m.group().replace("_", " "))
         ]
     if not rules_only:
-        fragments += engines.presidio(text, cfg)
+        fragments += _drop_numeric_cells(text, rules.drop_inside_uuids(text, engines.presidio(text, cfg)))
     if not t.get("organizations", True):
         fragments = [f for f in fragments if f.type_ != "ORG"]
     if t.get("dates") == "none":

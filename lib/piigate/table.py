@@ -34,6 +34,7 @@ TYPES = [
     ("datetime", re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?")),
     ("time", re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")),
     ("boolean", re.compile(r"(?i)true|false|prawda|fałsz|tak|nie")),
+    ("uuid", rules.UUID_RE),  # a record identifier (any version), not personal data
     ("email", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
     ("NULL", re.compile(r"(?i)null|nil|none")),
 ]
@@ -243,8 +244,32 @@ def _symfony(lines: list[str]) -> list[list[str]] | None:
 FRAME_RE = re.compile(r"\s*(?:\+(?:-+\+)+|-+(?:\+-+)+)\s*")  # mysql +----+ (also one column), psql ----+----
 
 
+RECORD_RE = re.compile(r"\s*\+?-\[ RECORD \d+ \][-+]*\s*")  # psql expanded (\x): -[ RECORD 1 ]---- (border 2: +-[ RECORD 1 ]-+---+)
+
+
+def _expanded(lines: list[str]) -> list[list[str]] | None:
+    """psql expanded output (`\\x`, `\\pset border 1/2`): a block `-[ RECORD n ]-` and `column | value` lines per record."""
+    records: list[dict[str, str]] = []
+    keys: list[str] = []
+    for ln in lines:
+        if RECORD_RE.fullmatch(ln):
+            records.append({})
+        elif records and "|" in ln and not FRAME_RE.fullmatch(ln):
+            key, _, value = ln.strip().removeprefix("|").removesuffix("|").partition("|")
+            key = key.strip()
+            if key not in records[-1]:
+                records[-1][key] = value.strip()
+            if key not in keys:
+                keys.append(key)
+    if not records or not keys:
+        return None
+    return [keys] + [[r.get(k, "") for k in keys] for r in records]
+
+
 def _framed(lines: list[str]) -> list[list[str]] | None:
     """mysql (+----+) and psql (----+----, rows with |)."""
+    if any(RECORD_RE.fullmatch(ln) for ln in lines):
+        return None  # psql expanded: `column | value` lines are not rows of a table
     if not any(FRAME_RE.fullmatch(ln) for ln in lines):
         return None
     result = []
@@ -315,7 +340,7 @@ def _records(pairs: list[tuple[str, str]]) -> list[list[str]] | None:
 def from_text(content: str, name: str = "result") -> list[Table]:
     """Recognises a table in command output. Not recognized → FilterError (no guessing, the text is not returned)."""
     lines = content.splitlines()
-    for parser, fmt in ((_symfony, "symfony"), (_framed, "framed"), (_psql_one_column, "psql")):
+    for parser, fmt in ((_symfony, "symfony"), (_expanded, "psql expanded"), (_framed, "framed"), (_psql_one_column, "psql")):
         rows = parser(lines)
         if rows:
             return [Table(name, rows[0], rows[1:], fmt)]
@@ -460,7 +485,7 @@ def is_personal_column(name: str) -> bool:
 def _safe_value(v: str, column: str, cfg: dict) -> bool:
     v = v.strip()
     type_ = value_type(v)
-    if type_ in ("NULL", "boolean"):
+    if type_ in ("NULL", "boolean", "uuid"):
         return True
     if type_ in ("integer", "decimal"):
         return len(re.sub(r"\D", "", v.split(".")[0].split(",")[0])) <= 8
