@@ -19,7 +19,16 @@ python3 -I "$dir/test_engine.py"  # unix socket, engine modes, pins of the conta
 python3 -I "$dir/test_shell.py"
 python3 -I "$dir/test_shadow.py"
 python3 -I "$dir/test_shadow_labels.py"  # every denial of both Bash gates has a label of its own, `other` is the net
-python3 -I "$dir/test_shadow_skeleton.py"  # anonymous skeletons of the commands the gates judge differently; the property tests need hypothesis
+# anonymous skeletons of the commands the gates judge differently; its property tests need hypothesis and are NOT optional:
+# through uv with the pinned requirements, else the system python only when it has hypothesis, else an error
+if command -v uv >/dev/null; then
+    uv run --quiet --no-project --with-requirements "$dir/requirements.txt" python3 -I "$dir/test_shadow_skeleton.py"
+elif python3 -c 'import hypothesis' 2>/dev/null; then
+    python3 -I "$dir/test_shadow_skeleton.py"
+else
+    echo "error: test_shadow_skeleton.py needs hypothesis (install uv, or pip install --require-hashes -r tests/requirements.txt)" >&2
+    exit 1
+fi
 (ulimit -v 4000000; exec timeout 600 python3 -I "$dir/test_shell_gate.py")  # ~3 min with the matrix; skips what lacks zsh
 if command -v uv >/dev/null; then
     uv run --quiet --script "$dir/test_mcp.py"

@@ -163,7 +163,7 @@ def clean(loaded) -> dict:
     days: dict = {}
     if isinstance(loaded, dict) and isinstance(loaded.get("days"), dict):
         for name, d in loaded["days"].items():
-            if not (isinstance(name, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", name) and isinstance(d, dict)):
+            if not (isinstance(name, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", name) and isinstance(d, dict)):
                 continue
             day = _empty_day()
             day.update(_counts(d, CATEGORIES))
@@ -270,7 +270,7 @@ def record(
 
 
 def _empty_skeletons() -> dict:
-    return {"version": 1, "skipped": 0, "errors": 0, "items": []}
+    return {"version": 1, "skipped": 0, "errors": 0, "lost": 0, "items": []}
 
 
 def _item_ok(it) -> bool:
@@ -287,7 +287,7 @@ def _item_ok(it) -> bool:
         and shadow_skeleton.is_clean(it.get("skel"))
         and type(it.get("n")) is int
         and it["n"] > 0
-        and all(isinstance(it.get(k), str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", it[k]) for k in ("first", "last"))
+        and all(isinstance(it.get(k), str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", it[k]) for k in ("first", "last"))
     )
 
 
@@ -297,7 +297,7 @@ def clean_skeletons(loaded) -> dict:
     data = _empty_skeletons()
     if not isinstance(loaded, dict):
         return data
-    for k in ("skipped", "errors"):
+    for k in ("skipped", "errors", "lost"):
         v = loaded.get(k)
         data[k] = v if type(v) is int and v >= 0 else 0
     items = loaded.get("items")
@@ -327,14 +327,21 @@ def record_skeleton(category: str, old: str, new: str, cause: str | None, skel: 
     if not _item_ok({**fields, "n": 1, "first": "2000-01-01", "last": "2000-01-01"}):
         raise ValueError("a skeleton field outside the fixed lists")
     today = time.strftime("%Y-%m-%d")
-    return _update(lambda data: _bump_skeleton(data, fields, today), SKELETON_FILE, clean_skeletons)
+    if _update(lambda data: _bump_skeleton(data, fields, today), SKELETON_FILE, clean_skeletons):
+        return True
+    _bump_counter("lost")  # the lock was busy: the skeleton is gone, but it is counted (itself best effort: a lower bound)
+    return False
+
+
+def _bump_counter(key: str) -> bool:
+    def bump(data: dict) -> None:
+        data[key] += 1
+
+    return _update(bump, SKELETON_FILE, clean_skeletons)
 
 
 def record_skeleton_error() -> bool:
-    def bump(data: dict) -> None:
-        data["errors"] += 1
-
-    return _update(bump, SKELETON_FILE, clean_skeletons)
+    return _bump_counter("errors")
 
 
 def _skeleton_fields(category, old_reason, cause, old, new, kind) -> tuple[str, str, str | None]:
@@ -533,7 +540,8 @@ def report() -> str:
     lines.append(f"  time (ms) histogram: {dict(sorted(ms.items()))}")
     sk = read_skeletons()
     lines.append(
-        f"  skeletons stored: {len(sk['items'])} different (limit {SKELETON_LIMIT}; skipped {sk['skipped']}, errors {sk['errors']})"
+        f"  skeletons stored: {len(sk['items'])} different (limit {SKELETON_LIMIT}; skipped {sk['skipped']}, errors {sk['errors']}, "
+        f"lost under a busy lock {sk['lost']})"
         " — `piigate shadow --skeletons`"
     )
     return "\n".join(lines)
@@ -549,12 +557,12 @@ def read_skeletons() -> dict:
 def skeleton_report(top: int = 30) -> str:
     """The most frequent skeletons, per category and per pair of codes (the old gate, the new one): `COUNT× first … last  skeleton`."""
     sk = read_skeletons()
-    if not sk["items"]:
+    if not (sk["items"] or sk["skipped"] or sk["errors"] or sk["lost"]):
         return "shadow skeletons: none yet (they are written only when the two gates differ or the parser fails)"
     top = max(int(top), 1)
     lines = [
         f"shadow skeletons: {len(sk['items'])} different (limit {SKELETON_LIMIT}), skipped after the limit: {sk['skipped']}, "
-        f"skeleton errors: {sk['errors']}"
+        f"skeleton errors: {sk['errors']}, lost under a busy lock: {sk['lost']}"
     ]
     for category in SKELETON_CATEGORIES:
         items = [it for it in sk["items"] if it["cat"] == category]

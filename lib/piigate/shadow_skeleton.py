@@ -31,6 +31,7 @@ MAX_INPUT = 20000  # characters read; the rest is `<more>`
 MAX_TOKENS = 160
 MAX_DEPTH = 6  # nesting of `$(`, backticks, `<(`
 MAX_SKELETON = 700
+MAX_TOKEN_CHARS = 200  # a single token (a word with expansions) longer than this becomes `<more>`
 
 _BUILTINS = (
     "cd echo printf test [ [[ true false exit return export unset set shift source . eval exec read let local declare typeset "
@@ -70,10 +71,28 @@ OPERATORS = ("|", "||", "&&", "&", ";", ";;", ";;&", ";&", "|&", "(", ")", "()",
              "<&", ">&", "$(", "`", "<(", ">(", "=(", "$(())")
 AT_TOKENS = frozenset(OPERATORS) | KEYWORDS
 
-_NUMBER = re.compile(r"[+-]?\d+(?:[.,]\d+)?\Z")
+_NUMBER = re.compile(r"[+-]?[0-9]+(?:[.,][0-9]+)?\Z")
 _ASSIGN_HEAD = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)\Z", re.S)
 _ARRAY_HEAD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=\Z")
-_SHORT_FLAG = re.compile(r"-(?:[A-Za-z]|[aAlLrRhHvxsSiIcCqQwWnNfFgGzZbBdDy1]{2,4})\Z")  # no letter that takes an attached value (-p…, -u…, -e…)
+# short options: ONE letter (it cannot carry a word), or a bundle from this closed table of well-known ones (`-rf`, `-la`, `-xzf`);
+# any other cluster is `<flag>` — `-Ilib`, `-Sdb`, `-dxyz`, `-pSECRET` are an option with a value glued to it
+KNOWN_SHORT_BUNDLES = frozenset(
+    "rf fr rn nr rv vr ri ir rl lr rs sr rh rI Rn nR Rf al la lh hl lah alh ltr lt tl lS Sl lA Al alt lart lrt ltra "
+    "xf cf tf xzf xzvf czf czvf tzf xvf cvf tvf xjf cjf xJf cJf zxvf zcvf zxf "
+    "in ni il li iv vi ic ci iw wi cl lc nl ln vn nv wl lw rc cr ra ar rw wr xr rx an na ne en lv vl 1".split()
+)
+_SHORT_FLAG_ONE = re.compile(r"-[A-Za-z]\Z")
+
+
+def _short_flag(name: str) -> bool:
+    return bool(_SHORT_FLAG_ONE.match(name)) or (name[:1] == "-" and name[1:] in KNOWN_SHORT_BUNDLES)
+
+
+# the letters of zsh `${(…)}` parameter flags, ONLY as a combination from this table (`${(f)x}`, `${(kv)h}`, `${(qq)x}`); any other
+# is `(<flags>)`
+KNOWN_PARAM_FLAGS = frozenset(
+    "f @ k v kv vk j s u U L P Q q qq qqq qqqq o O on On oa Oa oi Oi @f f@ @k @v @kv Q@ fU Uf z Z w W X l r e m %".split()
+)
 # long options: a closed list too (a name made up by the user is `<flag>`, like any other word)
 KNOWN_LONG_FLAGS = frozenset(
     """all almost-all append archive author binary bytes check classify color count debug decode delete depth dereference
@@ -84,15 +103,22 @@ KNOWN_LONG_FLAGS = frozenset(
     skip sort stat stdin summary tags target text timeout to unique unified update user verbose version versions watch wc
     with-filename without-filename write yes zero""".split()
 )
-_PARAM_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+|[@*#?$!-]")
+_PARAM_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-]")
 _PARAM_OP = re.compile(r":?[-=?+]|##?|%%?|//?|/[#%]|\^\^?|,,?|~~?|:(?![-=?+])")
-_REDIR = re.compile(r"(\d{1,2})?(>&|<&)(\d{1,2}|-)|(\d{1,2})?(&>>|&>|>>|>\||<<<|<<-|<<|<>|>|<)")
+_REDIR = re.compile(r"([0-9]{1,2})?(>&|<&)([0-9]{1,2}|-)|([0-9]{1,2})?(&>>|&>|>>|>\||<<<|<<-|<<|<>|>|<)")
 _OPS = ("|&", "||", "|", "&&", "&", ";;&", ";;", ";&", ";")
 # one zsh glob qualifier: a letter or symbol WITHOUT a value (`.`, `N`, `om`, `[1,3]`), or with a number that is dropped; anything
 # else (a name, a pattern, `e:code:`, `+func`) is not a qualifier
-_QUAL_ITEM = r"(?:[NDMT./@=p*%^-]|[oO][nmcdLa]|\[\d+(?:,\d+)?\]|[rwxAIERWXsStfug]|[mac][-+]?\d+[smhdwM]?|L[-+]?\d+[kmgp]?|Y\d+)"
-_QUAL = re.compile(rf"(?:#q)?({_QUAL_ITEM}{{1,12}})\Z")
+_QUAL_ITEM = r"(?:[NDMT./@=p*%^-]|[oO][nmcdLa]|\[[0-9]+(?:,[0-9]+)?\]|[rwxAIERWX]|[mac][-+]?[0-9]+[smhdwM]?|L[-+]?[0-9]+[kmgp]?|Y[0-9]+)"
+_QUAL = re.compile(rf"(?:#q)?({_QUAL_ITEM}{{1,6}})\Z")
 _QUAL_PIECE = re.compile(_QUAL_ITEM)
+# what a qualifier looks like once its values are dropped (the generator's output and the check's input)
+_QUAL_OUT = r"(?:[NDMT./@=p*%^-]|[oO][nmcdLa]|\[\]|[rwxAIERWX]|[mac]|L|Y)"
+
+
+def _is_digits(text: str) -> bool:
+    """ASCII digits only (`str.isdigit` accepts digits of other scripts)."""
+    return bool(text) and all("0" <= c <= "9" for c in text)
 
 
 def _qual_flag(piece: str) -> str:
@@ -109,6 +135,7 @@ class _Lexer:
         self.n = len(text)
         self.i = 0
         self.toks = 0
+        self.size = 0  # characters of the tokens so far (the budget `MAX_SKELETON`)
         self.stopped = False
         self.depth = 0
         self.heredocs: list[tuple[str, bool]] = []
@@ -124,13 +151,19 @@ class _Lexer:
     # ------------------------------------------------------------------------------------------------ output
 
     def emit(self, out: list, text: str, kind: str, start: int) -> None:
-        if self.toks >= MAX_TOKENS:
+        over = len(text) > MAX_TOKEN_CHARS
+        if over:  # a word built of very many parts: one marker, never a cut in the middle of a lexeme
+            text = "<more>"
+        if self.toks >= MAX_TOKENS or self.size + len(text) + 1 > MAX_SKELETON - 16:
             if not self.stopped:
                 out.append("<more>")
             self.stopped = True
             return
         self.toks += 1
+        self.size += len(text) + 1
         out.append(text)
+        if over:
+            self.stopped = True
         if self.spans is not None:
             self.spans.append((start, max(self.i, start + 1), text, kind))
 
@@ -323,7 +356,7 @@ class _Lexer:
                 self.i += 1
             elif c == "[":
                 j = self.i + 1
-                while j < n and s[j] not in " \t\n]":
+                while j < n and j < self.i + 64 and s[j] not in " \t\n]":  # bounded: a run of `[` must not be quadratic
                     j += 1
                 if j < n and s[j] == "]" and j > self.i + 1:
                     flush()
@@ -435,9 +468,9 @@ class _Lexer:
         if self.depth >= MAX_DEPTH:
             return "`<deep>`"
         sub = _Lexer(inner, record_spans=False)
-        sub.depth, sub.toks = self.depth + 1, self.toks
+        sub.depth, sub.toks, sub.size = self.depth + 1, self.toks, self.size
         text = sub.seq(None)
-        self.toks = sub.toks
+        self.toks, self.size = sub.toks, sub.size
         return "`" + text + "`"
 
     def expansion(self) -> str | None:
@@ -457,7 +490,7 @@ class _Lexer:
         if m:
             self.i = m.end()
             return "$" + (m.group(0) if m.group(0) in KNOWN_VARS else "<var>")
-        if nxt.isdigit():
+        if _is_digits(nxt):
             self.i += 2
             return "$<number>"
         if nxt and nxt in _SPECIAL_VARS:
@@ -492,15 +525,16 @@ class _Lexer:
         if body.startswith("("):
             close = body.find(")")
             if close > 0:
-                m = re.match(r"[A-Za-z@]{0,8}", body[1:close])
-                r += "(" + (m.group(0) if m else "") + ")"
+                m = re.match(r"[A-Za-z@%]{0,8}", body[1:close])
+                flags = m.group(0) if m else ""
+                r += "(" + (flags if flags in KNOWN_PARAM_FLAGS else "<flags>") + ")"
                 body = body[close + 1 :]
         if body.startswith(("$", "`", "(", '"')):
             return r + "<sub>}"
         m = _PARAM_NAME.match(body)
         if m:
             name = m.group(0)
-            r += name if name in KNOWN_VARS or (len(name) == 1 and name in _SPECIAL_VARS) else "<number>" if name.isdigit() else "<var>"
+            r += name if name in KNOWN_VARS or (len(name) == 1 and name in _SPECIAL_VARS) else "<number>" if _is_digits(name) else "<var>"
             body = body[m.end() :]
         if body.startswith("["):
             k = body.find("]")
@@ -518,7 +552,7 @@ class _Lexer:
     def lit_class(text: str, whole: bool) -> str:
         if text == "/":
             return "/"
-        if _NUMBER.match(text) or (not whole and text.isdigit()):
+        if _NUMBER.match(text) or (not whole and _is_digits(text)):
             return "<number>"
         if "/" in text or text.startswith("~") or (whole and text.startswith(".")):
             return "<path>"
@@ -631,23 +665,22 @@ class _Lexer:
     def flag(name: str, eq: str) -> str:
         if name in ("-", "--"):
             return name
-        return (name if _SHORT_FLAG.match(name) or (name.startswith("--") and name[2:] in KNOWN_LONG_FLAGS) else "<flag>") + (eq if eq == "=" else "")
+        return (name if _short_flag(name) or (name.startswith("--") and name[2:] in KNOWN_LONG_FLAGS) else "<flag>") + (eq if eq == "=" else "")
 
 
 # ---------------------------------------------------------------------------------------------------------- the check
 
-_CLASS = r"<(?:word|path|quoted|number|cmd|var|flag|sub|heredoc|comment|deep|more|extglob|unterminated|zsh-qual:[A-Za-z./@=*%^\[\]-]{0,16})>"
+_CLASS = r"<(?:word|path|quoted|number|cmd|var|flag|sub|heredoc|comment|deep|more|extglob|unterminated|flags|zsh-qual:" + _QUAL_OUT + r"{0,6})>"
 _NAMES = "|".join(re.escape(x) for x in sorted(PROGRAMS | KEYWORDS | KNOWN_VARS, key=lambda x: (-len(x), x)))
 _LEXEMES = re.compile(
     "|".join(
         (
             _CLASS,
-            r"\$\{[#!]?(?:\([A-Za-z@]{0,8}\))?",
+            r"\$\{[#!]?(?:\((?:" + "|".join(sorted(map(re.escape, KNOWN_PARAM_FLAGS), key=lambda x: (-len(x), x))) + r")\))?",
             r"[0-9]{0,2}(?:&>>|&>|>>|>\||<<<|<<-|<<|<>|>&|<&|>|<)(?:[0-9]{1,2}|-)?",
-            rf"(?<![A-Za-z0-9_])(?:{_NAMES})(?![A-Za-z0-9_])",
+            rf"(?<![A-Za-z0-9_-])(?:{_NAMES})(?![A-Za-z0-9_-])",
             r"(?<![A-Za-z0-9_-])--(?:" + "|".join(sorted(map(re.escape, KNOWN_LONG_FLAGS), key=lambda x: (-len(x), x))) + r")(?![A-Za-z0-9_-])",
-            r"(?<![A-Za-z0-9_])-[A-Za-z](?![A-Za-z0-9_])",
-            r"(?<![A-Za-z0-9_])-[aAlLrRhHvxsSiIcCqQwWnNfFgGzZbBdDy1]{2,4}(?![A-Za-z0-9_])",
+            r"(?<![A-Za-z0-9_])-(?:[A-Za-z]|" + "|".join(sorted(map(re.escape, KNOWN_SHORT_BUNDLES), key=lambda x: (-len(x), x))) + r")(?![A-Za-z0-9_])",
         )
     )
 )
@@ -663,7 +696,7 @@ def is_clean(skeleton: str) -> bool:
 
 
 def _error_offset(command: str, message: str | None) -> int | None:
-    m = re.search(r"(?:^|\s)(\d{1,6}):(\d{1,6})(?::|\s)", message or "")
+    m = re.search(r"(?:^|\s)([0-9]{1,6}):([0-9]{1,6})(?::|\s)", message or "")
     if not m:
         return None
     line, col = int(m.group(1)), int(m.group(2))
@@ -681,8 +714,8 @@ def skeleton(command: str, error_message: str | None = None) -> tuple[str, str]:
     out = lex.seq(None)
     if len(command) > MAX_INPUT or lex.i < lex.n:
         out += " <more>"
-    if len(out) > MAX_SKELETON:
-        out = out[:MAX_SKELETON].rsplit(" ", 1)[0] + " <more>"
+    if len(out) > MAX_SKELETON:  # the lexer keeps to the budget; this is the net: never cut inside a lexeme
+        out = "<more>"
     at = ""
     offset = _error_offset(text, error_message)
     if offset is not None and lex.spans:

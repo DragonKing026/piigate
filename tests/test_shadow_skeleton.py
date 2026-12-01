@@ -1,8 +1,8 @@
 """Tests of the anonymous skeletons of the shadow mode (lib/piigate/shadow_skeleton.py and its storage in shadow.py).
-Run: python3 -I tests/test_shadow_skeleton.py
+Run: uv run --no-project --with-requirements tests/requirements.txt python3 -I tests/test_shadow_skeleton.py (tests/run.sh does it)
 
-The property tests need Hypothesis (tests/requirements.txt); without it they are skipped, the unit tests still run.
-Everything here is synthetic."""
+The property tests need Hypothesis (tests/requirements.txt) and the file REFUSES to run without it: a skipped property test
+would look like a passed one. Everything here is synthetic."""
 
 import json
 import os
@@ -29,7 +29,7 @@ from piigate import config, gate, shadow, shadow_skeleton as sk, shell  # noqa: 
 try:
     from hypothesis import HealthCheck, given, settings, strategies as st
 except ImportError:
-    given = None
+    sys.exit("test_shadow_skeleton.py needs hypothesis (tests/requirements.txt; run it through tests/run.sh or uv)")
 
 try:
     shell._shfmt_binary()
@@ -59,6 +59,9 @@ class TestLexer(unittest.TestCase):
         self.assertEqual(skel("grep --zqsecretflag pat"), "grep <flag> <word>")
         self.assertEqual(skel("curl --header=X-Key:abc -o out"), "curl --header=<word> -o <word>")
         self.assertEqual(skel("mysql -pHunter2 -uroot"), "mysql <flag> <flag>")  # a value glued to a flag is never kept
+        self.assertEqual(skel("gcc -Ilib -Ldir -Dwall -Sdb -dxyz x.c"), "gcc <flag> <flag> <flag> <flag> <flag> <word>")
+        self.assertEqual(skel("ls -ssh -ab -secret"), "ls <flag> <flag> <flag>")
+        self.assertEqual(skel("tar -xzf a.tgz; rm -rf x; ls -la; ls -I x"), "tar -xzf <word> ; rm -rf <word> ; ls -la ; ls -I <word>")
         self.assertEqual(skel("ls --Some_Weird.Flag --made-up-by-user --all"), "ls <flag> <flag> --all")  # long options: a closed list
 
     def test_assignments_keep_only_known_names(self):
@@ -85,6 +88,32 @@ class TestLexer(unittest.TestCase):
         self.assertEqual(skel("echo ${x:-fallback} ${x//a/b} ${#x} ${HOME}"), "echo ${<var>:-} ${<var>//} ${#<var>} ${HOME}")
         self.assertEqual(skel("echo ${arr[2]} ${arr[@]}"), "echo ${<var>[]} ${<var>[]}")
 
+    def test_zsh_parameter_flags_are_a_table_not_an_alphabet(self):
+        self.assertEqual(skel("echo ${(secretxx)x} ${(abcdefgh)x} ${(f)x} ${(kv)h} ${(qq)x}"), "echo ${(<flags>)<var>} ${(<flags>)<var>} ${(f)<var>} ${(kv)<var>} ${(qq)<var>}")
+        self.assertEqual(skel("ls *(eAB) *(abcdefgh) *(secret) *(wax)").count("<zsh-qual"), 0)
+
+    def test_ascii_digits_only(self):
+        self.assertEqual(skel("echo \u0663>f"), "echo <word> > <word>")  # an Arabic-Indic digit is not a file descriptor
+        self.assertEqual(skel("echo 1>&\u0663"), "echo 1> & <cmd>")
+        self.assertEqual(skel("ls $\u0663 ${\u0663}"), "ls <word> ${}")
+        self.assertEqual(skel("ls -\u0661 \u0661\u0662\u0663"), "ls <flag> <word>")
+
+    def test_hostile_input_is_fast_and_cut_on_a_lexeme(self):
+        import time
+
+        for command in ("[" * 20000, "echo " + "[a" * 10000, "a" + "[" * 19000, "${" * 10000, "`a" * 10000, "$(" * 5000, '"$(' * 3000, "ls " + "[a]" * 6000):
+            start = time.monotonic()
+            s = skel(command)
+            self.assertLess(time.monotonic() - start, 0.5, command[:12])
+            self.assertTrue(sk.is_clean(s))
+        s = skel("$x" * 9000)  # one word of thousands of parts: a marker, not a cut and not an error
+        self.assertEqual(s, "<more>")
+        for command in ("ls " + "$x$y " * 1000, "echo " + '"$x" ' * 3000, "a " * 5000, "$(" + "echo $x " * 400 + ")"):
+            s = skel(command)
+            self.assertLessEqual(len(s), sk.MAX_SKELETON)
+            self.assertTrue(sk.is_clean(s))
+            self.assertTrue(s.endswith("<more>") or "<more>" in s)
+
     def test_control_flow(self):
         self.assertEqual(skel("for f in *.csv; do wc -l $f; done"), "for <var> in *<word> ; do wc -l $<var> ; done")
         self.assertEqual(skel("while read line; do echo $line; done < in.txt"), "while read <word> ; do echo $<var> ; done < <word>")
@@ -97,7 +126,7 @@ class TestLexer(unittest.TestCase):
     def test_wrappers_keep_the_command_after_them(self):
         self.assertEqual(skel("sudo -u bob rm -rf ~/x"), "sudo -u <word> rm -rf <path>")
         self.assertEqual(skel("env A=1 timeout 5 python3 -c 'x'"), "env <var>=<number> timeout <number> python3 -c <quoted>")
-        self.assertEqual(skel("xargs -n1 grep foo"), "xargs -n1 grep <word>")
+        self.assertEqual(skel("xargs -n1 grep foo"), "xargs <flag> grep <word>")
 
     def test_heredoc_body_is_never_read(self):
         s = skel("cat <<EOF\nname: Jan Kowalski\n$(whoami) 1234\nEOF\necho after")
@@ -135,6 +164,7 @@ class TestLexer(unittest.TestCase):
     def test_the_check_rejects_anything_outside_the_lists(self):
         self.assertTrue(sk.is_clean("ls -la <path> | grep <word> > <word> 2>&1"))
         for bad in ("ls secret", "cat /home/anna", "echo ${anna_var}", "mytool", "ls --token-abc123x", "ls --made-up", "echo 123456", "ls ł", "<zsh-qual:é>",
+                    "ls -ssh", "gcc -Ilib", "echo ${(secretxx)<var>}", "ls *<zsh-qual:secretabcdefgh>", "ls *<zsh-qual:sux>", "echo \u0663>f", "ls -\u0661",
                     "x" * (sk.MAX_SKELETON + 100), None, 5):
             with self.subTest(bad):
                 self.assertFalse(sk.is_clean(bad))
@@ -145,7 +175,6 @@ class TestLexer(unittest.TestCase):
         self.assertNotIn("-", sk.PROGRAMS)
 
 
-@unittest.skipIf(given is None, "hypothesis not installed")
 class TestProperties(unittest.TestCase):
     if given is not None:
         settings.register_profile("skeleton", max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
@@ -177,6 +206,24 @@ class TestProperties(unittest.TestCase):
                 self.assertNotIn(secret, s)
             self.assertNotIn("zq", s)  # no fragment of any generated word
             self.assertIsNone(re.search(r"\d{3}", s))  # no number
+
+        LETTERS = st.text(alphabet=string.ascii_letters, min_size=2, max_size=10)
+
+        @settings(max_examples=400, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+        @given(LETTERS, LETTERS, WORD)
+        def test_no_letters_leak_through_flags_qualifiers_or_parameter_flags(self, letters, more, w):
+            command = f"grep -{letters} --{more} {w}; gcc -I{letters} -L{more}; echo ${{({letters}){w}}} ${{({more}:x:){w}}}; ls *({letters}) *({more}[1,3]) (#q{letters})*"
+            s = skel(command)
+            self.assertTrue(sk.is_clean(s), (command, s))
+            outside = re.sub(r"<zsh-qual:[^>]*>", "", s)  # a qualifier may hold letters of its own grammar (checked by is_clean)
+            for word in (letters, more):
+                if len(word) >= 4:
+                    self.assertNotIn(word, outside)
+                if word not in sk.KNOWN_SHORT_BUNDLES:
+                    self.assertNotIn(f"-{word}", s)  # a cluster that is not in the table of bundles
+                if word not in sk.KNOWN_PARAM_FLAGS:
+                    self.assertNotIn(f"({word})", s)
+            self.assertNotIn(w, s)
 
         @settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
         @given(st.sampled_from(TEMPLATES), st.tuples(WORD, PATH, EMAIL, NUMBER), st.tuples(WORD, PATH, EMAIL, NUMBER))
@@ -281,6 +328,20 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(self.items(), [])
         self.assertEqual(shadow.read_skeletons()["errors"], 2)
 
+    def test_a_skeleton_lost_under_a_busy_lock_is_counted(self):
+        real = shadow._update
+        calls = []
+
+        def busy_once(change, name=shadow.FILE, cleaner=None):
+            calls.append(name)
+            return False if len(calls) == 1 else real(change, name, cleaner)
+
+        with mock.patch.object(shadow, "_update", busy_once):
+            self.assertFalse(shadow.record_skeleton("parse-error", "allow", "other", None, "ls"))
+        data = shadow.read_skeletons()
+        self.assertEqual((data["lost"], data["items"]), (1, []))
+        self.assertIn("lost under a busy lock: 1", shadow.skeleton_report())
+
     def test_the_decision_does_not_change(self):
         data = {"hook_event_name": "PreToolUse", "cwd": self.cwd, "tool_name": "Bash", "tool_input": {"command": "cat ../Sensitive-data/people.csv"}}
         import hook as hook_module
@@ -296,6 +357,8 @@ class TestStorage(unittest.TestCase):
         good = {"cat": "parse-error", "old": "allow", "new": "syntax-error:zsh", "cause": "", "at": ")", "skel": "echo <word> )", "n": 4,
                 "first": "2026-11-01", "last": "2026-11-02"}
         evil = [
+            {**good, "skel": "echo ${(secretxx)<var>}"}, {**good, "skel": "ls *<zsh-qual:secretabcdefgh>"}, {**good, "skel": "ls -ssh"},
+            {**good, "first": "\u0662\u0660\u0662\u0666-01-01"},
             {**good, "skel": "cat /home/anna/secret.csv"}, {**good, "old": "anna's rule"}, {**good, "new": "free text"}, {**good, "cat": "same-allow"},
             {**good, "at": "word"}, {**good, "n": -1}, {**good, "n": True}, {**good, "first": "yesterday"}, "text", None, {**good, "cause": "x"},
         ]
@@ -305,7 +368,7 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(data["items"], [good])
         self.assertEqual((data["skipped"], data["errors"]), (2, 0))
         self.path().write_text("not json", encoding="utf-8")
-        self.assertEqual(shadow.read_skeletons(), {"version": 1, "skipped": 0, "errors": 0, "items": []})
+        self.assertEqual(shadow.read_skeletons(), {"version": 1, "skipped": 0, "errors": 0, "lost": 0, "items": []})
         self.path().write_text(json.dumps({"items": [good] * (shadow.SKELETON_LIMIT * 3)}), encoding="utf-8")
         self.assertEqual(len(shadow.read_skeletons()["items"]), shadow.SKELETON_LIMIT)
 
@@ -335,7 +398,7 @@ class TestStorage(unittest.TestCase):
 
     def test_the_summary_line_is_in_the_report(self):
         self.watch("(cd ../Sensitive-data); cat people.csv")
-        self.assertIn("skeletons stored: 1 different (limit 500; skipped 0, errors 0) — `piigate shadow --skeletons`", shadow.report())
+        self.assertIn("skeletons stored: 1 different (limit 500; skipped 0, errors 0, lost under a busy lock 0) — `piigate shadow --skeletons`", shadow.report())
 
     def test_a_symlink_as_the_skeleton_file_is_not_followed(self):
         victim = TMP / "victim-sk"

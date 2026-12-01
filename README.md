@@ -419,14 +419,20 @@ cat <<EOF … body … EOF                               →   cat << <heredoc>
 
 What a skeleton can hold, and nothing else: a program name only at a command position and only from a closed list of shells,
 builtins and common tools (any other is `<cmd>`); a flag only after such a program, without its value, and only from a closed list
-of long options or a short cluster of a few plain letters (any other is `<flag>`); operators and constructs (`|`, `&&`, `;`,
+of long options, a single letter, or a short bundle from a table of well-known ones such as `-rf` or `-la` (any other, like `-Ilib` or `-pSECRET`, is `<flag>`); operators and constructs (`|`, `&&`, `;`,
 redirections, `$(…)`, backticks, `<(…)`, `=(…)`, `for`/`while`/`if`/`case`/`function`, `${…}` as its kind with the zsh flag
-letters but not the operand, `*`, `**`, `?`, `[]`, zsh qualifiers as `<zsh-qual:flags>` with letters and no value or code);
+letters only as a combination from a table — `(f)`, `(kv)`, any other is `(<flags>)` — and not the operand, `*`, `**`, `?`, `[]`, zsh qualifiers as `<zsh-qual:flags>` with letters and no value or code);
 `NAME=` or `$NAME` only for a name from a closed list of well-known variables, else `<var>`; every other word as `<word>`,
 `<path>`, `<quoted>`, `<number>`; a heredoc body is never read. So an argument, a path, a file name, the value of a variable, the
 text of a quote or a heredoc, and the length of any of them, are not in it. The skeleton is built by a small lexer over the raw
 text (`lib/piigate/shadow_skeleton.py`), not from the syntax tree, so it exists also when `shfmt` could not parse the line; it
 is checked against the same closed lists before it is written and again when it is read, and an item that fails is dropped.
+
+Two limits you should know. The number and the order of the tokens are visible, so a command crafted on purpose could encode
+something in them (for example in how many words it has); the skeleton keeps a person's words out, it is not a defence against a
+command written to smuggle a value out through its shape. And the skeleton file is global: one file for all projects of the
+user, so a skeleton shows the shape of a command from any project, and a count of `lost` skeletons (a busy lock) is only a lower
+bound.
 
 Never stored: the command, a path, a file or variable name (outside the closed lists), an argument, a quoted text or heredoc
 body, or the text of a reason.
