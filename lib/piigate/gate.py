@@ -1877,12 +1877,13 @@ class Gate:
         return []
 
     @staticmethod
-    def _text_operands(tokens: list[str]) -> list[str]:
+    def _text_operands(tokens: list[str]) -> list[tuple[int, str]]:
         """The shell code that `sh -c CMD` and `eval CMD…` (all its words) run, and `watch -n1 CMD…` (the words after the options, joined), `su|runuser|sg|script|flock … -c CMD`,
         `entr -s CMD`, `parallel CMD ::: …` and `tmux … CMD` (each word on its own) run through `sh -c`; a stage may start with
         keywords, assignments and launchers (`timeout 5 watch …`)."""
-        out: list[str] = []
-        for words in Gate._stages_loose(tokens):
+        out: list[tuple[int, str]] = []  # (index of the stage in `_stages_loose`, the code)
+        for number, words in enumerate(Gate._stages_loose(tokens)):
+            found: list[str] = []
             while words and (
                 words[0] in SHELL_KEYWORDS or re.match(r"^\w+=", words[0]) or Path(words[0]).name in DIRECT_LAUNCHERS
                 or (words[0].startswith("-") and len(words) > 1) or re.fullmatch(r"[\d.]+[smhd]?", words[0])
@@ -1891,10 +1892,11 @@ class Gate:
             name = Path(words[0]).name if words else ""
             for k, w in enumerate(words):  # a shell anywhere in the stage (`xargs sh -c S`, `find -exec sh -c S ';'`, `busybox sh -c S`)
                 if Path(w).name in SHELLS:
-                    out += Gate._shell_operand(words[k + 1 :])
+                    found += Gate._shell_operand(words[k + 1 :])
             if name == "eval":
-                out.append(" ".join(words[1:]))
+                found.append(" ".join(words[1:]))
             if name not in TEXT_RUNNERS:
+                out += [(number, t) for t in found]
                 continue
             rest = words[1:]
             if name == "watch":
@@ -1905,21 +1907,22 @@ class Gate:
                         break
                     i += 2 if rest[i] in ("-n", "--interval") else 1
                 if rest[i:]:
-                    out.append(" ".join(rest[i:]))
+                    found.append(" ".join(rest[i:]))
             elif name in ("parallel", "tmux"):
                 for w in rest:
                     if w in (":::", "::::", ":::+", "::::+"):
                         break
                     if not w.startswith("-"):
-                        out.append(w)
+                        found.append(w)
             else:
                 for i, w in enumerate(rest):
                     if (name == "entr" and w == "-s") or (name != "entr" and (re.fullmatch(r"-[A-Za-z]*c", w) or w == "--command")):
-                        out += rest[i + 1 : i + 2]
+                        found += rest[i + 1 : i + 2]
                     elif w.startswith("--command="):
-                        out.append(w.split("=", 1)[1])
+                        found.append(w.split("=", 1)[1])
                     elif name in ("su", "runuser", "sg") and re.fullmatch(r"-c.+", w):
-                        out.append(w[2:])
+                        found.append(w[2:])
+            out += [(number, t) for t in found]
         return out
 
     @staticmethod
@@ -3317,14 +3320,20 @@ class Gate:
         if reason := self._human_only(command, tokens):
             return reason
         if tokens is not None:  # `watch -n1 'cmd'`, `su -c 'cmd'`…: the operand is shell code, judged like a line of its own
-            raw, overflow = self._raw, self._cd_overflow  # the state a judgement of another text must not leave changed
-            for text in self._text_operands(tokens):
-                try:
-                    reason = Gate.bash(self, text, files)
-                finally:
-                    self._raw, self._cd_overflow = raw, overflow
-                if reason:
-                    return reason
+            raw, overflow, cwd = self._raw, self._cd_overflow, self.cwd  # the state a judgement of another text must not leave changed
+            operands = self._text_operands(tokens)
+            dirs = Gate._stage_dirs(self, command, tokens) if operands else []
+            for number, text in operands:
+                # the code runs where its stage runs: in every directory the `cd`s before it may have led to (as for a plain command)
+                where = dirs[number] if number < len(dirs) else [d for stage in dirs for d in stage] or [cwd]
+                for directory in dict.fromkeys(where):
+                    try:
+                        self.cwd = directory
+                        reason = Gate.bash(self, text, files)
+                    finally:
+                        self._raw, self._cd_overflow, self.cwd = raw, overflow, cwd
+                    if reason:
+                        return reason
         # Where nothing can run text as shell code, quotes and heredoc bodies are data (parameters are still expanded in an
         # unquoted body, globs never); where something can, the whole raw line is looked at.
         if self._runs_text(Gate._tokens(self._without_text_bodies(self._raw))):  # a body is run only by a shell outside it

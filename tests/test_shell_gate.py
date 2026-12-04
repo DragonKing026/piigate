@@ -1148,6 +1148,37 @@ class TestIssueRegressions(Base):
                 self.assertIsNone(self.old().bash(command), ("old", command))
                 self.allow(command)
 
+    def test_380_an_operand_is_judged_in_the_directory_its_stage_runs_in(self):
+        """`cd .. && sh -c 'cat Dane/people.csv'` reads what `cd .. && cat Dane/people.csv` reads (the operand runs where the `cd`
+        before it led), in both gates; an operand that is fine on its own stays allowed."""
+        self.dane()
+        runners = (
+            "sh -c '{c}'", "bash -lc '{c}'", "eval '{c}'", "watch -n1 '{c}'", "su -c '{c}'", "flock /tmp/l -c '{c}'",
+            "tmux new '{c}'", "entr -s '{c}'", "sg x -c '{c}'", "env sh -c '{c}'", "xargs -I{{}} sh -c '{c}' <<< a",
+        )
+        for joiner in ("&&", ";"):
+            for move, read in (("cd ..", "cat Dane/people.csv"), ("cd ld", "cat people.csv"), ("cd . && cd ld", "cat people.csv")):
+                for runner in runners:
+                    command = f"{move} {joiner} {runner.format(c=read)}"
+                    with self.subTest(command):
+                        self.assertIsNotNone(self.old().bash(command), ("old", command))
+                        self.deny(command)
+        for command in (
+            "cd .. && sh -c 'cd Dane && cat people.csv'", "cd ld && eval 'cat people.csv'", "cd .. && eval 'cat Dane/people.csv'",
+        ):
+            self.assertIsNotNone(self.old().bash(command), ("old", command))
+        # the same verdicts as the plain command, where the plain command has one
+        for command in (
+            "(cd ..) && sh -c 'cat Dane/people.csv'", "cd .. && sh -c 'ls'", "cd /tmp && bash -c 'echo ok'", "cd app && sh -c 'ls'",
+            "cd repo && docker compose exec php sh -c 'bin/console x'", "cd .. && watch -n1 'ls'",
+        ):
+            with self.subTest(command):
+                if "cat" not in command:
+                    self.assertIsNone(self.old().bash(command), ("old", command))
+                    self.allow(command)
+        self.assertEqual(self.old().bash("(cd ..) && sh -c 'cat Dane/people.csv'") is None,
+                         self.old().bash("(cd ..) && cat Dane/people.csv") is None)
+
     def test_380_judging_an_operand_leaves_the_raw_line_for_the_heredoc_checks(self):
         """The raw line (heredoc bodies included) is what the zsh-code scan reads: a text runner with an operand on the line must
         not make it forget the body of a file heredoc written earlier."""
