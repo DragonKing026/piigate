@@ -1095,6 +1095,57 @@ def _script_words(argv: list[Word]) -> tuple[str, list[Word]] | None:
     return None
 
 
+# programs that hand an operand to `sh -c` themselves (the operand is shell code, as for a shell with `-c`): the way each one names it
+TEXT_RUNNERS = {"watch", "script", "flock", "su", "runuser", "sg", "entr", "parallel", "tmux"}
+_TEXT_VALUE_OPTIONS = {"watch": {"-n", "--interval"}}
+
+
+def _text_operands(argv: list[Word]) -> list[list[Word]]:
+    """The operands of `watch -n1 CMD…` (all the words after the options, joined with spaces as watch does), `su|runuser|sg|
+    script|flock … -c CMD` / `--command CMD`, `entr -s CMD`, and — each word on its own, nothing else is known — the words of
+    `parallel CMD ::: …` and `tmux new-session|send-keys|run-shell|… CMD`: shell code the program runs through `sh -c`."""
+    words = _effective(argv)
+    if not words or not words[0].static:
+        return []
+    name = os.path.basename(words[0].text)
+    if name not in TEXT_RUNNERS:
+        return []
+    rest = words[1:]
+    out: list[list[Word]] = []
+    if name == "watch":
+        i = 0
+        while i < len(rest):
+            w = rest[i].text if rest[i].static else "\0"
+            if w == "--":
+                i += 1
+                break
+            if not w.startswith("-") or w == "-":
+                break
+            i += 2 if w in _TEXT_VALUE_OPTIONS["watch"] else 1
+        return [rest[i:]] if rest[i:] else []
+    if name in ("parallel", "tmux"):
+        for w in rest:
+            if w.static and w.text in (":::", "::::", ":::+", "::::+"):
+                break
+            if not (w.static and w.text.startswith("-")):
+                out.append([w])
+        return out
+    for i, w in enumerate(rest):
+        t = w.text if w.static else ""
+        value = None
+        if name == "entr":
+            value = rest[i + 1 : i + 2] if t == "-s" else None
+        elif re.fullmatch(r"-[A-Za-z]*c", t) or t == "--command":
+            value = rest[i + 1 : i + 2]
+        elif t.startswith("--command="):
+            value = [Word(t.split("=", 1)[1], "none", False)]
+        elif re.fullmatch(r"-c.+", t) and name in ("su", "runuser", "sg"):
+            value = [Word(t[2:], "none", False)]
+        if value:
+            out.append(value)
+    return out
+
+
 def _stdin_interpreter(argv: list[Word]) -> str:
     """Name of the interpreter when this command reads its program from stdin, else ''."""
     words = _effective(argv)
@@ -1134,6 +1185,7 @@ class _Shared:
 
 
 _VALUE_WORD = re.compile(r"[A-Za-z0-9_.+=:@%,/-]+")
+_SPLIT_SAFE_WORD = re.compile(r"[A-Za-z0-9_=-]+")  # a word of a variable's value that no IFS can split and no glob can match
 
 
 class _Walker:
@@ -1408,7 +1460,7 @@ class _Walker:
             args += variants[0]
         saved, self.positional = self.positional, (tuple(args) if args is not None else None)
         saved_counted = self.counted_above
-        self.counted_above = bool(self.wrapper_program(name))
+        self.counted_above = bool(self.wrapper_program(name)) and self.function_is_the_command(call, name)
         self.stack.append(name)
         try:
             return self.stmt(self.functions[name], st, sub, inherited, "function")
@@ -1542,8 +1594,10 @@ class _Walker:
             return ""
         if len(last.segs) != 1 or tuple(last.segs[0][:2]) != ("var", "@"):
             return ""
+        if name in ARGUMENT_RUNNERS or name in WRAPPERS or name in SHELLS or name in TEXT_RUNNERS or os.path.basename(name) != name:
+            return ""  # a function named like a program that runs its operands as code: refuse (it may not be the function that runs)
         base = os.path.basename(prog.text)
-        if base in ARGUMENT_RUNNERS or base in WRAPPERS or base in SHELLS or may_define_code(self.calls):
+        if base in ARGUMENT_RUNNERS or base in WRAPPERS or base in SHELLS or base in TEXT_RUNNERS or may_define_code(self.calls):
             return ""
         if at == 0 and (prog.text in self.functions or base in self.functions):
             return ""  # a function that calls itself (`playwright-cli() { playwright-cli … $@; }`): refused, as before
@@ -1558,7 +1612,9 @@ class _Walker:
         if the values were known (first pass); '' — nothing known: the text is code, as before."""
         if self.declaring or "eval-argument" in ABLATE:
             return ""
-        if self.written_command(call) and command_at < len(argv) and argv[command_at].static and argv[command_at].text in self.functions:
+        if command_at < len(argv) and argv[command_at].static and argv[command_at].text in self.functions:
+            if not self.function_is_the_command(call, argv[command_at].text):
+                return ""  # `command f`, `env f`, `sudo f`, `exec f`, `timeout 5 f`…: they skip the functions, `f` is a program there
             prog = self.wrapper_program(argv[command_at].text)
             if prog:
                 self.shared.wrappers.add(argv[command_at].text)
@@ -1577,16 +1633,24 @@ class _Walker:
         if kind != "static" or not isinstance(value, str):
             return ""
         parts = value.split(" ")
-        if any(not _VALUE_WORD.fullmatch(w) or w == "eval" for w in parts) or parts[0].startswith(("-", "+")):
+        if any(not _SPLIT_SAFE_WORD.fullmatch(w) or w == "eval" for w in parts) or parts[0].startswith(("-", "+")):
             return ""
         first = os.path.basename(parts[0])
-        if "=" in parts[0] or first in ARGUMENT_RUNNERS or first in WRAPPERS or first in SHELLS or first in self.functions:
+        if "=" in parts[0] or first in ARGUMENT_RUNNERS or first in WRAPPERS or first in SHELLS or first in TEXT_RUNNERS or first in self.functions:
             return ""
         if may_define_code(self.calls):
             return ""
         self.shared.programs.add(first)
         call.var_head = (name, value)
         return "variable"
+
+    @staticmethod
+    def function_is_the_command(call: Call, name: str) -> bool:
+        """The function is the command word as written: the first word, or the one after the `time` keyword — never behind a
+        launcher or a precommand modifier (`command`, `builtin`, `env`, `sudo`, `exec`, `nohup`, `timeout`, `noglob`…), which
+        run a program of that name and not the function."""
+        words = call.argv[1:] if call.argv and call.argv[0].static and call.argv[0].text == "time" else call.argv
+        return bool(words) and words[0].static and words[0].text == name
 
     @staticmethod
     def written_command(call: Call) -> bool:
@@ -1606,12 +1670,14 @@ class _Walker:
         command_at = len(argv) - len(_effective(argv))  # where the command itself starts, after `sudo -u x`, `env A=1`, `time`…
         while i < len(argv):
             found = _script_words(argv[i:])
+            if found and found[0] == "eval" and i != command_at and self.counted_above:
+                i += 1  # the body of a wrapper function (one call, `prog … $@`): its `eval` words were taken at the call of the function
+                continue
             if found and found[0] == "eval" and i != command_at and self.written_command(call) and self.plain_program(argv, command_at):
                 # `eval` is a builtin: it is the command word, not an argument that a program may be given (`playwright-cli eval
                 # "document.querySelectorAll('.x')"`, `node eval x`). Only where the command is KNOWN to be a plain program: not a
                 # command that runs its arguments (`xargs`, `noglob`), not unknown, not a function or an alias of the line
-                if not self.counted_above:
-                    call.eval_as_argument += 1
+                call.eval_as_argument += 1
                 i += 1
                 continue
             if found and found[0] == "eval" and i != command_at:
@@ -1633,6 +1699,11 @@ class _Walker:
                 state = self.run_script(call, st, *found)
                 if found[0] == "eval" and i == 0:
                     out = state  # a top-level eval runs in THIS shell: its directory carries on
+            if not found:  # `watch -n1 'cmd'`, `su -c 'cmd'`, `flock f -c 'cmd'`…: the program runs the text through `sh -c`
+                for operand in _text_operands(argv[i:]):
+                    if id(operand[0]) not in done:
+                        done.add(id(operand[0]))
+                        self.run_script(call, st, "-c", operand)
             i += 1
         return out
 
@@ -1910,7 +1981,7 @@ def parse(command: str, *, cwd: str, dialect: str = DEFAULT_DIALECT) -> list[Cal
     result = CallList()
     try:
         tree = ast(command, dialect)
-        walker.certain = _plain_assignments(tree)
+        walker.certain = _plain_assignments(tree) if "IFS" not in command else frozenset()  # any mention of IFS: values may be split anywhere
         walker.stmts(tree.get("Stmts") or [], _State(start, start), False, (), "top")
         result.assigned_in_expansions = frozenset(_expansion_assignments(tree))
         walker.check_wrappers()
@@ -1918,7 +1989,7 @@ def parse(command: str, *, cwd: str, dialect: str = DEFAULT_DIALECT) -> list[Cal
         reads = any(k.startswith("$") for c in walker.calls for w in c.argv for k in w.kinds)
         if model.sites or reads or walker.shared.deferred:  # a second walk that follows `cd "$D"` and function arguments by the values of the variables
             walker = _Walker(cwd, dialect=dialect, model=model)
-            walker.certain = _plain_assignments(tree)
+            walker.certain = _plain_assignments(tree) if "IFS" not in command else frozenset()
             walker.stmts(tree.get("Stmts") or [], _State(start, start), False, (), "top")
             walker.check_wrappers()
             model = build_model(walker.calls, result.assigned_in_expansions, walker.session, dialect)

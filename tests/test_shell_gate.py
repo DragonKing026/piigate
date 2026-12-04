@@ -1093,6 +1093,62 @@ class TestIssueRegressions(Base):
             with self.subTest(command):
                 self.deny(command)
 
+    def test_380_a_function_named_like_a_launcher_is_not_a_wrapper_behind_a_launcher(self):
+        """`command`, `env`, `sudo`, `exec`, `nohup`, `timeout` skip shell functions: `watch` there is the program (which runs its
+        operand as code), not the function that only forwards its arguments."""
+        for prefix in ("command", "env", "sudo", "exec", "nohup", "timeout 5", "nice", "builtin"):
+            for target in ("ln/people.csv", "../Sensitive-data/people.csv"):
+                command = f"watch() {{ playwright-cli $@ ; }} ; {prefix} watch -n1 eval 'cat {target}'"
+                with self.subTest(command):
+                    self.deny(command)
+        for command in (
+            "IFS=. ; PW=watch.-n.1 ; $PW eval 'cat ln/people.csv'",
+            "IFS=. ; PW=watch.-n.1 ; $PW eval 'cat ../Sensitive-data/people.csv'",
+            "IFS=x PW=playwright-cli ; $PW eval 'cat ln/people.csv'",
+            "PW=playwright-cli ; IFS=. $PW eval 'cat ln/people.csv'",
+            "PW=watch.-n.1 ; local IFS=. ; $PW eval 'cat ln/people.csv'",
+            "PW=watch.-n.1 ; read IFS ; $PW eval 'cat ln/people.csv'",
+            "PW=watch.-n.1 ; for IFS in .; do $PW eval 'cat ln/people.csv'; done",
+            "PW=watch.-n.1 ; (( IFS = 1 )) ; $PW eval 'cat ln/people.csv'",
+            "PW=watch.-n.1 ; : ${IFS:=.} ; $PW eval 'cat ln/people.csv'",
+        ):
+            with self.subTest(command):
+                self.deny(command)
+        # a value with a character a delimiter may stand for is not taken for a program, even without IFS on the line
+        self.deny("PW=playwright-cli.-s=a ; $PW eval 'cat ln/people.csv'")
+
+    def test_380_programs_that_run_their_operand_as_shell_code_are_judged_by_it_in_both_gates(self):
+        """`watch`, `script -c`, `flock -c`, `su -c`, `runuser -c`, `sg -c`, `entr -s`, `parallel`, `tmux`: the operand is shell
+        code. `ln` is a symlink into the sensitive directory: the text names no sensitive path, the operand does."""
+        sensitive = (
+            "watch -n1 'cat ln/people.csv'",
+            "watch -n 1 'cat ln/people.csv'",
+            "watch -n1 cat 'ln/people.csv'",
+            "watch -n1 eval 'cat ln/people.csv'",
+            "timeout 5 watch -n1 'cat ln/people.csv'",
+            "env watch -n1 'cat ln/people.csv'",
+            "script -qc 'cat ln/people.csv' /dev/null",
+            "script --command 'cat ln/people.csv' /dev/null",
+            "flock /tmp/l -c 'cat ln/people.csv'",
+            "flock -c 'cat ln/people.csv' /tmp/l",
+            "su -c 'cat ln/people.csv'",
+            "runuser -c 'cat ln/people.csv' x",
+            "sg x -c 'cat ln/people.csv'",
+            "entr -s 'cat ln/people.csv'",
+            "parallel 'cat ln/people.csv' ::: a",
+            "parallel -j 4 'cat ln/people.csv' ::: a",
+            "tmux new-session 'cat ln/people.csv'",
+            "tmux send-keys 'cat ln/people.csv' Enter",
+        )
+        for command in sensitive:
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), ("old", command))
+                self.deny(command)
+        for command in ("watch -n1 'cat x.csv'", "watch -n 1 date", "su -c 'ls' x", "flock /tmp/l -c 'echo ok'", "parallel echo ::: a b"):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), ("old", command))
+                self.allow(command)
+
     # -- #27: a script written from a heredoc and run is judged by what it says; one built from run-time text is refused
     def test_27_a_script_written_from_a_literal_heredoc_may_run(self):
         for last in ('bash "$f"', 'wc -l "$f"', "true"):

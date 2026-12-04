@@ -92,6 +92,8 @@ DIRECT_LAUNCHERS = {
     "exec", "command", "builtin", "env", "sudo", "doas", "nohup", "setsid", "time", "timeout", "nice", "ionice",
     "stdbuf", "chrt", "taskset", "unbuffer",
 }
+# programs that hand an operand to `sh -c` themselves: the operand is shell code, judged like the line (`_text_operands`)
+TEXT_RUNNERS = {"watch", "script", "flock", "su", "runuser", "sg", "entr", "parallel", "tmux"}
 SHELL_KEYWORDS = {"{", "}", "!", "if", "then", "elif", "else", "fi", "do", "done", "while", "until", "for", "case"}
 # commands that never run what they are given (a file written earlier in the same command may be their argument)
 NON_RUNNING = {"ls", "rm", "stat", "mv", "cp", "touch", "mkdir", "chmod", "diff", "echo", "printf", "true", "test", "["}
@@ -1856,6 +1858,47 @@ class Gate:
         return "\n".join(out)
 
     @staticmethod
+    def _text_operands(tokens: list[str]) -> list[str]:
+        """The shell code that `watch -n1 CMD…` (the words after the options, joined), `su|runuser|sg|script|flock … -c CMD`,
+        `entr -s CMD`, `parallel CMD ::: …` and `tmux … CMD` (each word on its own) run through `sh -c`; a stage may start with
+        keywords, assignments and launchers (`timeout 5 watch …`)."""
+        out: list[str] = []
+        for words in Gate._stages_loose(tokens):
+            while words and (
+                words[0] in SHELL_KEYWORDS or re.match(r"^\w+=", words[0]) or Path(words[0]).name in DIRECT_LAUNCHERS
+                or (words[0].startswith("-") and len(words) > 1) or re.fullmatch(r"[\d.]+[smhd]?", words[0])
+            ):
+                words = words[1:]
+            name = Path(words[0]).name if words else ""
+            if name not in TEXT_RUNNERS:
+                continue
+            rest = words[1:]
+            if name == "watch":
+                i = 0
+                while i < len(rest) and rest[i].startswith("-") and rest[i] != "-":
+                    if rest[i] == "--":
+                        i += 1
+                        break
+                    i += 2 if rest[i] in ("-n", "--interval") else 1
+                if rest[i:]:
+                    out.append(" ".join(rest[i:]))
+            elif name in ("parallel", "tmux"):
+                for w in rest:
+                    if w in (":::", "::::", ":::+", "::::+"):
+                        break
+                    if not w.startswith("-"):
+                        out.append(w)
+            else:
+                for i, w in enumerate(rest):
+                    if (name == "entr" and w == "-s") or (name != "entr" and (re.fullmatch(r"-[A-Za-z]*c", w) or w == "--command")):
+                        out += rest[i + 1 : i + 2]
+                    elif w.startswith("--command="):
+                        out.append(w.split("=", 1)[1])
+                    elif name in ("su", "runuser", "sg") and re.fullmatch(r"-c.+", w):
+                        out.append(w[2:])
+        return out
+
+    @staticmethod
     def _runs_text(tokens: list[str] | None) -> bool:
         """Can the line run TEXT as shell code: a shell (`zsh`, `bash`, `sh`…), `eval` or `source` as a word anywhere, `.` or
         a word that starts with `$` or a backtick where a command stands (`$SHELL`, `$c`), or a file the line writes
@@ -1884,7 +1927,7 @@ class Gate:
                 words = words[1:]
             if not words:
                 continue
-            if words[0] == "." or words[0].startswith(("$", "`")):
+            if words[0] == "." or words[0].startswith(("$", "`")) or Path(words[0]).name in TEXT_RUNNERS:
                 return True
             firsts.add(Path(words[0]).name)
             for k, w in enumerate(words):
@@ -3249,6 +3292,12 @@ class Gate:
         tokens = self._tokens(command)
         if reason := self._human_only(command, tokens):
             return reason
+        if tokens is not None:  # `watch -n1 'cmd'`, `su -c 'cmd'`…: the operand is shell code, judged like a line of its own
+            for text in self._text_operands(tokens):
+                reason = Gate.bash(self, text, files)
+                self._raw = command
+                if reason:
+                    return reason
         # Where nothing can run text as shell code, quotes and heredoc bodies are data (parameters are still expanded in an
         # unquoted body, globs never); where something can, the whole raw line is looked at.
         if self._runs_text(Gate._tokens(self._without_text_bodies(self._raw))):  # a body is run only by a shell outside it
