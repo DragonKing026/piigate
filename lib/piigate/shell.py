@@ -172,6 +172,7 @@ class Call:
     opaque_code: bool = False  # `bash -c "$x"` / `eval $x`: code the parser cannot see
     background: bool = False
     pipes: tuple = ()  # (pipeline id, stage) of every pipeline whose stage this call is in, inner first: who feeds whom
+    var_head: tuple = ()  # (name, value) when the command word `$name` was taken for the plain program `value` (`PW=… ; $PW eval "js"`)
     eval_as_argument: int = 0  # words `eval` that are arguments of a plain program (`playwright-cli eval "js"`): data, not code
 
     @property
@@ -1120,9 +1121,27 @@ def _stdin_interpreter(argv: list[Word]) -> str:
 _PIPELINE_IDS = itertools.count(1)  # one number per pipeline walked, across nested scripts: `Call.pipes`
 
 
+class _Shared:
+    """What every walker of one pass (the line and the scripts nested in it) shares: how many times each function was declared,
+    which functions were taken for a plain wrapper (`wrapper_program`), whether the first pass skipped a decision that only the
+    second one (with the values of the variables) can make."""
+
+    def __init__(self) -> None:
+        self.defs: dict[str, int] = {}
+        self.wrappers: set[str] = set()
+        self.programs: set[str] = set()  # the programs a wrapper or a variable was taken to run: no function of that name, ever
+        self.deferred = False
+
+
+_VALUE_WORD = re.compile(r"[A-Za-z0-9_.+=:@%,/-]+")
+
+
 class _Walker:
     def __init__(self, session_cwd: str, depth: int = 0, dialect: str = DEFAULT_DIALECT, model: VarModel | None = None):
         self.dialect = dialect
+        self.shared = _Shared()
+        self.certain: frozenset[str] = frozenset()  # variables assigned ONCE, by a plain `NAME=literal` statement of the line itself
+        self.counted_above = False  # the `eval` words of the call being walked were counted at the call of its wrapper function
         self.model = model  # values of variables (second pass only): `cd "$D"` is followed when D is known
         self.positional: tuple | None = None
         self.declaring = 0
@@ -1235,6 +1254,7 @@ class _Walker:
             name = _text(c.get("Name") or {})
             body = _need(c, "Body")
             self.functions[name] = body
+            self.shared.defs[name] = self.shared.defs.get(name, 0) + 1
             # the words of the body are emitted where it is declared (nothing disappears even if it is never called); the
             # effect on the directory and the pipeline is analysed where it is CALLED (`call`)
             self.declaring += 1
@@ -1387,12 +1407,15 @@ class _Walker:
                 break
             args += variants[0]
         saved, self.positional = self.positional, (tuple(args) if args is not None else None)
+        saved_counted = self.counted_above
+        self.counted_above = bool(self.wrapper_program(name))
         self.stack.append(name)
         try:
             return self.stmt(self.functions[name], st, sub, inherited, "function")
         finally:
             self.stack.pop()
             self.positional = saved
+            self.counted_above = saved_counted
 
     def assign(self, a: dict) -> Assign:
         array: list[Word] = []
@@ -1477,6 +1500,102 @@ class _Walker:
             return False
         return not may_define_code(self.calls)
 
+    def check_wrappers(self) -> None:
+        """After a pass: a function taken for a wrapper must have been declared once, and nothing on the line may define code
+        the walk does not see (an alias, `functions[…]`, an `eval` of unreadable text) — also AFTER the call that relied on it
+        (a loop, a later `eval`). Otherwise the line is refused."""
+        sh = self.shared
+        if (sh.wrappers or sh.programs) and (
+            any(sh.defs.get(n, 0) != 1 for n in sh.wrappers) or any(sh.defs.get(n, 0) for n in sh.programs - sh.wrappers) or may_define_code(self.calls)
+        ):
+            raise ParseError("a function taken for a wrapper is redefined", "other")
+
+    def wrapper_program(self, name: str) -> str:
+        """The program a function of the line hands its arguments to, '' unless the function is exactly
+        `name() { [command] prog [static words] $@ ; }` (or `"$@"`): one simple command, no redirection, no assignment, the
+        arguments forwarded last; `prog` a plain program (`plain_program`'s test) that is not the function itself — unless it
+        is spelled `command prog`, which skips functions — and declared ONCE on the whole line (`parse` checks that at the end,
+        for a declaration the walk has not reached yet)."""
+        body = self.functions.get(name)
+        if body is None or self.shared.defs.get(name, 0) != 1 or "eval-argument" in ABLATE:
+            return ""
+        if body.get("Redirs") or body.get("Background") or body.get("Negated") or body.get("Coprocess"):
+            return ""
+        block = body.get("Cmd") or {}
+        stmts = block.get("Stmts") or []
+        if block.get("Type") != "Block" or len(stmts) != 1:
+            return ""
+        stmt = stmts[0]
+        cmd = stmt.get("Cmd") or {}
+        if stmt.get("Redirs") or stmt.get("Background") or stmt.get("Negated") or stmt.get("Coprocess"):
+            return ""
+        if cmd.get("Type") != "CallExpr" or cmd.get("Assigns") or len(cmd.get("Args") or []) < 2:
+            return ""
+        words = [_word(a) for a in cmd["Args"]]
+        at = 0
+        if words[0].static and words[0].text == "command":
+            at = 1
+        prog, middle, last = words[at], words[at + 1 : -1], words[-1]
+        if at + 1 >= len(words) or not prog.static or prog.kinds or not _VALUE_WORD.fullmatch(prog.text) or prog.text.startswith(("-", "+")):
+            return ""
+        if any(not w.static or w.kinds or w.text == "eval" for w in middle):
+            return ""
+        if len(last.segs) != 1 or tuple(last.segs[0][:2]) != ("var", "@"):
+            return ""
+        base = os.path.basename(prog.text)
+        if base in ARGUMENT_RUNNERS or base in WRAPPERS or base in SHELLS or may_define_code(self.calls):
+            return ""
+        if at == 0 and (prog.text in self.functions or base in self.functions):
+            return ""  # a function that calls itself (`playwright-cli() { playwright-cli … $@; }`): refused, as before
+        return base
+
+    def indirect_plain_program(self, call: Call, argv: list[Word], command_at: int) -> str:
+        """The command of a call that has an `eval` argument is not a plain program by its own word (`plain_program` said no),
+        but may be one through the line itself: 'wrapper' — a function that only forwards its arguments to a plain program
+        (`wrapper_program`); 'variable' — `$PW eval …` where PW was assigned ONE literal by a statement of the line that always
+        runs before (a plain `PW=literal` at the top of the line, not in a function, a branch or a loop), whose words are a plain
+        program and harmless words (the same in bash, which splits it, and in zsh, which does not); 'pending' — it would be one
+        if the values were known (first pass); '' — nothing known: the text is code, as before."""
+        if self.declaring or "eval-argument" in ABLATE:
+            return ""
+        if self.written_command(call) and command_at < len(argv) and argv[command_at].static and argv[command_at].text in self.functions:
+            prog = self.wrapper_program(argv[command_at].text)
+            if prog:
+                self.shared.wrappers.add(argv[command_at].text)
+                self.shared.programs.add(prog)
+                return "wrapper"
+            return ""
+        head = call.argv[0] if call.argv else None
+        if head is None or head.static or len(head.segs) != 1 or head.segs[0][0] != "var" or self.stack:
+            return ""
+        name = head.segs[0][1]
+        if name not in self.certain or name.isdigit() or name in ("@", "*", "#"):
+            return ""
+        if self.model is None:
+            return "pending"
+        kind, value = self.model.value(name, len(self.calls), "top", self.positional)
+        if kind != "static" or not isinstance(value, str):
+            return ""
+        parts = value.split(" ")
+        if any(not _VALUE_WORD.fullmatch(w) or w == "eval" for w in parts) or parts[0].startswith(("-", "+")):
+            return ""
+        first = os.path.basename(parts[0])
+        if "=" in parts[0] or first in ARGUMENT_RUNNERS or first in WRAPPERS or first in SHELLS or first in self.functions:
+            return ""
+        if may_define_code(self.calls):
+            return ""
+        self.shared.programs.add(first)
+        call.var_head = (name, value)
+        return "variable"
+
+    @staticmethod
+    def written_command(call: Call) -> bool:
+        """The command word is written in the line (`playwright-cli`), not an expansion whose value the walk filled in (`$PW`):
+        only then is the name the one the shell runs. A command named by a variable is `indirect_plain_program`'s case."""
+        words = call.argv
+        at = len(words) - len(_effective(words))
+        return at < len(words) and words[at].static
+
     def nested_script(self, call: Call, st: _State) -> _State | None:
         """The scripts the command runs: `bash -c S`, `eval S` — and the same behind a launcher in its arguments
         (`find -exec sh -c S ';'`, `xargs sh -c S`, `env -i bash -c S`): every shell word of the argv followed by -c."""
@@ -1487,13 +1606,28 @@ class _Walker:
         command_at = len(argv) - len(_effective(argv))  # where the command itself starts, after `sudo -u x`, `env A=1`, `time`…
         while i < len(argv):
             found = _script_words(argv[i:])
-            if found and found[0] == "eval" and i != command_at and self.plain_program(argv, command_at):
+            if found and found[0] == "eval" and i != command_at and self.written_command(call) and self.plain_program(argv, command_at):
                 # `eval` is a builtin: it is the command word, not an argument that a program may be given (`playwright-cli eval
                 # "document.querySelectorAll('.x')"`, `node eval x`). Only where the command is KNOWN to be a plain program: not a
                 # command that runs its arguments (`xargs`, `noglob`), not unknown, not a function or an alias of the line
-                call.eval_as_argument += 1
+                if not self.counted_above:
+                    call.eval_as_argument += 1
                 i += 1
                 continue
+            if found and found[0] == "eval" and i != command_at:
+                how = self.indirect_plain_program(call, argv, command_at)
+                if how == "wrapper" or how == "variable":
+                    call.eval_as_argument += 1  # the same fact as above, reached through a function or a variable of the line
+                    i += 1
+                    continue
+                if how == "pending":  # the first pass cannot know a value: skip what only the second one can settle
+                    self.shared.deferred = True
+                    try:
+                        self.run_script(call, st, *found)
+                    except ParseError:
+                        pass
+                    i += 1
+                    continue
             if found and not (found[1] and id(found[1][0]) in done):
                 done.update(id(w) for w in found[1][:1])
                 state = self.run_script(call, st, *found)
@@ -1515,6 +1649,7 @@ class _Walker:
         if self.depth >= MAX_DEPTH:
             raise ParseError("scripts nested too deeply", "too-deep")
         inner = _Walker(self.session, self.depth + 1, self.dialect, self.model)
+        inner.shared = self.shared
         if in_this_shell:  # `eval` runs in this shell: it knows the functions (and the arguments) of the line
             inner.functions, inner.positional = self.functions, self.positional
         elif origin == "trap":  # a trap runs in this shell too: the functions it defines are the line's functions
@@ -1721,6 +1856,32 @@ class CallList(list):
     functions: frozenset[str] = frozenset()  # the names of the functions the line declares
 
 
+def _plain_assignments(tree: dict) -> frozenset[str]:
+    """Variables the line assigns exactly once, by a plain `NAME=literal` statement of its own top level (not in a function,
+    branch, loop, list with `&&` / `||`, subshell or background, not an array, an append or a declaration): the assignment
+    always runs, before everything that follows it in the line."""
+    count: dict[str, int] = {}
+    stack = [tree]
+    while stack:  # every assignment anywhere in the tree counts (a second one makes the value uncertain)
+        n = stack.pop()
+        if isinstance(n, dict):
+            if "Name" in n and "Value" in n and n.get("Type") is None and isinstance(n["Name"], dict) and "Value" in n["Name"]:
+                count[n["Name"]["Value"]] = count.get(n["Name"]["Value"], 0) + 1
+            stack.extend(n.values())
+        elif isinstance(n, list):
+            stack.extend(n)
+    out: set[str] = set()
+    for stmt in tree.get("Stmts") or []:
+        cmd = stmt.get("Cmd") or {}
+        if cmd.get("Type") != "CallExpr" or cmd.get("Args") or stmt.get("Background") or stmt.get("Negated") or stmt.get("Redirs"):
+            continue
+        for a in cmd.get("Assigns") or []:
+            name = (a.get("Name") or {}).get("Value")
+            if name and a.get("Value") and not a.get("Append") and not a.get("Array") and a.get("Index") is None:
+                out.add(name)
+    return frozenset(n for n in out if count.get(n, 0) == 1)
+
+
 def _expansion_assignments(node) -> set[str]:
     """Names assigned by `${x:=…}` / `${x=…}` anywhere in the tree (also in a nested substitution or script word)."""
     found: set[str] = set()
@@ -1749,13 +1910,17 @@ def parse(command: str, *, cwd: str, dialect: str = DEFAULT_DIALECT) -> list[Cal
     result = CallList()
     try:
         tree = ast(command, dialect)
+        walker.certain = _plain_assignments(tree)
         walker.stmts(tree.get("Stmts") or [], _State(start, start), False, (), "top")
         result.assigned_in_expansions = frozenset(_expansion_assignments(tree))
+        walker.check_wrappers()
         model = build_model(walker.calls, result.assigned_in_expansions, walker.session, dialect)
         reads = any(k.startswith("$") for c in walker.calls for w in c.argv for k in w.kinds)
-        if model.sites or reads:  # a second walk that follows `cd "$D"` and function arguments by the values of the variables
+        if model.sites or reads or walker.shared.deferred:  # a second walk that follows `cd "$D"` and function arguments by the values of the variables
             walker = _Walker(cwd, dialect=dialect, model=model)
+            walker.certain = _plain_assignments(tree)
             walker.stmts(tree.get("Stmts") or [], _State(start, start), False, (), "top")
+            walker.check_wrappers()
             model = build_model(walker.calls, result.assigned_in_expansions, walker.session, dialect)
         result.model = model
     except ParseError:

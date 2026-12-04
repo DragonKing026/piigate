@@ -1010,6 +1010,89 @@ class TestIssueRegressions(Base):
         self.assertEqual([c.name for c in calls], ["noglob", "ls"])  # the text after a real `eval` is parsed
         self.assertEqual(sum(c.eval_as_argument for c in calls), 0)
 
+    # -- task 380: the same program reached through a function or a variable of the line
+    JS_GLOB = "\"document.querySelectorAll('a').length\""
+    JS_ARROW = "'() => { return document.querySelectorAll(\"a\").length; }'"
+    JS_FOR = "'() => { const r = {}; for (const a of document.links) r[a.href] = 1; return Object.keys(r).length; }'"
+    QUAL = "\"ls *(e:'id':)\""
+
+    def test_380_eval_argument_through_a_wrapper_function_or_a_variable_is_data(self):
+        for command in (
+            f"cd /tmp ; pw () {{ playwright-cli -s=a $@ ; }} ; pw eval {self.JS_GLOB} 2>&1 | grep -i x",
+            f"cd /tmp ; pw () {{ playwright-cli -s=a $@ ; }} ; pw eval {self.JS_ARROW} 2>&1 | tail -3",
+            f"pw () {{ playwright-cli -s=a \"$@\" ; }} ; pw eval {self.JS_ARROW}",
+            f"pw () {{ command playwright-cli -s=a \"$@\" ; }} ; pw eval {self.JS_ARROW}",
+            f"playwright-cli () {{ command playwright-cli -s=a \"$@\" ; }} ; playwright-cli eval {self.JS_ARROW}",
+            f"pw () {{ playwright-cli $@ ; }} ; time pw eval {self.QUAL}",
+            f"pw () {{ playwright-cli $@ ; }} ; pw $x eval {self.QUAL}",
+            f'PW="playwright-cli -s=a" ; $PW eval {self.JS_FOR} | tail -3',
+            f'PW="playwright-cli -s=a" ; "$PW" eval {self.JS_FOR}',
+            f'export X=1 ; PW="playwright-cli -s=a" ; $PW eval {self.JS_FOR}',
+            f"PW=playwright-cli ; $PW eval {self.QUAL}",
+        ):
+            with self.subTest(command):
+                self.allow(command)
+                self.assertEqual(self.ast("bash").parse_error, "")
+        calls = shell.parse(f"pw () {{ playwright-cli -s=a $@ ; }} ; pw eval {self.JS_ARROW}", cwd=str(self.work))
+        self.assertEqual(sum(c.eval_as_argument for c in calls), 1)  # counted once, not again in the body of the function
+        self.assertTrue(all(c.origin != "eval" for c in calls))
+
+    def test_380_a_wrapper_of_code_or_an_unknown_value_is_still_code(self):
+        q = self.QUAL
+        for command in (
+            f'pw () {{ eval "$@" ; }} ; pw eval {q}',
+            f"pw () {{ eval $@ ; }} ; pw {q}",
+            f"pw () {{ bash -c $@ ; }} ; pw {q}",
+            f"pw () {{ zsh -c $@ ; }} ; pw {q}",
+            f"pw () {{ sh $@ ; }} ; pw eval {q}",
+            f"pw () {{ source $@ ; }} ; pw eval {q}",
+            f"pw () {{ . $@ ; }} ; pw eval {q}",
+            f"pw () {{ env $@ ; }} ; pw eval {q}",
+            f"pw () {{ xargs $@ ; }} ; pw eval {q}",
+            f"pw () {{ command eval $@ ; }} ; pw eval {q}",
+            f"pw () {{ playwright-cli eval $@ ; }} ; pw eval {q}",
+            f"pw () {{ playwright-cli $@ ; playwright-cli $@ ; }} ; pw eval {q}",
+            f"pw () {{ playwright-cli $@ > o.txt ; }} ; pw eval {q}",
+            f"pw () {{ playwright-cli $@ | cat ; }} ; pw eval {q}",
+            f"pw () {{ A=1 playwright-cli $@ ; }} ; pw eval {q}",
+            f"playwright-cli () {{ playwright-cli -s=a $@ ; }} ; playwright-cli eval {self.JS_ARROW}",
+            f"pw () {{ playwright-cli $@ ; }} ; pw () {{ eval $@ ; }} ; pw eval {q}",
+            f"pw () {{ eval $@ ; }} ; pw () {{ playwright-cli $@ ; }} ; pw eval {q}",
+            f"true && pw () {{ eval $@ ; }} ; pw () {{ playwright-cli $@ ; }} ; pw eval {q}",
+            f"pw () {{ playwright-cli $@ ; }} ; for i in 1 2; do pw eval {q}; pw () {{ eval $@ ; }} ; done",
+            f"pw () {{ playwright-cli $@ ; }} ; for i in 1 2; do pw eval {q}; eval 'pw () {{ eval $@ ; }}'; done",
+            f'pw () {{ playwright-cli $@ ; }} ; for i in 1 2; do pw eval {q}; eval "$x"; done',
+            f"pw () {{ playwright-cli $@ ; }} ; for i in 1 2; do pw eval {q}; playwright-cli () {{ eval $@ ; }} ; done",
+            f"playwright-cli () {{ command playwright-cli $@ ; }} ; for i in 1 2; do playwright-cli eval {q}; playwright-cli () {{ eval $@ ; }} ; done",
+            f"alias pw=eval ; pw () {{ playwright-cli $@ ; }} ; pw eval {q}",
+            f"pw () {{ playwright-cli $@ ; }} ; alias pw=eval ; pw eval {q}",
+            f"pw () {{ playwright-cli $@ ; }} ; pw eval {q} ; eval 'ls *(e:id:)'",
+            f"pw () {{ playwright-cli $@ ; }} ; pw eval {q} ; cat ../Sensitive-data/people.csv",
+            "pw () { cat $@ ; } ; pw ../Sensitive-data/people.csv",
+            "pw () { playwright-cli $@ ; } ; pw ../Sensitive-data/people.csv",
+            f'PW="$X -s=a" ; $PW eval {q}',
+            f"PW=$(echo playwright-cli) ; $PW eval {q}",
+            f"PW=playwright-cli ; PW=bash ; $PW eval {q}",
+            f"PW=playwright-cli ; unset PW ; $PW eval {q}",
+            f"PW=playwright-cli ; read PW ; $PW eval {q}",
+            f"PW=playwright-cli ; export PW=bash ; $PW eval {q}",
+            f"PW=bash ; $PW eval {q}",
+            f"PW=eval ; $PW eval {q}",
+            f'PW="sh -c" ; $PW eval {q}',
+            f"false && PW=playwright-cli ; $PW eval {q}",
+            f"true || PW=playwright-cli ; $PW eval {q}",
+            f"if false; then PW=playwright-cli; fi ; $PW eval {q}",
+            f"( PW=playwright-cli ) ; $PW eval {q}",
+            f"f() {{ PW=playwright-cli; }} ; $PW eval {q}",
+            f"f() {{ $PW eval {q}; }} ; f ; PW=playwright-cli",
+            f"PW=playwright-cli ; f() {{ $PW eval {q}; }} ; f",
+            f"PW=playwright-cli ; for i in 1 2; do $PW eval {q}; PW=bash; done",
+            f"PW=playwright-cli ; for i in 1 2; do $PW eval {q}; playwright-cli () {{ eval $@ ; }} ; done",
+            f"PW=playwright-cli ; $PW eval 'cat ../Sensitive-data/people.csv' ; bash -c 'cat ../Sensitive-data/people.csv'",
+        ):
+            with self.subTest(command):
+                self.deny(command)
+
     # -- #27: a script written from a heredoc and run is judged by what it says; one built from run-time text is refused
     def test_27_a_script_written_from_a_literal_heredoc_may_run(self):
         for last in ('bash "$f"', 'wc -l "$f"', "true"):
