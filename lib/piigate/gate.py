@@ -1858,8 +1858,27 @@ class Gate:
         return "\n".join(out)
 
     @staticmethod
+    def _shell_operand(args: list[str]) -> list[str]:
+        """The script of `sh [options] -c SCRIPT` (`-c` alone or in a cluster: `-lc`, `-ec`), nothing for a script file."""
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-o", "+o", "-O", "+O"):
+                i += 2
+            elif re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a):
+                rest = args[i + 1 :]
+                if rest[:1] == ["--"]:
+                    rest = rest[1:]
+                return rest[:1]
+            elif a.startswith(("-", "+")) and a != "--":
+                i += 1
+            else:
+                return []
+        return []
+
+    @staticmethod
     def _text_operands(tokens: list[str]) -> list[str]:
-        """The shell code that `watch -n1 CMD…` (the words after the options, joined), `su|runuser|sg|script|flock … -c CMD`,
+        """The shell code that `sh -c CMD` and `eval CMD…` (all its words) run, and `watch -n1 CMD…` (the words after the options, joined), `su|runuser|sg|script|flock … -c CMD`,
         `entr -s CMD`, `parallel CMD ::: …` and `tmux … CMD` (each word on its own) run through `sh -c`; a stage may start with
         keywords, assignments and launchers (`timeout 5 watch …`)."""
         out: list[str] = []
@@ -1870,6 +1889,11 @@ class Gate:
             ):
                 words = words[1:]
             name = Path(words[0]).name if words else ""
+            for k, w in enumerate(words):  # a shell anywhere in the stage (`xargs sh -c S`, `find -exec sh -c S ';'`, `busybox sh -c S`)
+                if Path(w).name in SHELLS:
+                    out += Gate._shell_operand(words[k + 1 :])
+            if name == "eval":
+                out.append(" ".join(words[1:]))
             if name not in TEXT_RUNNERS:
                 continue
             rest = words[1:]
@@ -3293,9 +3317,12 @@ class Gate:
         if reason := self._human_only(command, tokens):
             return reason
         if tokens is not None:  # `watch -n1 'cmd'`, `su -c 'cmd'`…: the operand is shell code, judged like a line of its own
+            raw, overflow = self._raw, self._cd_overflow  # the state a judgement of another text must not leave changed
             for text in self._text_operands(tokens):
-                reason = Gate.bash(self, text, files)
-                self._raw = command
+                try:
+                    reason = Gate.bash(self, text, files)
+                finally:
+                    self._raw, self._cd_overflow = raw, overflow
                 if reason:
                     return reason
         # Where nothing can run text as shell code, quotes and heredoc bodies are data (parameters are still expanded in an

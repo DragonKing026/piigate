@@ -1117,6 +1117,47 @@ class TestIssueRegressions(Base):
         # a value with a character a delimiter may stand for is not taken for a program, even without IFS on the line
         self.deny("PW=playwright-cli.-s=a ; $PW eval 'cat ln/people.csv'")
 
+    def dane(self) -> None:
+        """A configured sensitive directory whose name carries no marker (`Dane`), and a symlink to it."""
+        (self.root / "Dane").mkdir()
+        (self.root / "Dane" / "people.csv").write_text("dummy\n", encoding="utf-8")
+        (self.work / "ld").symlink_to("../Dane")
+        self.cfg["sources"]["directories"] = [str(self.root / "Sensitive-data"), str(self.root / "Dane")]
+
+    def test_380_shell_and_eval_operands_are_judged_as_a_line_in_both_gates(self):
+        self.dane()
+        sensitive = []
+        for path in ("../Dane/people.csv", "ld/people.csv", "ln/people.csv"):
+            sensitive += [
+                f"sh -c 'cat {path}'", f"bash -c 'cat {path} | head'", f"bash -lc 'cat {path}'", f"sh -ec 'cat {path}'",
+                f"sh -c -- 'cat {path}'", f"eval 'cat {path}'", f"eval cat {path}", f"env sh -c 'cat {path}'",
+                f"ionice -c3 sh -c 'cat {path}'", f"nice -n 5 bash -c 'cat {path}'", f"timeout 5 sh -c 'cat {path}'",
+                f"nohup sh -c 'cat {path}'", f"setsid sh -c 'cat {path}'", f"command eval 'cat {path}'",
+                f"xargs -I{{}} sh -c 'cat {path}' <<< a", f"find . -exec sh -c 'cat {path}' ';'",
+                f"find . -execdir bash -c 'cat {path}' {{}} +", f"busybox sh -c 'cat {path}'",
+            ]
+        for command in sensitive:
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), ("old", command))
+                self.deny(command)
+        for command in (
+            "sh -c 'ls'", "bash -c 'echo ok | head'", 'eval "$(direnv export bash)"', "sh -c 'cat \"$1\"' _ x.csv", "sh script.sh",
+            "bash -c 'cd /tmp && ls'", "sh -c 'echo $HOME'", "bash -lc 'cat x.csv'", "xargs -I{} sh -c 'wc -l x.csv' <<< a",
+        ):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), ("old", command))
+                self.allow(command)
+
+    def test_380_judging_an_operand_leaves_the_raw_line_for_the_heredoc_checks(self):
+        """The raw line (heredoc bodies included) is what the zsh-code scan reads: a text runner with an operand on the line must
+        not make it forget the body of a file heredoc written earlier."""
+        body = "cat > s.zsh <<'EOF'\n: ${(e)x}\nEOF\n"
+        for runner in ("watch -n1 true", "sh -c true", "eval true", "su -c true"):
+            command = f"{body}{runner} ; zsh s.z*"  # a glob: the name is not repeated, the body is set aside as written text
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), ("old", command))
+                self.deny(command, ("zsh",))
+
     def test_380_programs_that_run_their_operand_as_shell_code_are_judged_by_it_in_both_gates(self):
         """`watch`, `script -c`, `flock -c`, `su -c`, `runuser -c`, `sg -c`, `entr -s`, `parallel`, `tmux`: the operand is shell
         code. `ln` is a symlink into the sensitive directory: the text names no sensitive path, the operand does."""
