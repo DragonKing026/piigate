@@ -433,10 +433,13 @@ def resolve_mail_identifier(value: str, what: str, pseudonym_map: PseudonymMap) 
 def get_mail(message_id: str, folder_path: str, cfg: dict, pseudonym_map: PseudonymMap) -> dict:
     """`getMessage` for the identifiers behind two search-result values (MAILREF handles, or plain values without "@"), on
     the first server of `anonymization.mail_mcp` that has the message. The raw result (JSON object); the caller filters it.
-    No input of any other tool is rewritten — this is the way to open a message in Claude Code's auto mode."""
+    No input of any other tool is rewritten — this is the way to open a message in Claude Code's auto mode.
+    The body is asked for as plain text: Thunderbird MCP's default (markdown) drops most of an HTML body built of layout
+    tables (a newsletter of 37 kB of HTML came back as 2.6 kB of markdown, the plain-text part as 10 kB)."""
     arguments = {
         "messageId": resolve_mail_identifier(message_id, "message_id", pseudonym_map),
         "folderPath": resolve_mail_identifier(folder_path, "folder_path", pseudonym_map),
+        "bodyFormat": "text",
     }
     errors: list[str] = []
     for number, command in enumerate(mail_servers(cfg), 1):

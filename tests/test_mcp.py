@@ -275,6 +275,25 @@ class TestPiigateServer(unittest.TestCase):
         self.assertNotIn("przyklad-firma", str(caught.exception))
         self.assertIn("mail server #", str(caught.exception))  # a number, never the server's command
 
+    def test_mail_get_asks_for_plain_text_body(self):
+        """getMessage is called with bodyFormat "text": the markdown default of Thunderbird MCP drops most of an HTML body."""
+        from piigate import analysis
+        from piigate.pseudonym_map import PseudonymMap
+
+        message_id, folder = self.handles()
+        echo = ["python3", "-I", "-c", (
+            "import json,sys\nfor l in sys.stdin:\n m=json.loads(l); i=m.get('id')\n"
+            " if m.get('method')=='initialize': r={'protocolVersion':'2025-06-18','capabilities':{},'serverInfo':{'name':'x','version':'0'}}\n"
+            " elif m.get('method')=='tools/call': r={'content':[{'type':'text','text':json.dumps("
+            "{'subject':'s','bodyFormat':m['params']['arguments'].get('bodyFormat')})}]}\n"
+            " else: continue\n"
+            " print(json.dumps({'jsonrpc':'2.0','id':i,'result':r}),flush=True)\n"
+        )]
+        cfg = config.load()
+        cfg["anonymization"]["mail_mcp"] = [echo]
+        got = analysis.get_mail(message_id, folder, cfg, PseudonymMap())
+        self.assertEqual(got.get("bodyFormat"), "text")
+
     def _error_server(self, template: str) -> list[str]:
         """A mail server whose every tool call is an `isError` result; `template` is its error text with {folder}, {id} (the
         arguments of the call, as received) in it."""
