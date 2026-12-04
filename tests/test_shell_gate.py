@@ -1088,7 +1088,7 @@ class TestIssueRegressions(Base):
             f"PW=playwright-cli ; f() {{ $PW eval {q}; }} ; f",
             f"PW=playwright-cli ; for i in 1 2; do $PW eval {q}; PW=bash; done",
             f"PW=playwright-cli ; for i in 1 2; do $PW eval {q}; playwright-cli () {{ eval $@ ; }} ; done",
-            f"PW=playwright-cli ; $PW eval 'cat ../Sensitive-data/people.csv' ; bash -c 'cat ../Sensitive-data/people.csv'",
+            "PW=playwright-cli ; $PW eval 'cat ../Sensitive-data/people.csv' ; bash -c 'cat ../Sensitive-data/people.csv'",
         ):
             with self.subTest(command):
                 self.deny(command)
