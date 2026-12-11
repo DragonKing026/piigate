@@ -1,0 +1,126 @@
+"""piigate settings schema tests — consistency with config.json, texts, validation and loosening direction."""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+ROOT = TESTS_DIR.parent
+sys.path.insert(0, str(ROOT / "lib"))
+
+from piigate import schema  # noqa: E402
+
+DEFAULTS = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+DICT_KEYS = {"text.labels"}
+
+
+def leaves(node: dict, prefix: str = "") -> set[str]:
+    found = set()
+    for k, v in node.items():
+        if k.startswith("_"):
+            continue
+        key = f"{prefix}{k}"
+        if isinstance(v, dict) and key not in DICT_KEYS:
+            found |= leaves(v, key + ".")
+        else:
+            found.add(key)
+    return found
+
+
+class TestSchema(unittest.TestCase):
+    def test_every_config_key_has_setting(self):
+        missing = leaves(DEFAULTS) - set(schema.by_key())
+        self.assertEqual(missing, set())
+
+    def test_every_setting_exists_in_config(self):
+        extra = set(schema.by_key()) - leaves(DEFAULTS)
+        self.assertEqual(extra, set())
+
+    def test_keys_unique_and_groups_known(self):
+        self.assertEqual(len(schema.by_key()), len(schema.SETTINGS))
+        groups = [g for g, _ in schema.GROUPS]
+        self.assertEqual(groups, ["sources", "gate", "text", "engine", "ollama", "analysis", "anonymization",
+                                  "sensors", "mail", "projects"])
+        for s in schema.SETTINGS:
+            self.assertIn(s.group, groups, s.key)
+
+    def test_texts_both_languages(self):
+        for s in schema.SETTINGS:
+            for field in (s.title, s.help):
+                self.assertEqual(set(field), {"pl", "en"}, s.key)
+                self.assertTrue(all(field[lang].strip() for lang in ("pl", "en")), s.key)
+        for _, title in schema.GROUPS:
+            self.assertTrue(title["pl"] and title["en"])
+
+    def test_kinds_and_directions_known(self):
+        kinds = {"bool", "int", "float", "str", "path", "path_list", "str_list", "regex_list", "choice", "argv", "url",
+                 "dict"}
+        directions = {"adds", "lower_stricter", "higher_stricter", "false_stricter", "true_stricter", "root_only"}
+        for s in schema.SETTINGS:
+            self.assertIn(s.kind, kinds, s.key)
+            self.assertIn(s.direction, directions, s.key)
+            if s.kind == "choice":
+                self.assertTrue(s.choices, s.key)
+
+    def test_validate_defaults_ok(self):
+        self.assertEqual(schema.validate(DEFAULTS), [])
+
+    def test_validate_rejects(self):
+        cases = [
+            ({"engine": {"threshold": 1.5}}, "engine.threshold"),
+            ({"ollama": {"url": "http://10.0.0.1:11434"}}, "ollama.url"),
+            ({"sources": {"commands": ["("]}}, "sources.commands"),
+            ({"sources": {"directories": ["rel/path"]}}, "sources.directories"),
+            ({"consent": "yes"}, "consent"),
+            ({"engine": {"mode": "cloud"}}, "engine.mode"),
+            ({"engine": {"timeout_s": True}}, "engine.timeout_s"),
+            ({"analysis": {"agent_command": "not-a-list"}}, "analysis.agent_command"),
+            ({"no_such_key": 1}, "no_such_key"),
+            ({"project_directories": {"sensitive": "../x"}}, "project_directories.sensitive"),
+        ]
+        for patch, key in cases:
+            errors = schema.validate(patch)
+            self.assertTrue(errors, patch)
+            self.assertTrue(any(key in e for e in errors), (patch, errors))
+
+    def test_validate_accepts_valid_values(self):
+        ok = {
+            "ollama": {"url": "http://127.0.0.1:11434"},
+            "engine": {"container_url": "http://[::1]:8719", "threshold": 0.5},
+            "sources": {"directories": ["~/x", "{documents}/y", "/abs"], "commands": ["\\bssh\\b.*psql"]},
+            "analysis": {"agent_command": ["/usr/bin/agent", "--x"]},
+            "anonymization": {"mail_mcp": [["/a", "b"], ["/c"]]},
+        }
+        self.assertEqual(schema.validate(ok), [])
+
+    def test_get_and_set_copy(self):
+        cfg = {"engine": {"threshold": 0.3}}
+        new = schema.set_(cfg, "engine.threshold", 0.4)
+        self.assertEqual(schema.get(new, "engine.threshold"), 0.4)
+        self.assertEqual(schema.get(cfg, "engine.threshold"), 0.3)
+        self.assertIsNone(schema.get(cfg, "engine.mode"))
+        self.assertEqual(schema.get(schema.set_({}, "sensors.pesel", False), "sensors.pesel"), False)
+
+    def test_is_loosening(self):
+        L = schema.is_loosening
+        self.assertTrue(L("consent", False, True))
+        self.assertFalse(L("consent", True, False))
+        self.assertTrue(L("engine.threshold", 0.3, 0.4))
+        self.assertFalse(L("engine.threshold", 0.4, 0.3))
+        self.assertTrue(L("sources.public_repo_min_age_h", 24, 1))
+        self.assertFalse(L("sources.public_repo_min_age_h", 24, 48))
+        self.assertTrue(L("sensors.pesel", True, False))
+        self.assertFalse(L("sensors.pesel", False, True))
+        self.assertFalse(L("sources.directories", ["/a"], ["/a", "/b"]))
+        self.assertTrue(L("sources.directories", ["/a", "/b"], ["/a"]))
+        for key in ("sources.exempt_directories", "unfiltered_tools", "engine.mode", "ollama.url"):
+            self.assertEqual(schema.by_key()[key].direction, "root_only", key)
+        self.assertTrue(L("unfiltered_tools", [], ["x"]))
+        self.assertTrue(L("engine.mode", "local", "container"))  # any change of a root-only key counts
+        self.assertFalse(L("engine.mode", "local", "local"))
+        self.assertTrue(L("no.such.key", 1, 1))  # unknown key: safe default
+
+
+if __name__ == "__main__":
+    unittest.main()

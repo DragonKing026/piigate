@@ -20,12 +20,12 @@ import hashlib
 import json
 import os
 import re
-import subprocess
-import sys
 from pathlib import Path
 
 from . import FilterError, config
 from .rules import Fragment
+from .schema import probe as _probe
+from .schema import safe_pattern as _safe_tree
 
 FILE = Path(".claude") / "piigate.json"
 FIELDS = {"_description", "patterns", "sensitive_columns", "directories", "tables", "extensions", "consent"}
@@ -34,8 +34,6 @@ MAX_PATTERNS, MAX_LENGTH = 50, 200
 LABEL_RE = re.compile(r"[A-Z][A-Z_]{0,28}[A-Z]")  # like pseudonyms in the map: LABEL_3
 NAME_RE = re.compile(r"[\w$.-]{1,64}")  # column, table
 EXTENSION_RE = re.compile(r"\.[\w-]{1,15}")
-PROBE_TIMEOUT_S = 2
-MAX_BOUND, MAX_PRODUCT, MAX_CHARS = 64, 1000, 64
 MAX_FILE_SIZE = 64 * 1024
 
 
@@ -66,183 +64,6 @@ def find(cwd: str | None) -> str | None:
 
 
 # --- validation -----------------------------------------------------------------------------------
-
-
-def _parser_module():
-    try:
-        from re import _constants as C
-        from re import _parser as P
-    except ImportError:
-        return None, None
-    return C, P
-
-
-def _repeats(C) -> set:
-    return {C.MAX_REPEAT, C.MIN_REPEAT} | ({C.POSSESSIVE_REPEAT} if hasattr(C, "POSSESSIVE_REPEAT") else set())
-
-
-def _children(op, av, C) -> list | None:
-    """Sub-sequences of a tree node; [] — a leaf; None — an opcode outside the allow-list (rejected, safe default)."""
-    if op in (C.LITERAL, C.NOT_LITERAL, C.IN, C.ANY, C.AT, C.CATEGORY):
-        return []
-    if op in _repeats(C):
-        return [av[2]]
-    if op == C.SUBPATTERN:
-        return [av[-1]]
-    if op == C.BRANCH:
-        return list(av[1])
-    if op in (C.ASSERT, C.ASSERT_NOT):
-        return [av[1]]
-    if op == getattr(C, "ATOMIC_GROUP", object()):
-        return [av]
-    return None
-
-
-def _safe_tree(pattern: str) -> str | None:
-    """Static analysis of the expression tree (re._parser): None or the reason for rejection. Project identifiers have
-    a fixed or nearly fixed length, so the number of ways to match from one position must be small:
-    - only known tree opcodes (literals, classes, anchors, groups, alternation, repeats, lookahead, atomic groups);
-    - every quantifier has an upper bound ≤ MAX_BOUND (`+`, `*`, `{n,}` — rejected);
-    - the body of a repeat with a bound > 1 has a fixed width (no `{m,n}` with m≠n and no alternation inside — `(a+)+`,
-      `(a|aa){1,64}`, `(?:a{1,10}){1,10}` rejected);
-    - ambiguity (product of `max−min+1` in a sequence, sum over alternation branches) ≤ MAX_PRODUCT —
-      `\\d{1,64}\\d{1,64}x` rejected, `\\b\\d{3}(?:-\\d{3}){2}\\b` and `(?:AB|CD)-\\d{6}` pass;
-    - the pattern's character set (for probe texts) ≤ MAX_CHARS."""
-    C, P = _parser_module()
-    if C is None:
-        return "cannot analyse the pattern with this Python version"
-
-    class Rejected(Exception):
-        pass
-
-    def ambiguity(elements) -> int:
-        """Number of ways to match the sequence from one position (upper bound); Rejected on a bad structure."""
-        result = 1
-        for op, av in elements:
-            if op in (C.GROUPREF, C.GROUPREF_EXISTS):
-                raise Rejected("backreference (\\1)")
-            children = _children(op, av, C)
-            if children is None:
-                raise Rejected(f"construct {op} is not on the allow-list")
-            if op in (C.ASSERT, C.ASSERT_NOT) and av[0] < 0:
-                raise Rejected("lookbehind (?<=…)/(?<!…)")
-            if op in _repeats(C):
-                mn, mx, content = av
-                if mx == C.MAXREPEAT or mx > MAX_BOUND:
-                    raise Rejected(
-                        f"quantifier without an upper bound or above {MAX_BOUND} (+, *, {{n,}}) — use {{1,{MAX_BOUND}}}"
-                    )
-                inner = ambiguity(content)
-                if mx > 1 and (inner > 1 or _has_alternation(content, C)):
-                    raise Rejected("repeat of a variable-width body ((a+)+, (a|aa){1,64}, (a{1,9}){1,9})")
-                result *= (mx - mn + 1) * inner
-            elif op == C.BRANCH:
-                result *= sum(ambiguity(g) for g in children)
-            else:
-                for d in children:
-                    result *= ambiguity(d)
-            if result > MAX_PRODUCT:
-                raise Rejected(f"too many ways to match (over {MAX_PRODUCT}) — narrow the quantifiers")
-        return result
-
-    try:
-        ambiguity(P.parse(pattern))
-        all_chars, _ = _pattern_chars(pattern)
-    except Rejected as e:
-        return str(e)
-    except Exception as e:  # noqa: BLE001 — analysis error = rejection (deny by default)
-        return f"cannot analyse the pattern ({type(e).__name__})"
-    if len(all_chars) > MAX_CHARS:
-        return f"over {MAX_CHARS} distinct characters in the pattern — narrow the character classes"
-    return None
-
-
-def _has_alternation(elements, C) -> bool:
-    for op, av in elements:
-        if op == C.BRANCH:
-            return True
-        if any(_has_alternation(d, C) for d in _children(op, av, C) or []):
-            return True
-    return False
-
-
-def _pattern_chars(pattern: str) -> tuple[list[str], list[list[str]]]:
-    """Characters the pattern matches (literals, range ends, representatives of categories and negations) — for the
-    whole pattern and separately for the body of every repeat (probe texts are built per repeat)."""
-    C, P = _parser_module()
-    categories = {"CATEGORY_DIGIT": "1", "CATEGORY_WORD": "a", "CATEGORY_SPACE": " "}
-    complement_chars = {"a", "1", " ", "!", "-"}  # representatives of complements ([^x], \D, \W, .)
-    bodies: list[list[str]] = []
-
-    def collect(elements) -> set[str]:
-        chars: set[str] = set()
-        for op, av in elements:
-            if op == C.LITERAL:
-                chars.add(chr(av))
-            elif op == C.NOT_LITERAL:
-                chars |= {chr(av)} | complement_chars
-            elif op == C.IN:
-                for op2, av2 in av:
-                    if op2 == C.LITERAL:
-                        chars.add(chr(av2))
-                    elif op2 == C.RANGE:
-                        chars.update({chr(av2[0]), chr(av2[1]), chr((av2[0] + av2[1]) // 2)})
-                    elif op2 == C.CATEGORY:
-                        chars |= {categories.get(str(av2), "a")} | (complement_chars if "NOT" in str(av2) else set())
-                    elif op2 == C.NEGATE:
-                        chars |= complement_chars
-            elif op in (C.ANY, C.CATEGORY):
-                chars |= complement_chars
-            for d in _children(op, av, C) or []:
-                inner = collect(d)
-                if op in _repeats(C):
-                    bodies.append(sorted(inner))
-                chars |= inner
-        return chars
-
-    all_chars = set(collect(P.parse(pattern))) if C is not None else set()
-    all_chars |= {ch for ch in pattern if ch.isalnum() or ch in "-_/.:@ "}
-    return sorted(all_chars), bodies
-
-
-PROBE_SCRIPT = r"""
-import re, sys, json
-data = json.loads(sys.stdin.read())
-general = [c * 3000 + "!" for c in ("a", "A", "1", " ", "-", "aA1 ", "AB-", "_")]
-for pattern, groups in data:
-    r = re.compile(pattern)
-    texts = list(general)
-    for chars in groups:
-        texts += [ch * 3000 + "!" for ch in chars]
-        texts += ["".join(chars) * (3000 // max(1, len(chars))) + "!", "".join(reversed(chars)) * (3000 // max(1, len(chars)))]
-    for t in texts:
-        for _ in r.finditer(t):
-            pass
-"""
-
-
-def _probe(patterns: list[str]) -> str | None:
-    """Runs the patterns on adversarial texts (built from the characters of the whole pattern and of every repeat body)
-    in a separate process with a time limit (re cannot be interrupted). The last line of defence is in
-    hooks/run.sh: a filter timeout = output hidden."""
-    data = []
-    for w in patterns:
-        all_chars, bodies = _pattern_chars(w)
-        data.append((w, [all_chars, *bodies[:20]]))
-    try:
-        result = subprocess.run(
-            [sys.executable, "-I", "-c", PROBE_SCRIPT],
-            input=json.dumps(data),
-            capture_output=True,
-            text=True,
-            timeout=PROBE_TIMEOUT_S,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return f"pattern too expensive (probe over {PROBE_TIMEOUT_S} s — backtracking)"
-    except OSError as e:
-        return f"cannot check the patterns ({type(e).__name__})"
-    return None if result.returncode == 0 else "pattern probe failed"
 
 
 def validate(data, source: str) -> dict:
