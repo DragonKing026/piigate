@@ -6,7 +6,7 @@ mode="${1:-}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 input="$(cat)"
 limit=170
-[[ $mode == gate ]] && limit=25
+[[ $mode == gate ]] && limit=140  # > the consent password window (120 s), < the PreToolUse timeout (150 s)
 if output="$(printf '%s' "$input" | timeout "$limit" python3 -I "$root/lib/hook.py" "$mode")"; then
     [[ -n $output ]] && printf '%s\n' "$output"
     exit 0

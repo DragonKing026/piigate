@@ -906,6 +906,18 @@ class GateConsentTests(ConsentWorld):
         self.assertEqual(gate_hook["timeout"], 150)
         self.assertEqual(gate_hook["onFailure"], "block")
 
+    def test_gate_time_limit_fits_the_dialog(self):
+        # F2: run.sh kills the gate after its limit; it must outlast the precheck and the password window and still
+        # answer before Claude Code's own PreToolUse timeout
+        import re
+
+        run_sh = (ROOT / "hooks" / "run.sh").read_text(encoding="utf-8")
+        limit = int(re.search(r"\[\[ \$mode == gate \]\] && limit=(\d+)", run_sh).group(1))
+        hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        hook_timeout = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"]
+        self.assertGreater(limit, consent.DIALOG_TIMEOUT_S + consent.PRECHECK_TIMEOUT_S)
+        self.assertLess(limit, hook_timeout)
+
 
 PRESIDIO_URL = os.environ.get("PIIGATE_PRESIDIO_URL", "http://127.0.0.1:8719")
 ENGINE_UP = {"engine": {"mode": "container", "container_url": PRESIDIO_URL}}
