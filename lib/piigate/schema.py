@@ -10,6 +10,7 @@ the gate.
 
 import copy
 import json
+import math
 import re
 import subprocess
 import sys
@@ -262,15 +263,15 @@ SETTINGS: tuple[Setting, ...] = (
     _s("sources.system_directories", "path_list", "sources", "root_only",
        ("Katalogi systemowe", "Katalogi systemu, których pliki bramka uznaje za zaufane."),
        ("System directories", "System directories whose files the gate treats as trusted.")),
-    _s("sources.content_check.enabled", "bool", "sources", "true_stricter",
-       ("Sprawdzanie zawartości", "Czy bramka zagląda do zawartości plików, a nie tylko do ich nazw."),
-       ("Content check", "Whether the gate looks into file contents, not only names.")),
-    _s("sources.content_check.limit_mb", "int", "sources", "higher_stricter",
-       ("Limit rozmiaru pliku (MB)", "Największy plik, którego zawartość jest sprawdzana."),
-       ("File size limit (MB)", "The largest file whose content is checked."), min=1, max=1024),
-    _s("sources.content_check.max_files", "int", "sources", "higher_stricter",
-       ("Maks. liczba plików", "Ile plików z katalogu bramka sprawdza w jednym poleceniu."),
-       ("Maximum files", "How many files of a directory the gate checks in one command."), min=1, max=10000),
+    _s("sources.content_check.enabled", "bool", "sources", "false_stricter",
+       ("Sprawdzanie zawartości", "Włączone: bramka sprawdza zawartość i przepuszcza pliki bez danych; wyłączone: każdy taki plik jest odrzucany."),
+       ("Content check", "On: the gate checks contents and lets clean files through; off: every such file is denied.")),
+    _s("sources.content_check.limit_mb", "int", "sources", "lower_stricter",
+       ("Limit rozmiaru pliku (MB)", "Największy plik sprawdzany co do zawartości; większe są odrzucane, więc wyższy limit przepuszcza więcej."),
+       ("File size limit (MB)", "The largest file whose content is checked; larger files are denied, so a higher limit lets more through."), min=1, max=1024),
+    _s("sources.content_check.max_files", "int", "sources", "lower_stricter",
+       ("Maks. liczba plików", "Ile plików bramka sprawdza w jednym poleceniu; przy większej liczbie polecenie jest odrzucane, więc wyższy limit przepuszcza więcej."),
+       ("Maximum files", "How many files the gate checks in one command; more matches are denied, so a higher limit lets more through."), min=1, max=10000),
     _s("sources.commands", "regex_list", "sources", "adds",
        ("Polecenia z danymi produkcyjnymi", "Wyrażenia regularne poleceń Bash, które zwracają dane produkcyjne."),
        ("Production-data commands", "Regexes of Bash commands that return production data.")),
@@ -446,8 +447,8 @@ def _check(s: Setting, v) -> str | None:
         return None if isinstance(v, bool) else "true or false expected"
     if kind in ("int", "float"):
         ok = isinstance(v, int) if kind == "int" else isinstance(v, (int, float))
-        if not ok or isinstance(v, bool):
-            return f"a {'whole ' if kind == 'int' else ''}number expected"
+        if not ok or isinstance(v, bool) or not math.isfinite(v):
+            return f"a finite {'whole ' if kind == 'int' else ''}number expected"
         if (s.min is not None and v < s.min) or (s.max is not None and v > s.max):
             return f"outside the range {s.min}–{s.max}"
         return None
@@ -492,6 +493,8 @@ def _check(s: Setting, v) -> str | None:
                 re.compile(item)
             except re.error as e:
                 return f"{item!r}: invalid regular expression ({e.msg})"
+    if kind == "regex_list" and v and (reason := probe(v)):
+        return reason
     return None
 
 
@@ -525,21 +528,28 @@ def validate(cfg: dict) -> list[str]:
 # --- direction -----------------------------------------------------------------------------------------------
 
 
+def _finite(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def is_loosening(key: str, old, new) -> bool:
-    """Does changing `key` from `old` to `new` weaken protection? Unknown keys and `root_only` keys: any change does."""
+    """Does changing `key` from `old` to `new` weaken protection? Fail-closed: unknown keys, `root_only` keys (any
+    change), non-finite or mismatched values all count as loosening."""
     s = _BY_KEY.get(key)
     if s is None:
         return True
     if s.direction == "root_only":
         return old != new
     if s.direction == "adds":
-        return not set(map(json.dumps, old or [])) <= set(map(json.dumps, new or []))
-    if s.direction == "lower_stricter":
-        return new > old
-    if s.direction == "higher_stricter":
-        return new < old
-    if s.direction == "false_stricter":
-        return old is False and new is not False
-    if s.direction == "true_stricter":
-        return old is True and new is not True
+        if not isinstance(old, list) or not isinstance(new, list):
+            return True
+        return not set(map(json.dumps, old)) <= set(map(json.dumps, new))
+    if s.direction in ("lower_stricter", "higher_stricter"):
+        if not (_finite(old) and _finite(new)):
+            return True
+        return not (new <= old) if s.direction == "lower_stricter" else not (new >= old)
+    if s.direction in ("false_stricter", "true_stricter"):
+        if not isinstance(old, bool) or not isinstance(new, bool):
+            return True
+        return old is (s.direction == "true_stricter") and new is not old
     return True

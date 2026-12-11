@@ -84,6 +84,17 @@ class TestSchema(unittest.TestCase):
             self.assertTrue(errors, patch)
             self.assertTrue(any(key in e for e in errors), (patch, errors))
 
+    def test_validate_rejects_non_finite_numbers(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            self.assertTrue(schema.validate({"engine": {"threshold": bad}}), bad)
+            self.assertTrue(schema.validate({"engine": {"timeout_s": bad}}), bad)
+
+    def test_regex_list_rejects_expensive_pattern(self):
+        errors = schema.validate({"sources": {"commands": ["(a+)+$"]}})
+        self.assertTrue(any("sources.commands" in e for e in errors), errors)
+        errors = schema.validate({"mail_mcp": ["(a+)+$"]})
+        self.assertTrue(any("mail_mcp" in e for e in errors), errors)
+
     def test_validate_accepts_valid_values(self):
         ok = {
             "ollama": {"url": "http://127.0.0.1:11434"},
@@ -108,6 +119,21 @@ class TestSchema(unittest.TestCase):
         self.assertFalse(L("consent", True, False))
         self.assertTrue(L("engine.threshold", 0.3, 0.4))
         self.assertFalse(L("engine.threshold", 0.4, 0.3))
+        nan, inf = float("nan"), float("inf")
+        for bad in (nan, inf, -inf, None, "0.1", True):
+            self.assertTrue(L("engine.threshold", 0.3, bad), bad)
+            self.assertTrue(L("engine.threshold", bad, 0.3), bad)
+            self.assertTrue(L("sources.public_repo_min_age_h", 24, bad), bad)
+        self.assertFalse(L("engine.threshold", 0.3, 0.3))
+        self.assertFalse(L("consent", True, True))
+        self.assertTrue(L("consent", None, True))
+        self.assertTrue(L("sources.directories", ["/a"], None))
+        # a disabled content check, a file over the limit and too many matches are denied: raising/enabling loosens
+        self.assertTrue(L("sources.content_check.enabled", False, True))
+        self.assertFalse(L("sources.content_check.enabled", True, False))
+        for key in ("sources.content_check.limit_mb", "sources.content_check.max_files"):
+            self.assertTrue(L(key, 10, 20), key)
+            self.assertFalse(L(key, 10, 5), key)
         self.assertTrue(L("sources.public_repo_min_age_h", 24, 1))
         self.assertFalse(L("sources.public_repo_min_age_h", 24, 48))
         self.assertTrue(L("sensors.pesel", True, False))
