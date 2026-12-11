@@ -9,23 +9,42 @@ mode="${1:-}"
 src="${BASH_SOURCE[0]}"
 [[ $src == */* ]] || src="./$src"
 root="$(cd -P -- "${src%/*}/.." && pwd -P)"
-# System mode: /etc/piigate/config.json exists. PIIGATE_TEST_ETC (tests only) replaces /etc/piigate and is honoured only
-# for a copy outside /opt/piigate, so it cannot move the check of an installed system copy.
-etc=/etc/piigate
-[[ $root != /opt/piigate/* && -n ${PIIGATE_TEST_ETC:-} ]] && etc="$PIIGATE_TEST_ETC"
+# System mode: /etc/piigate/config.json exists. PIIGATE_TEST_ETC (tests only) can only ADD system mode, for a copy that
+# is not the installed system copy (not under /opt/piigate, nor under its physical path — /opt may be a symlink, as on
+# ostree systems); it can never switch the real check off. The three locations below are variables, not environment.
+sysetc=/etc/piigate
+optdir=/opt/piigate
+system=
+if [[ -f $sysetc/config.json ]]; then
+    system=1
+elif [[ -n ${PIIGATE_TEST_ETC:-} && -f $PIIGATE_TEST_ETC/config.json ]]; then
+    physopt="$(cd -P -- "$optdir" 2>/dev/null && pwd -P)"
+    [[ $root == "$optdir"/* || (-n $physopt && $root == "$physopt"/*) ]] || system=1
+fi
 python=python3
 timeout_bin=timeout
-if [[ -f $etc/config.json ]]; then
+bad=
+if [[ -n $system ]]; then
     # Only system tools: the agent controls PATH. A missing /usr/bin/python3 is not searched for — the call is denied.
     PATH=/usr/bin:/bin
     export PATH
     python=/usr/bin/python3
     timeout_bin=/usr/bin/timeout
+    # hook.py reads $HOME (expanduser) and CLAUDE_PLUGIN_ROOT from the environment, which the agent can set: pass the
+    # passwd home and the physical plugin root instead. No passwd entry -> deny by default.
+    pwline="$(getent passwd "$EUID")" || pwline=
+    IFS=: read -r _ _ _ _ _ home _ <<<"$pwline"
+    if [[ -n ${home:-} ]]; then
+        export HOME="$home"
+        export CLAUDE_PLUGIN_ROOT="$root"
+    else
+        bad=1
+    fi
 fi
 input="$(cat)"
 limit=170
 [[ $mode == gate ]] && limit=140  # > the consent password window (120 s), < the PreToolUse timeout (150 s)
-if output="$(printf '%s' "$input" | "$timeout_bin" "$limit" "$python" -I "$root/lib/hook.py" "$mode")"; then
+if [[ -z $bad ]] && output="$(printf '%s' "$input" | "$timeout_bin" "$limit" "$python" -I "$root/lib/hook.py" "$mode")"; then
     [[ -n $output ]] && printf '%s\n' "$output"
     exit 0
 fi

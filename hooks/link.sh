@@ -12,15 +12,19 @@ src="${BASH_SOURCE[0]}"
 [[ $src == */* ]] || src="./$src"
 root="$(cd -- "${src%/*}/.." && pwd)"
 real="$(cd -P -- "${src%/*}/.." && pwd -P)"
-# System layout: /opt/piigate/<version>, stable name /opt/piigate/current. PIIGATE_TEST_ETC (tests only) also accepts
-# …/opt/piigate/<version> outside /opt, and is ignored for a real /opt/piigate copy.
+# System layout: /opt/piigate/<version>, stable name /opt/piigate/current; /opt may be a symlink (ostree), so the
+# physical path of /opt/piigate counts too. PIIGATE_TEST_ETC (tests only) also accepts …/opt/piigate/<version> elsewhere.
+optdir=/opt/piigate
+physopt="$(cd -P -- "$optdir" 2>/dev/null && pwd -P)"
 layout=
-if [[ $real == /opt/piigate/* ]]; then
+if [[ $real == "$optdir"/* ]]; then
+    layout=system
+elif [[ -n $physopt && $real == "$physopt"/* ]]; then
     layout=system
 elif [[ -n ${PIIGATE_TEST_ETC:-} && $real == */opt/piigate/* ]]; then
     layout="test"
 fi
-if [[ -n $layout && ${real#*/opt/piigate/} != */* ]]; then
+if [[ -n $layout ]]; then
     home=$HOME
     if [[ $layout == system ]]; then
         PATH=/usr/bin:/bin  # the agent controls PATH; the home directory comes from the passwd database, not $HOME
@@ -29,7 +33,10 @@ if [[ -n $layout && ${real#*/opt/piigate/} != */* ]]; then
         IFS=: read -r _ _ _ _ _ home _ < <(getent passwd "$(id -u)")
         [[ -n $home ]] || exit 0
     fi
-    target="${real%/*}/current/bin/piigate"
+    prefix="${real%/*}"
+    [[ $prefix == "$optdir" || $prefix == "$physopt" || $layout == test ]] || exit 0  # exactly /opt/piigate/<version>
+    target="$prefix/current/bin/piigate"
+    [[ $layout == system ]] && target="$optdir/current/bin/piigate"  # the stable name, also when /opt is a symlink
 else
     [[ $root == */plugins/cache/* ]] || exit 0
     target="$root/bin/piigate"

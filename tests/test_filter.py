@@ -854,6 +854,90 @@ class TestHookScripts(unittest.TestCase):
                            capture_output=True, text=True, timeout=60, check=False)
         self.assertFalse(marker.exists(), r.stderr)
 
+    def sed_copy(self, name: str, tree: Path, subs: dict[str, str]) -> Path:
+        """A copy of hooks/<name> inside `tree`/hooks (so its root is `tree`), with the in-script constants replaced:
+        sysetc, optdir and the python path are variables of the script, not environment, so tests move them this way."""
+        text = (ROOT / "hooks" / name).read_text()
+        for old, new in subs.items():
+            self.assertIn(old, text)
+            text = text.replace(old, new)
+        (tree / "hooks").mkdir(parents=True, exist_ok=True)
+        (tree / "lib").mkdir(exist_ok=True)
+        copy = tree / "hooks" / name
+        copy.write_text(text)
+        copy.chmod(0o755)
+        return copy
+
+    def test_override_cannot_switch_system_mode_off(self):
+        """The real /etc/piigate/config.json is simulated by moving `sysetc` into a temp dir (root cannot be used here)."""
+        d, marker = self.fake_python("fake-override-off")
+        tree = self.base / "copy-off"
+        script = self.sed_copy("run.sh", tree, {"sysetc=/etc/piigate": f"sysetc={self.etc}"})
+        env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "PIIGATE_TEST_ETC": "/nonexistent-piigate-etc"}
+        subprocess.run([str(script), "gate"], input="{}", env=env, capture_output=True, text=True, timeout=60, check=False)
+        self.assertFalse(marker.exists(), "a PIIGATE_TEST_ETC pointing nowhere switched system mode off")
+
+    def test_override_ignored_under_physical_opt(self):
+        """/opt as a symlink (ostree): a copy whose PHYSICAL path is /var/opt/piigate/<v> is the installed copy, so the
+        override cannot add or remove anything there; a copy elsewhere may add system mode."""
+        d, marker = self.fake_python("fake-override-phys")
+        tree = self.base / "ostree"
+        shutil.rmtree(tree, ignore_errors=True)
+        (tree / "var/opt/piigate").mkdir(parents=True)
+        (tree / "opt").symlink_to("var/opt")
+        subs = {"sysetc=/etc/piigate": f"sysetc={tree}/no-such-etc", "optdir=/opt/piigate": f"optdir={tree}/opt/piigate"}
+        installed = self.sed_copy("run.sh", tree / "var/opt/piigate/1.1.0", subs)
+        env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "PIIGATE_TEST_ETC": str(self.etc)}
+        subprocess.run([str(installed), "gate"], input="{}", env=env, capture_output=True, text=True, timeout=60, check=False)
+        self.assertTrue(marker.exists(), "the override switched system mode on for the installed copy (physical /opt path)")
+        marker.unlink()
+        elsewhere = self.sed_copy("run.sh", tree / "dev", subs)
+        subprocess.run([str(elsewhere), "gate"], input="{}", env=env, capture_output=True, text=True, timeout=60, check=False)
+        self.assertFalse(marker.exists(), "the override did not add system mode for a copy outside /opt")
+
+    def test_run_sh_system_mode_passes_passwd_home_and_physical_root(self):
+        """hook.py gets HOME from the passwd database and CLAUDE_PLUGIN_ROOT from the script's physical root, whatever the
+        agent put in the environment. Seam: the copy's python path (a variable-free literal) is replaced by a stub that
+        dumps its environment — system mode otherwise insists on /usr/bin/python3."""
+        import pwd
+        tree = self.base / "env-dump"
+        shutil.rmtree(tree, ignore_errors=True)
+        tree.mkdir(parents=True)
+        dump = tree / "dump.txt"
+        stub = tree / "stub-python"
+        stub.write_text(f"#!/bin/sh\nprintf '%s\\n%s\\n' \"$HOME\" \"$CLAUDE_PLUGIN_ROOT\" > '{dump}'\ncat >/dev/null\n")
+        stub.chmod(0o755)
+        script = self.sed_copy("run.sh", tree / "real", {"python=/usr/bin/python3": f"python={stub}"})
+        link = tree / "link"
+        link.symlink_to("real")
+        env = {**os.environ, "HOME": "/tmp/agent-chosen-home", "CLAUDE_PLUGIN_ROOT": "/tmp/agent-chosen-root"}
+        env["PIIGATE_TEST_ETC"] = str(self.etc)
+        subprocess.run([str(link / "hooks" / script.name), "gate"], input="{}", env=env, capture_output=True, text=True,
+                       timeout=60, check=False)
+        home, root = dump.read_text().splitlines()
+        self.assertEqual(home, pwd.getpwuid(os.getuid()).pw_dir)
+        self.assertEqual(root, str((tree / "real").resolve()))
+
+    def test_link_sh_recognises_symlinked_opt(self):
+        """/opt -> var/opt: the physical root /var/opt/piigate/<v> is still the system layout, and the link names the stable
+        /opt/piigate/current path. Seam: the passwd lookup is replaced by $HOME so the test cannot touch the real home."""
+        tree = self.base / "ostree-link"
+        shutil.rmtree(tree, ignore_errors=True)
+        (tree / "var/opt/piigate").mkdir(parents=True)
+        (tree / "opt").symlink_to("var/opt")
+        home = tree / "home"
+        (home / ".local/bin").mkdir(parents=True)
+        version = tree / "var/opt/piigate/1.1.0"
+        shutil.copytree(ROOT / "bin", version / "bin", ignore=shutil.ignore_patterns("shfmt-*"))
+        (tree / "var/opt/piigate/current").symlink_to("1.1.0")
+        text = (ROOT / "hooks/link.sh").read_text()
+        lookup = 'IFS=: read -r _ _ _ _ _ home _ < <(getent passwd "$(id -u)")'
+        self.assertIn(lookup, text)
+        self.sed_copy("link.sh", version, {"optdir=/opt/piigate": f"optdir={tree}/opt/piigate", lookup: f'home="{home}"'})
+        env = {k: v for k, v in os.environ.items() if k != "PIIGATE_TEST_ETC"}
+        subprocess.run([str(version / "hooks/link.sh")], env=env, check=True, timeout=30)
+        self.assertEqual(os.readlink(home / ".local/bin/piigate"), f"{tree}/opt/piigate/current/bin/piigate")
+
     def test_link_sh_system_layout(self):
         home = self.base / "sys-home"
         (home / ".local/bin").mkdir(parents=True, exist_ok=True)
