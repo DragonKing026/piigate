@@ -910,7 +910,8 @@ class TestHookScripts(unittest.TestCase):
         script = self.sed_copy("run.sh", tree / "real", {"python=/usr/bin/python3": f"python={stub}"})
         link = tree / "link"
         link.symlink_to("real")
-        env = {**os.environ, "HOME": "/tmp/agent-chosen-home", "CLAUDE_PLUGIN_ROOT": "/tmp/agent-chosen-root"}
+        env = {**os.environ, "HOME": "/tmp/agent-chosen-home", "CLAUDE_PLUGIN_ROOT": "/tmp/agent-chosen-root",
+               "EUID": "0", "UID": "0"}  # bash imports EUID/UID from the environment even with -p
         env["PIIGATE_TEST_ETC"] = str(self.etc)
         subprocess.run([str(link / "hooks" / script.name), "gate"], input="{}", env=env, capture_output=True, text=True,
                        timeout=60, check=False)
@@ -931,7 +932,7 @@ class TestHookScripts(unittest.TestCase):
         shutil.copytree(ROOT / "bin", version / "bin", ignore=shutil.ignore_patterns("shfmt-*"))
         (tree / "var/opt/piigate/current").symlink_to("1.1.0")
         text = (ROOT / "hooks/link.sh").read_text()
-        lookup = 'IFS=: read -r _ _ _ _ _ home _ < <(getent passwd "$(id -u)")'
+        lookup = 'IFS=: read -r _ _ _ _ _ home _ < <(getent passwd "$(/usr/bin/id -u)")'
         self.assertIn(lookup, text)
         self.sed_copy("link.sh", version, {"optdir=/opt/piigate": f"optdir={tree}/opt/piigate", lookup: f'home="{home}"'})
         env = {k: v for k, v in os.environ.items() if k != "PIIGATE_TEST_ETC"}

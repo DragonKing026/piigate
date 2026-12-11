@@ -32,7 +32,7 @@ if [[ -n $system ]]; then
     timeout_bin=/usr/bin/timeout
     # hook.py reads $HOME (expanduser) and CLAUDE_PLUGIN_ROOT from the environment, which the agent can set: pass the
     # passwd home and the physical plugin root instead. No passwd entry -> deny by default.
-    pwline="$(getent passwd "$EUID")" || pwline=
+    pwline="$(getent passwd "$(/usr/bin/id -u)")" || pwline=
     IFS=: read -r _ _ _ _ _ home _ <<<"$pwline"
     if [[ -n ${home:-} ]]; then
         export HOME="$home"

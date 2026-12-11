@@ -30,7 +30,7 @@ if [[ -n $layout ]]; then
         PATH=/usr/bin:/bin  # the agent controls PATH; the home directory comes from the passwd database, not $HOME
         export PATH
         home=
-        IFS=: read -r _ _ _ _ _ home _ < <(getent passwd "$(id -u)")
+        IFS=: read -r _ _ _ _ _ home _ < <(getent passwd "$(/usr/bin/id -u)")
         [[ -n $home ]] || exit 0
     fi
     prefix="${real%/*}"
