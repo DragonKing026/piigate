@@ -103,9 +103,79 @@ def gate(data: dict) -> dict | None:
     if tool == "Bash":
         _shadow(cfg, data, reason)
     if reason:
-        _log({"hook": "gate", "tool": tool, "decision": "deny", "reason": denial_kind(reason)})
-        return _deny(reason)
+        return _consent_or_deny(cfg, data, tool, reason)
     return None
+
+
+ASK_NOTE = (
+    " [piigate] If you allow this, the output still goes through the piigate filter (personal data become pseudonyms)."
+)
+SNIPPET_MAX = 150
+
+
+def _plain(text: str, limit: int) -> str:
+    """Text for a human prompt: whitespace runs become one space, NUL and other control characters are dropped."""
+    text = "".join(" " if c.isspace() else c for c in text if c.isprintable() or c.isspace())
+    return " ".join(text.split())[:limit]
+
+
+def _snippet(tool: str, tool_input: dict) -> str:
+    for key in ("command", "file_path", "notebook_path", "path", "pattern"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value:
+            return _plain(value, SNIPPET_MAX)
+    return ""
+
+
+def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
+    """A denial with an ordinary label becomes a question to the human (permission dialog, or a password window where
+    there is no permission dialog); everything else — hard labels, no label, no session, consent off, an unknown mode,
+    any failure — is the denial as before."""
+    label = getattr(reason, "label", None)  # before any `str` operation: it does not survive them
+    denial = {"hook": "gate", "tool": tool, "decision": "deny", "reason": denial_kind(reason)}
+    try:
+        from piigate import consent
+
+        session_id = data.get("session_id")
+        mode = data.get("permission_mode")
+        if (
+            not consent.enabled(cfg)
+            or consent.is_hard(reason)
+            or not isinstance(session_id, str)
+            or not session_id
+            or mode not in consent.ASK_MODES | consent.PASSWORD_MODES
+        ):
+            _log(denial)
+            return _deny(reason)
+        tool_input = data.get("tool_input") or {}
+        key = consent.command_key(session_id, tool, tool_input)
+        store = consent.Store(session_id)
+        if store.is_granted(key):
+            _log({"hook": "gate", "tool": tool, "decision": "consent-reused", "label": label})
+            return None
+        snippet = _snippet(tool, tool_input)
+        text = _plain(str(reason), 4000)
+        if mode in consent.ASK_MODES:
+            store.add_pending(key)
+            _log({"hook": "gate", "tool": tool, "decision": "consent-asked", "label": label})
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": f"{text}{ASK_NOTE} {tool}: {snippet}"[:4000],
+                }
+            }
+        description = f"piigate [{label}]: allow {tool} on protected data? {snippet} — output will be filtered."
+        result = consent.confirm_password(description[: consent.REASON_MAX])
+        if result == "granted":
+            store.grant(key)
+            _log({"hook": "gate", "tool": tool, "decision": "consent-granted", "label": label})
+            return None
+        _log({"hook": "gate", "tool": tool, "decision": f"consent-{result}", "label": label})
+        return _deny(f"{text} Consent: {result}.")
+    except Exception as e:  # noqa: BLE001 — fail closed: the denial stands
+        _log({**denial, "consent": "consent-unavailable", "error": type(e).__name__})
+        return _deny(reason)
 
 
 # Mail identifiers (issue #33). A Message-ID looks like an e-mail address and a folder URI holds the account

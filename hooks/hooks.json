@@ -9,7 +9,7 @@
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh",
             "args": ["gate"],
-            "timeout": 30,
+            "timeout": 150,
             "onFailure": "block"
           }
         ]

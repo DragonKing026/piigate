@@ -28,7 +28,7 @@ from . import FilterError, config
 from .rules import Fragment
 
 FILE = Path(".claude") / "piigate.json"
-FIELDS = {"_description", "patterns", "sensitive_columns", "directories", "tables", "extensions"}
+FIELDS = {"_description", "patterns", "sensitive_columns", "directories", "tables", "extensions", "consent"}
 LIST_FIELDS = ("sensitive_columns", "directories", "tables", "extensions")
 MAX_PATTERNS, MAX_LENGTH = 50, 200
 LABEL_RE = re.compile(r"[A-Z][A-Z_]{0,28}[A-Z]")  # like pseudonyms in the map: LABEL_3
@@ -256,6 +256,9 @@ def validate(data, source: str) -> dict:
             f"(allowed: {', '.join(sorted(FIELDS - {'_description'}))}); exceptions only in the human's global configuration"
         )
     result: dict = {k: [] for k in ("patterns", *LIST_FIELDS)}
+    result["consent"] = data.get("consent", True)
+    if not isinstance(result["consent"], bool):
+        raise FilterError(f"{source}: `consent` — true or false (false turns off asking the human in this project)")
     patterns = data.get("patterns", [])
     if not isinstance(patterns, list) or len(patterns) > MAX_PATTERNS:
         raise FilterError(f"{source}: `patterns` — a list of up to {MAX_PATTERNS} items")
@@ -295,6 +298,7 @@ def total(a: dict, b: dict) -> dict:
     result = {field_name: sorted(set(a.get(field_name, [])) | set(b.get(field_name, []))) for field_name in LIST_FIELDS}
     pairs = {(w["pattern"], w["label"]) for w in a.get("patterns", []) + b.get("patterns", [])}
     result["patterns"] = [{"pattern": w, "label": e} for w, e in sorted(pairs)]
+    result["consent"] = a.get("consent", True) and b.get("consent", True)  # false in either wins
     return result
 
 
@@ -303,6 +307,8 @@ def missing(current: dict, snapshot: dict) -> dict:
     result = {field_name: sorted(set(snapshot.get(field_name, [])) - set(current.get(field_name, []))) for field_name in LIST_FIELDS}
     present = {(w["pattern"], w["label"]) for w in current.get("patterns", [])}
     result["patterns"] = [w for w in snapshot.get("patterns", []) if (w["pattern"], w["label"]) not in present]
+    if snapshot.get("consent", True) is False and current.get("consent", True) is not False:
+        result["consent"] = True  # turning asking back on is a loosening: the approved `false` stays in force
     return {k: v for k, v in result.items() if v}
 
 
@@ -418,6 +424,7 @@ def merged_state(directories: list[str | None]) -> dict | None:
         "root": (valid or invalid)[0]["root"],
         "file": (valid or invalid)[0]["file"],
         "patterns": [],
+        "consent": all(st.get("consent", True) for st in valid),
         **{field_name: [] for field_name in LIST_FIELDS},
         "patterns_re": [],
         "pending": {},
@@ -430,7 +437,7 @@ def merged_state(directories: list[str | None]) -> dict | None:
         result["directories_abs"] += _dirs(st)
     if invalid:
         result["error"], result["file"], result["error_root"] = (invalid[0][k] for k in ("error", "file", "root"))
-    result["digest"] = _digest({k: result[k] for k in ("patterns", *LIST_FIELDS, "directories_abs")})
+    result["digest"] = _digest({k: result[k] for k in ("patterns", *LIST_FIELDS, "directories_abs", "consent")})
     return result
 
 
@@ -440,6 +447,8 @@ def apply(cfg: dict, cwd: str | list[str | None] | None) -> dict:
     cfg["project"] = p
     if not p:
         return cfg  # on a file error the other projects' valid filters are still added (the gate adds the denial)
+    if p.get("consent") is False:
+        cfg["consent"] = False  # a project can only turn asking off, never on
     z = cfg["sources"]
     z["directories"] = list(z["directories"]) + p["directories_abs"]
     z["extensions"] = list(z["extensions"]) + [e for e in p["extensions"] if e not in z["extensions"]]

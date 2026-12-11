@@ -1,6 +1,7 @@
 """piigate consent core tests — hard labels, command key and the per-session consent store (synthetic data only)."""
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -20,6 +21,9 @@ os.environ["PIIGATE_DATA_DIR"] = str(TMP / "filter-data")
 os.environ["PIIGATE_CONFIG_DIR"] = str(TMP / "config")
 
 from piigate import config, consent, gate, shadow  # noqa: E402
+
+sys.path.insert(0, str(ROOT / "lib"))
+import hook as hook_module  # noqa: E402
 
 
 class ConsentTests(unittest.TestCase):
@@ -106,6 +110,20 @@ class ConsentTests(unittest.TestCase):
         for name in ("a.json.lock", "b.json.deadbeef.tmp", "c.txt"):
             self.assertFalse((d / name).exists(), name)
         self.assertTrue(fresh.exists())
+
+    def test_purge_keeps_lock_of_existing_json(self):
+        d = config.data_dir() / "consents"
+        store = consent.Store("sess-lock-pair")
+        store.grant("k")  # creates the .json and its .lock
+        lock = d / (store.path.name + ".lock")
+        self.assertTrue(lock.exists())
+        stale = time.time() - 25 * 3600
+        os.utime(lock, (stale, stale))
+        consent.Store("sess-other")
+        self.assertTrue(lock.exists())  # unlinking it would let two processes lock different inodes
+        store.path.unlink()
+        consent.Store("sess-other")
+        self.assertFalse(lock.exists())  # orphaned and old
 
     def test_lock_symlink_is_not_followed(self):
         store = consent.Store("sess-link-lock")
@@ -230,6 +248,236 @@ class PasswordDialogTests(unittest.TestCase):
                 unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
             ):
                 self.assertEqual(consent.confirm_password("x", need_display=False), "granted")
+
+
+def _line(**kw):
+    return unittest.mock.patch.object(consent, "confirm_password", **kw)
+
+
+class GateConsentTests(unittest.TestCase):
+    """`hook.gate` turns a denial with an ordinary label into a question to the human (synthetic data, dialog faked)."""
+
+    def setUp(self):
+        self.root = TMP / f"world-{self._testMethodName}"
+        shutil.rmtree(self.root, ignore_errors=True)
+        (self.root / "work" / ".claude").mkdir(parents=True)
+        (self.root / "sens").mkdir()
+        (self.root / "sens" / "people.csv").write_text("dummy\n", encoding="utf-8")
+        self.user_config = Path(os.environ["PIIGATE_CONFIG_DIR"]) / "config.json"
+        self.user_config.parent.mkdir(parents=True, exist_ok=True)
+        self.write_user({})
+        shutil.rmtree(config.data_dir() / "consents", ignore_errors=True)
+        self.n = 0
+
+    def tearDown(self):
+        self.user_config.unlink(missing_ok=True)
+
+    def write_user(self, extra: dict) -> None:
+        cfg = {"sources": {"directories": [str(self.root / "sens")], "only_phi_projects": False}, **extra}
+        self.user_config.write_text(json.dumps(cfg), encoding="utf-8")
+
+    def data(self, command=None, mode="default", session="s-1", tool="Bash", tool_input=None, **extra):
+        d = {
+            "tool_name": tool,
+            "tool_input": tool_input if tool_input is not None else {"command": command},
+            "cwd": str(self.root / "work"),
+            "permission_mode": mode,
+            **extra,
+        }
+        if session is not None:
+            d["session_id"] = session
+        return d
+
+    @property
+    def read_cmd(self) -> str:
+        return f"cat {self.root}/sens/people.csv"
+
+    def decision(self, out) -> str | None:
+        return None if out is None else out["hookSpecificOutput"]["permissionDecision"]
+
+    def test_the_command_is_denied_without_consent_setup(self):
+        out = hook_module.gate(self.data(self.read_cmd, mode="dontAsk"))
+        self.assertEqual(self.decision(out), "deny")
+
+    def test_ask_in_default_modes(self):
+        for mode in ("default", "acceptEdits", "plan", None):
+            with self.subTest(mode=mode), _line() as dialog:
+                data = self.data(self.read_cmd, mode=mode, session=f"s-ask-{mode}")
+                if mode is None:
+                    del data["permission_mode"]
+                out = hook_module.gate(data)
+                self.assertEqual(self.decision(out), "ask")
+                reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+                self.assertIn("piigate", reason)
+                self.assertIn("pseudonym", reason)
+                dialog.assert_not_called()
+
+    def test_pending_refused_retry_asks_again(self):
+        data = self.data(self.read_cmd)
+        self.assertEqual(self.decision(hook_module.gate(data)), "ask")
+        # the human refused: no PostToolUse promotion; an identical retry must ask again, never pass
+        self.assertEqual(self.decision(hook_module.gate(data)), "ask")
+        key = consent.command_key("s-1", "Bash", {"command": self.read_cmd})
+        self.assertFalse(consent.Store("s-1").is_granted(key))
+
+    def test_password_in_auto_and_bypass(self):
+        for mode in ("auto", "bypassPermissions"):
+            with self.subTest(mode=mode), _line(return_value="granted") as dialog:
+                self.assertIsNone(hook_module.gate(self.data(self.read_cmd, mode=mode, session=f"s-pw-{mode}")))
+                dialog.assert_called_once()
+                self.assertTrue(dialog.call_args.kwargs.get("need_display", True))
+                self.assertLessEqual(len(dialog.call_args.args[0]), 290)
+            for result in ("refused", "cancelled", "unavailable"):
+                with self.subTest(mode=mode, result=result), _line(return_value=result):
+                    out = hook_module.gate(self.data(self.read_cmd, mode=mode, session=f"s-pw-{mode}-{result}"))
+                    self.assertEqual(self.decision(out), "deny")
+                    self.assertIn(f"Consent: {result}.", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_dialog_exception_denies(self):
+        with _line(side_effect=OSError("boom")):
+            out = hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-exc"))
+        self.assertEqual(self.decision(out), "deny")
+        with unittest.mock.patch.object(consent, "Store", side_effect=OSError("boom")):
+            for mode in ("default", "auto"):
+                out = hook_module.gate(self.data(self.read_cmd, mode=mode, session="s-exc2"))
+                self.assertEqual(self.decision(out), "deny")
+
+    def test_dont_ask_and_unknown_mode_deny(self):
+        for mode in ("dontAsk", "something-new"):
+            with self.subTest(mode=mode), _line() as dialog:
+                self.assertEqual(self.decision(hook_module.gate(self.data(self.read_cmd, mode=mode))), "deny")
+                dialog.assert_not_called()
+
+    def test_missing_session_id_denies(self):
+        for mode in ("default", "auto"):
+            with self.subTest(mode=mode), _line() as dialog:
+                out = hook_module.gate(self.data(self.read_cmd, mode=mode, session=None))
+                self.assertEqual(self.decision(out), "deny")
+                dialog.assert_not_called()
+
+    def test_granted_reused_without_dialog(self):
+        with _line(return_value="granted") as dialog:
+            self.assertIsNone(hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-reuse")))
+            self.assertIsNone(hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-reuse")))
+            dialog.assert_called_once()
+            # another command in the same session asks again
+            self.assertIsNone(hook_module.gate(self.data(self.read_cmd + " ", mode="auto", session="s-reuse")))
+            self.assertEqual(dialog.call_count, 2)
+
+    def test_granted_is_valid_in_ask_modes_too(self):
+        key = consent.command_key("s-g", "Bash", {"command": self.read_cmd})
+        consent.Store("s-g").grant(key)
+        self.assertIsNone(hook_module.gate(self.data(self.read_cmd, session="s-g")))
+
+    def test_other_session_asks_again(self):
+        with _line(return_value="granted") as dialog:
+            self.assertIsNone(hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-a")))
+            self.assertIsNone(hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-b")))
+            self.assertEqual(dialog.call_count, 2)
+
+    def test_file_tools_without_label_stay_denied(self):
+        # the gate gives no label to a denial of Read/Grep/Glob/Edit/Write (gate.py, not this task) → counts as hard
+        out = hook_module.gate(self.data(tool="Read", tool_input={"file_path": str(self.root / "sens" / "people.csv")}))
+        self.assertEqual(self.decision(out), "deny")
+
+    def test_description_has_no_control_characters_and_is_short(self):
+        command = self.read_cmd + " \x00\x1b[31m" + "x" * 400
+        with _line(return_value="refused") as dialog:
+            out = hook_module.gate(self.data(command, mode="auto", session="s-desc"))
+        description = dialog.call_args.args[0]
+        self.assertLessEqual(len(description), 290)
+        self.assertFalse(any(ord(c) < 32 or ord(c) == 127 for c in description), repr(description))
+        self.assertNotIn("x" * 160, out["hookSpecificOutput"]["permissionDecisionReason"])
+        out = hook_module.gate(self.data(command, session="s-desc2"))
+        text = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertFalse(any(ord(c) < 32 and c != "\n" for c in text), repr(text))
+
+    def hard_commands(self) -> list[str]:
+        data = config.data_dir()
+        return [
+            f"cat {data}/map.sqlite",
+            "piigate reverse x",
+            "piigate project approve",
+        ]
+
+    def test_hard_never_asks(self):
+        for mode in ("default", "acceptEdits", "plan", "auto", "bypassPermissions", "dontAsk"):
+            for command in self.hard_commands():
+                with self.subTest(mode=mode, command=command), _line() as dialog:
+                    out = hook_module.gate(self.data(command, mode=mode, session="s-hard"))
+                    self.assertEqual(self.decision(out), "deny")
+                    dialog.assert_not_called()
+
+    def test_agent_cannot_write_consent_store(self):
+        store = config.data_dir() / "consents"
+        gate_obj = gate.Gate(config.load(str(self.root / "work")), str(self.root / "work"))
+        cases = [
+            ("Bash", {"command": f"echo {{}} > {store}/a.json"}),
+            ("Bash", {"command": f"cp x {store}/a.json"}),
+            ("Bash", {"command": f"ln -s x {store}/a.json"}),
+            ("Bash", {"command": f"ln -s {store} link && echo {{}} > link/a.json"}),
+            ("Write", {"file_path": f"{store}/a.json", "content": "{}"}),
+            ("Edit", {"file_path": f"{store}/a.json", "old_string": "a", "new_string": "b"}),
+        ]
+        for tool, tool_input in cases:
+            with self.subTest(tool=tool, tool_input=tool_input), _line() as dialog:
+                reason = gate_obj.decision(tool, tool_input)
+                self.assertIsNotNone(reason)
+                self.assertTrue(consent.is_hard(reason), getattr(reason, "label", None))
+                for mode in ("default", "auto"):
+                    out = hook_module.gate(self.data(tool=tool, tool_input=tool_input, mode=mode, session="s-store"))
+                    self.assertEqual(self.decision(out), "deny")
+                dialog.assert_not_called()
+
+    def test_mixed_line_with_hard_source(self):
+        command = f"cat {self.root}/sens/people.csv; cat {config.data_dir()}/map.sqlite"
+        gate_obj = gate.Gate(config.load(str(self.root / "work")), str(self.root / "work"))
+        reason = gate_obj.decision("Bash", {"command": command})
+        self.assertTrue(consent.is_hard(reason), getattr(reason, "label", None))
+        with _line() as dialog:
+            for mode in ("default", "auto"):
+                out = hook_module.gate(self.data(command, mode=mode, session="s-mixed"))
+                self.assertEqual(self.decision(out), "deny")
+            dialog.assert_not_called()
+
+    def test_project_can_disable_consent(self):
+        project_file = self.root / "work" / ".claude" / "piigate.json"
+        project_file.write_text(json.dumps({"consent": False}), encoding="utf-8")
+        with _line() as dialog:
+            for mode in ("default", "auto"):
+                out = hook_module.gate(self.data(self.read_cmd, mode=mode, session="s-proj"))
+                self.assertEqual(self.decision(out), "deny")
+            dialog.assert_not_called()
+
+    def test_project_cannot_enable_consent(self):
+        self.write_user({"consent": False})
+        (self.root / "work" / ".claude" / "piigate.json").write_text(json.dumps({"consent": True}), encoding="utf-8")
+        with _line() as dialog:
+            for mode in ("default", "auto"):
+                out = hook_module.gate(self.data(self.read_cmd, mode=mode, session="s-proj2"))
+                self.assertEqual(self.decision(out), "deny")
+            dialog.assert_not_called()
+
+    def test_user_config_disables_consent(self):
+        self.write_user({"consent": False})
+        self.assertEqual(self.decision(hook_module.gate(self.data(self.read_cmd))), "deny")
+
+    def test_project_consent_must_be_bool(self):
+        (self.root / "work" / ".claude" / "piigate.json").write_text(json.dumps({"consent": "yes"}), encoding="utf-8")
+        cfg = config.load(str(self.root / "work"))
+        self.assertIn("consent", cfg["project"]["error"])
+        with _line() as dialog:
+            out = hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-proj3"))
+            self.assertEqual(self.decision(out), "deny")
+            dialog.assert_not_called()
+        self.assertIn("consent", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_default_config_enables_consent(self):
+        self.assertTrue(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["consent"])
+        hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        gate_hook = hooks["hooks"]["PreToolUse"][0]["hooks"][0]
+        self.assertEqual(gate_hook["timeout"], 150)
+        self.assertEqual(gate_hook["onFailure"], "block")
 
 
 def tearDownModule():

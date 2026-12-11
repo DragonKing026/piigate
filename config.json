@@ -32,6 +32,7 @@
   "mail_mcp": [
     "^mcp__.*thunderbird.*__"
   ],
+  "consent": true,
   "shell_shadow": false,
   "unfiltered_tools": [],
   "tables": {
