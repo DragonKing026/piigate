@@ -4823,7 +4823,8 @@ class TestHumanApproval(unittest.TestCase):
         self.write_project({"tables": ["patient"]})
         sudo = self.folder / "sudo"
         sudo.write_text(
-            '#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$0")/call"\n'
+            '#!/bin/sh\n[ "$2" = -n ] && exit 1\n'  # the NOPASSWD precheck: a password is required
+            'printf "%s\\n" "$@" > "$(dirname "$0")/call"\n'
             'printf "%s" "$ROOTWHY_REASON" > "$(dirname "$0")/reason"\n'
             'h=$("$SUDO_ASKPASS") || exit 1\n[ "$h" = secret ] && exit 0\nexit 1\n'
         )

@@ -115,7 +115,8 @@ def _confirm(command: str, description: str) -> bool:
     if result == "cancelled":
         print(f"piigate {command}: cancelled.", file=sys.stderr)
     elif result == "unavailable":
-        print(f"piigate {command}: denied — the password dialog could not be run.", file=sys.stderr)
+        why = getattr(result, "detail", "") or "the password dialog could not be run"
+        print(f"piigate {command}: denied — {why}.", file=sys.stderr)
     elif result == "refused":
         print(f"piigate {command}: denied — the password was not confirmed (sudo).", file=sys.stderr)
     return result == "granted"

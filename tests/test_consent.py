@@ -176,12 +176,25 @@ class ConsentTests(unittest.TestCase):
 class PasswordDialogTests(unittest.TestCase):
     ENV = {"DISPLAY": ":0"}
 
+    @staticmethod
+    def needs_password(run):
+        """`run` for the dialog call; the `sudo -k -n true` precheck answers "a password is required" (exit 1)."""
+        inner = run or unittest.mock.Mock()
+
+        def dispatch(cmd, *a, **kw):
+            if "-n" in cmd:
+                return subprocess.CompletedProcess(cmd, 1)
+            return inner(cmd, *a, **kw)
+
+        return dispatch
+
     def run_dialog(self, run=None, which="/usr/bin/rootwhy", env=None, **kw):
         env = self.ENV if env is None else env
+        sp = unittest.mock.Mock(side_effect=self.needs_password(run))
         with (
             unittest.mock.patch.dict(os.environ, env, clear=False),
             unittest.mock.patch("shutil.which", return_value=which),
-            unittest.mock.patch("subprocess.run", run or unittest.mock.Mock()) as sp,
+            unittest.mock.patch("subprocess.run", sp),
         ):
             return consent.confirm_password("why", **kw), sp
 
@@ -253,7 +266,7 @@ class PasswordDialogTests(unittest.TestCase):
         with (
             unittest.mock.patch.dict(os.environ, self.ENV),
             unittest.mock.patch("shutil.which", return_value="/usr/bin/rootwhy"),
-            unittest.mock.patch("subprocess.run", run),
+            unittest.mock.patch("subprocess.run", self.needs_password(run)),
         ):
             consent.confirm_password("x" * 500)
         self.assertEqual(len(seen["reason"]), 290)
@@ -273,13 +286,53 @@ class PasswordDialogTests(unittest.TestCase):
         result, _ = self.run_dialog(run)
         self.assertEqual(seen["cmd"], ["/usr/bin/sudo", "-k", "-A", "--", "/usr/bin/true"])
 
+    def fake_sudo(self, nopasswd: bool) -> Path:
+        """A sudo that logs each call (argv and whether SUDO_ASKPASS reached it); `-n` succeeds only for NOPASSWD."""
+        folder = TMP / f"fake-sudo-{self._testMethodName}-{int(nopasswd)}"
+        folder.mkdir(exist_ok=True)
+        sudo = folder / "sudo"
+        sudo.write_text(
+            '#!/bin/sh\nprintf "%s askpass=%s\\n" "$*" "${SUDO_ASKPASS:-none}" >> "$(dirname "$0")/calls"\n'
+            f'case "$2" in -n) exit {0 if nopasswd else 1};; esac\nexit 0\n'
+        )
+        sudo.chmod(0o755)
+        return sudo
+
+    def test_nopasswd_sudo_is_unavailable(self):
+        # F5: with NOPASSWD, `sudo -k -A true` succeeds without the human — no consent can be proven
+        sudo = self.fake_sudo(nopasswd=True)
+        with (
+            unittest.mock.patch.dict(os.environ, self.ENV),
+            unittest.mock.patch("shutil.which", return_value="/usr/bin/rootwhy"),
+        ):
+            result = consent.confirm_password("why", sudo=str(sudo))
+        self.assertEqual(result, "unavailable")
+        self.assertIn("sudo needs no password", result.detail)
+        calls = (sudo.parent / "calls").read_text().splitlines()
+        self.assertEqual(calls, ["-k -n /usr/bin/true askpass=none"])  # the dialog was never started
+
+    def test_password_sudo_goes_on_to_the_dialog(self):
+        sudo = self.fake_sudo(nopasswd=False)
+        with (
+            unittest.mock.patch.dict(os.environ, self.ENV),
+            unittest.mock.patch("shutil.which", return_value="/usr/bin/rootwhy"),
+        ):
+            result = consent.confirm_password("why", sudo=str(sudo), shown="cat x")
+        self.assertEqual(result, "granted")
+        self.assertEqual(result.detail, "")
+        calls = (sudo.parent / "calls").read_text().splitlines()
+        self.assertEqual(calls[0], "-k -n /usr/bin/true askpass=none")
+        self.assertEqual(calls[1], f"-k -A -- /usr/bin/true cat x askpass={os.path.realpath('/usr/bin/rootwhy')}")
+
     def test_need_display_false_skips_display_check(self):
         with unittest.mock.patch.dict(os.environ):
             os.environ.pop("DISPLAY", None)
             os.environ.pop("WAYLAND_DISPLAY", None)
             with (
                 unittest.mock.patch("shutil.which", return_value="/usr/bin/rootwhy"),
-                unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
+                unittest.mock.patch(
+                    "subprocess.run", self.needs_password(lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0))
+                ),
             ):
                 self.assertEqual(consent.confirm_password("x", need_display=False), "granted")
 
@@ -426,6 +479,16 @@ class GateConsentTests(ConsentWorld):
                     out = hook_module.gate(self.data(self.read_cmd, mode=mode, session=f"s-pw-{mode}-{result}"))
                     self.assertEqual(self.decision(out), "deny")
                     self.assertIn(f"Consent: {result}.", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_nopasswd_denial_says_why(self):
+        nopasswd = consent.Outcome("unavailable", consent.NOPASSWD)
+        for mode in ("auto", "bypassPermissions"):
+            with self.subTest(mode=mode), _line(return_value=nopasswd):
+                out = hook_module.gate(self.data(self.read_cmd, mode=mode, session=f"s-np-{mode}"))
+                self.assertEqual(self.decision(out), "deny")
+                reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+                self.assertIn("Consent: unavailable", reason)
+                self.assertIn("sudo needs no password here", reason)
 
     def test_dialog_exception_denies(self):
         with _line(side_effect=OSError("boom")):

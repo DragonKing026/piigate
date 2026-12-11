@@ -276,8 +276,9 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
             store.grant(key)
             _log({"hook": "gate", "tool": tool, "decision": "consent-granted", "label": label})
             return None
-        _log({"hook": "gate", "tool": tool, "decision": f"consent-{result}", "label": label})
-        return _deny(f"{text} Consent: {result}.")
+        detail = getattr(result, "detail", "")
+        _log({"hook": "gate", "tool": tool, "decision": f"consent-{result}", "label": label, "why": detail or None})
+        return _deny(f"{text} Consent: {result}{f' — {detail}' if detail else ''}.")
     except Exception as e:  # noqa: BLE001 — fail closed: the denial stands
         _log({**denial, "consent": "consent-unavailable", "error": type(e).__name__})
         return _deny(reason)

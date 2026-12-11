@@ -43,6 +43,8 @@ FILE_TTL_S = 24 * 3600
 PENDING_TTL_S = FILE_TTL_S  # safe that long: a pending entry is bound to the tool_use_id of the asked call
 SUDO = "/usr/bin/sudo"
 DIALOG_TIMEOUT_S = 120
+PRECHECK_TIMEOUT_S = 5
+NOPASSWD = "sudo needs no password here (NOPASSWD), so consent cannot be proven"
 REASON_MAX = 290
 _IGNORED_INPUT = ("description", "timeout")
 BASH_KEYS = frozenset({"command", "description", "timeout"})  # a plain foreground command: nothing else may be consented
@@ -84,6 +86,18 @@ def enabled(cfg: dict) -> bool:
     return cfg.get("consent", True) is not False
 
 
+class Outcome(str):
+    """A result of `confirm_password` ("granted", "refused", "cancelled", "unavailable") with an optional `detail`
+    saying why — it compares and formats as the plain word."""
+
+    detail = ""
+
+    def __new__(cls, value: str, detail: str = ""):
+        obj = super().__new__(cls, value)
+        obj.detail = detail
+        return obj
+
+
 def have_display() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
@@ -101,22 +115,39 @@ def confirm_password(
     the exact argv sudo runs, so the human sees the whole command, not text the agent claims. Consent is decided by sudo's
     exit code, not by the exit code of the rootwhy found in PATH: a substituted program can at most supply a wrong
     password. The environment is stripped of inherited ROOTWHY_*/JAKO_ROOT_*/SUDO_* variables. Returns "granted",
-    "refused", "cancelled" or "unavailable" (no rootwhy, no screen when `need_display`, time limit, failure to run)."""
+    "refused", "cancelled" or "unavailable" (no rootwhy, no screen when `need_display`, time limit, failure to run, or
+    sudo that needs no password at all — checked first with `sudo -k -n true`: with NOPASSWD the dialog would prove
+    nothing), as an `Outcome` whose `detail` may say why."""
     if need_display and not have_display():
-        return "unavailable"
+        return Outcome("unavailable", "no screen")
     rootwhy = shutil.which("rootwhy")
     if rootwhy is None:
-        return "unavailable"
+        return Outcome("unavailable", "rootwhy not found")
     if len(description) > REASON_MAX:
         description = description[: REASON_MAX - 1] + "…"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ROOTWHY_", "JAKO_ROOT_", "SUDO_"))}
+    env["PATH"] = "/usr/bin:/bin"
+    try:
+        nopasswd = subprocess.run(
+            [sudo or SUDO, "-k", "-n", "/usr/bin/true"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=PRECHECK_TIMEOUT_S,
+            check=False,
+        ).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return Outcome("unavailable", "sudo could not be run")
+    if nopasswd:
+        return Outcome("unavailable", NOPASSWD)
     try:
         fd, state = tempfile.mkstemp(prefix="piigate-consent.", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
     except OSError:
-        return "unavailable"
+        return Outcome("unavailable")
     os.close(fd)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("ROOTWHY_", "JAKO_ROOT_", "SUDO_"))}
+    env = dict(env)
     env.update(
-        PATH="/usr/bin:/bin",
         SUDO_ASKPASS=os.path.realpath(rootwhy),
         ROOTWHY_MODE="askpass",
         ROOTWHY_STATE=state,
@@ -138,7 +169,7 @@ def confirm_password(
                 check=False,
             ).returncode
         except (subprocess.TimeoutExpired, OSError):
-            return "unavailable"
+            return Outcome("unavailable", "no answer in time or sudo could not be run")
         try:
             cancelled = Path(state).read_text().strip() == "cancelled"
         except OSError:
@@ -146,8 +177,8 @@ def confirm_password(
     finally:
         Path(state).unlink(missing_ok=True)
     if code == 0:
-        return "granted"
-    return "cancelled" if cancelled else "refused"
+        return Outcome("granted")
+    return Outcome("cancelled" if cancelled else "refused")
 
 
 class Store:
