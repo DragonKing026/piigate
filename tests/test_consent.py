@@ -15,6 +15,7 @@ from pathlib import Path
 TESTS_DIR = Path(__file__).resolve().parent
 ROOT = TESTS_DIR.parent
 sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(TESTS_DIR))
 
 TMP = Path(tempfile.mkdtemp(prefix="piigate-test-"))
 os.environ["PIIGATE_DATA_DIR"] = str(TMP / "filter-data")
@@ -24,6 +25,7 @@ from piigate import config, consent, gate, shadow  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "lib"))
 import hook as hook_module  # noqa: E402
+import fixtures as dt  # noqa: E402
 
 
 class ConsentTests(unittest.TestCase):
@@ -268,8 +270,8 @@ def _line(**kw):
     return unittest.mock.patch.object(consent, "confirm_password", **kw)
 
 
-class GateConsentTests(unittest.TestCase):
-    """`hook.gate` turns a denial with an ordinary label into a question to the human (synthetic data, dialog faked)."""
+class ConsentWorld(unittest.TestCase):
+    """A synthetic directory tree, a user config and request builders shared by the gate and filter tests."""
 
     def setUp(self):
         self.root = TMP / f"world-{self._testMethodName}"
@@ -308,6 +310,10 @@ class GateConsentTests(unittest.TestCase):
 
     def decision(self, out) -> str | None:
         return None if out is None else out["hookSpecificOutput"]["permissionDecision"]
+
+
+class GateConsentTests(ConsentWorld):
+    """`hook.gate` turns a denial with an ordinary label into a question to the human (synthetic data, dialog faked)."""
 
     def test_the_command_is_denied_without_consent_setup(self):
         out = hook_module.gate(self.data(self.read_cmd, mode="dontAsk"))
@@ -725,6 +731,152 @@ class GateConsentTests(unittest.TestCase):
         gate_hook = hooks["hooks"]["PreToolUse"][0]["hooks"][0]
         self.assertEqual(gate_hook["timeout"], 150)
         self.assertEqual(gate_hook["onFailure"], "block")
+
+
+PRESIDIO_URL = os.environ.get("PIIGATE_PRESIDIO_URL", "http://127.0.0.1:8719")
+ENGINE_UP = {"engine": {"mode": "container", "container_url": PRESIDIO_URL}}
+ENGINE_DOWN = {"engine": {"mode": "container", "container_url": "http://127.0.0.1:9", "timeout_s": 2}}
+
+
+def presidio_running() -> bool:
+    from piigate import engines
+
+    return engines.presidio_health(config.load(), timeout_s=150).startswith("running")
+
+
+def leaks(text: str) -> list[str]:
+    return [v for v in dt.values() if v in text]
+
+
+class OutputConsentTests(ConsentWorld):
+    """`hook.output_filter`: the output of a call that went through on consent always passes the full filter."""
+
+    PATIENT = dt.PATIENTS[0]
+
+    def setUp(self):
+        super().setUp()
+        p = self.PATIENT
+        self.record = f"{p['first_name']} {p['surname']}, {p['address']}, PESEL {p['pesel']}, {p['email']}"
+        self.write_user(ENGINE_UP)
+
+    def post(self, data, response):
+        return hook_module.output_filter({**data, "tool_response": response})
+
+    def bash_response(self, text=None):
+        return {"stdout": text if text is not None else self.record, "stderr": "", "interrupted": False}
+
+    def shown(self, out) -> str:
+        return json.dumps(out["hookSpecificOutput"]["updatedToolOutput"], ensure_ascii=False)
+
+    def ask(self, data):
+        self.assertEqual(self.decision(hook_module.gate(data)), "ask")
+
+    def test_ask_then_post_tool_use_filters_output(self):
+        if not presidio_running():
+            self.skipTest("Presidio is not running")
+        data = self.data(self.read_cmd, session="s-out-1")
+        self.ask(data)
+        out = self.post(data, self.bash_response())
+        text = self.shown(out)
+        self.assertEqual(leaks(text), [])
+        self.assertRegex(text, r"[A-Z]+_\d+")  # pseudonyms appear
+        self.assertNotIn("Output hidden", text)
+        # the grant was promoted: a repeated call is allowed and its output filtered too
+        self.assertIsNone(hook_module.gate(data))
+        self.assertEqual(leaks(self.shown(self.post(data, self.bash_response()))), [])
+
+    def test_consented_output_hidden_when_engine_down(self):
+        self.write_user(ENGINE_DOWN)
+        data = self.data(self.read_cmd, session="s-out-2")
+        self.ask(data)
+        out = self.post(data, self.bash_response())
+        text = self.shown(out)
+        self.assertEqual(leaks(text), [])
+        self.assertIn("Output hidden", text)
+        self.assertIn("NOT shown", text)
+
+    def test_consented_read_of_sensitive_file_is_pseudonymized_not_blocked(self):
+        if not presidio_running():
+            self.skipTest("Presidio is not running")
+        path = str(self.root / "sens" / "people.csv")
+        data = self.data(session="s-out-3", tool="Read", tool_input={"file_path": path})
+        self.ask(data)
+        response = {"type": "text", "file": {"filePath": path, "content": self.record, "numLines": 1, "startLine": 1, "totalLines": 1}}
+        out = self.post(data, response)
+        updated = out["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertEqual(leaks(updated["file"]["content"]), [])
+        self.assertNotIn("Output hidden", updated["file"]["content"])
+        self.assertEqual(updated["file"]["filePath"], path)
+
+    def test_consented_grep_and_mcp_text_blocks(self):
+        if not presidio_running():
+            self.skipTest("Presidio is not running")
+        data = self.data(session="s-out-4", tool="Grep", tool_input={"pattern": "x", "path": str(self.root / "sens")})
+        store = consent.Store("s-out-4")
+        store.grant(consent.command_key("s-out-4", "Grep", data["tool_input"]))
+        out = self.post(data, {"mode": "content", "content": self.record, "numLines": 1})
+        updated = out["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertEqual(leaks(updated["content"]), [])
+        self.assertEqual(updated["numLines"], 1)
+
+    def test_consented_mcp_blocks(self):
+        # the shape helper alone: text blocks filtered, a non-text block replaced by a placeholder
+        if not presidio_running():
+            self.skipTest("Presidio is not running")
+        cfg = config.load(str(self.root / "work"))
+        blocks = [{"type": "text", "text": self.record}, {"type": "image", "data": "AAAA"}]
+        out = hook_module._consented_output("mcp__x__y", blocks, cfg)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertEqual(leaks(text), [])
+        self.assertIn("skipped block image", text)
+        self.assertNotIn("AAAA", text)
+
+    def test_not_consented_output_unchanged(self):
+        data = self.data("echo hello", session="s-out-5")
+        self.assertIsNone(self.post(data, self.bash_response("hello")))
+
+    def test_pending_then_different_input_is_not_consented(self):
+        data = self.data(self.read_cmd, session="s-out-6")
+        self.ask(data)
+        other = self.data(self.read_cmd + " ", session="s-out-6")
+        baseline = self.post(self.data(self.read_cmd + " ", session="s-out-6b"), self.bash_response())
+        out = self.post(other, self.bash_response())
+        self.assertEqual(out, baseline)
+        self.assertFalse(consent.Store("s-out-6").is_granted(consent.command_key("s-out-6", "Bash", other["tool_input"])))
+        # the pending entry of the asked command is still there (only its own PostToolUse promotes it)
+        self.assertTrue(consent.Store("s-out-6").promote_pending(consent.command_key("s-out-6", "Bash", data["tool_input"])))
+
+    def test_grant_in_another_session_is_not_consented(self):
+        data = self.data(self.read_cmd, session="s-out-7")
+        consent.Store("s-out-7-other").grant(consent.command_key("s-out-7-other", "Bash", data["tool_input"]))
+        consent.Store("s-out-7-other").grant(consent.command_key("s-out-7", "Bash", data["tool_input"]) + "x")
+        baseline = self.post(self.data(self.read_cmd, session=None), self.bash_response())
+        self.assertEqual(self.post(data, self.bash_response()), baseline)
+
+    def test_consent_check_failure_falls_back_to_today(self):
+        data = self.data(self.read_cmd, session="s-out-8")
+        baseline = self.post(self.data(self.read_cmd, session=None), self.bash_response())
+        with unittest.mock.patch.object(consent.Store, "promote_pending", side_effect=OSError("boom")):
+            self.assertEqual(self.post(data, self.bash_response()), baseline)
+
+    def test_invalid_project_file_keeps_priority(self):
+        (self.root / "work" / ".claude" / "piigate.json").write_text("{not json", encoding="utf-8")
+        data = self.data(self.read_cmd, session="s-out-9")
+        consent.Store("s-out-9").grant(consent.command_key("s-out-9", "Bash", data["tool_input"]))
+        text = self.shown(self.post(data, self.bash_response()))
+        self.assertIn("Output hidden", text)
+        self.assertEqual(leaks(text), [])
+
+    def test_consent_filtered_is_logged_without_content(self):
+        self.write_user(ENGINE_DOWN)
+        data = self.data(self.read_cmd, session="s-out-10")
+        consent.Store("s-out-10").grant(consent.command_key("s-out-10", "Bash", data["tool_input"]))
+        log = config.data_dir() / "decisions.log"
+        before = log.read_text(encoding="utf-8") if log.exists() else ""
+        self.post(data, self.bash_response())
+        added = log.read_text(encoding="utf-8")[len(before):]
+        self.assertIn("consent-filtered", added)
+        self.assertEqual(leaks(added), [])
 
 
 def tearDownModule():

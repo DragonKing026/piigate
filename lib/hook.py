@@ -432,6 +432,83 @@ def _hide_encoded(t: str) -> str:
     return ENCODED_RUN.sub("[encoded content hidden by piigate]", t)
 
 
+CONSENT_TOOLS = ("Bash", "Read", "Grep")
+
+
+def _consented(data: dict, tool: str) -> bool:
+    """True when this very call went through on human consent: the gate left it pending and a PostToolUse for the
+    identical input now proves it ran (`promote_pending`), or the key was granted earlier in this session. Any
+    failure — no session, a Store error — means "not consented": the output is handled as it was before."""
+    session_id = data.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    if tool not in CONSENT_TOOLS and not tool.startswith("mcp__"):
+        return False
+    try:
+        from piigate import consent
+
+        key = consent.command_key(session_id, tool, data.get("tool_input") or {})
+        store = consent.Store(session_id)
+        return bool(store.promote_pending(key) or store.is_granted(key))
+    except Exception:  # noqa: BLE001 — fail closed: the usual (stricter) handling applies
+        return False
+
+
+def _consented_output(tool: str, resp, cfg: dict) -> dict:
+    """The result of a consented call with every text field through the full pseudonym filter and the sensors. Any
+    failure (the engine down included) hides the output — never an unfiltered one."""
+    from piigate import FilterError, sensors, text
+    from piigate.pseudonym_map import PseudonymMap
+
+    pseudonym_map = PseudonymMap()
+    overall: dict[str, int] = {}
+
+    def run(t: str) -> str:
+        t, counts = text.filter_text(t, cfg, pseudonym_map=pseudonym_map)
+        for k, v in counts.items():
+            overall[k] = overall.get(k, 0) + v
+        t, n = sensors.mask(t, cfg)
+        if n:
+            overall["SENSOR"] = overall.get("SENSOR", 0) + n
+        return t
+
+    try:
+        if tool == "Bash" and isinstance(resp, dict):
+            w = dict(resp)
+            for field_name in ("stdout", "stderr"):
+                if isinstance(w.get(field_name), str) and w[field_name]:
+                    w[field_name] = run(w[field_name])
+            result = w
+        elif tool == "Read" and isinstance(resp, dict) and isinstance(resp.get("file"), dict):
+            w = json.loads(json.dumps(resp))
+            if isinstance(w["file"].get("content"), str):
+                w["file"]["content"] = run(w["file"]["content"])
+            result = w
+        elif tool == "Grep" and isinstance(resp, dict):
+            w = dict(resp)
+            if isinstance(w.get("content"), str):
+                w["content"] = run(w["content"])
+            result = w
+        elif tool.startswith("mcp__"):
+            result = []
+            for b in _mcp_blocks(resp):
+                if isinstance(b, dict) and b.get("type") == "text":
+                    result.append({"type": "text", "text": run(str(b.get("text", "")))})
+                else:
+                    kind = b.get("type") if isinstance(b, dict) else type(b).__name__
+                    result.append({"type": "text", "text": f"[piigate: skipped block {kind}]"})
+        else:
+            raise ValueError("unexpected response shape")
+    except Exception as e:  # noqa: BLE001 — deny by default
+        _log({"hook": "filter", "tool": tool, "decision": "consent-filtered", "hidden": True, "error": type(e).__name__})
+        error = str(e) if isinstance(e, FilterError) else "the filter is unavailable"
+        return _replacement(
+            error_result(tool, resp, ERROR_MESSAGE.format(error=f"output hidden — the filter is unavailable ({error})"))
+        )
+    _log({"hook": "filter", "tool": tool, "decision": "consent-filtered", "pseudonyms": overall})
+    return _replacement(result)
+
+
 def output_filter(data: dict):
     from piigate import gate as gate_mod
     from piigate import sensors, config, text
@@ -462,6 +539,10 @@ def output_filter(data: dict):
             )
 
     # mail (e.g. Thunderbird MCP): every text block through the full text filter
+    if not mail and _consented(data, tool):
+        # a call the gate would deny went through on human consent: its output is never withheld, never raw — every
+        # text field passes the full pseudonym filter (after the project-file check above: an invalid file wins)
+        return _consented_output(tool, resp, cfg)
     if mail:
         pseudonym_map = PseudonymMap()
         blocks = []
