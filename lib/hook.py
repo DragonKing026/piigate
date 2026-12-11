@@ -139,44 +139,75 @@ _GRANT_IGNORED = ("description", "timeout")  # the same two keys `consent.comman
 _PATH_KEYS = ("file_path", "notebook_path", "path")
 
 
+_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_TYPE_TAGS = ((bool, "bool"), (int, "number"), (float, "number"), (type(None), "null"))
+_INDENT = "  "
+
+
+def _indented(text: str) -> str:
+    return text.replace("\n", "\n" + _INDENT)
+
+
 def _shown(tool: str, tool_input: dict) -> str | None:
     """What the password window displays — everything the grant covers (`consent.command_key`: every key of the input
     except `description` and `timeout`): the main field first (the Bash command, or the tool and its path), then every
-    other key, sorted, as `key: value` (long or multi-line text goes on its own lines after a `key:` header). Never
-    altered (the grant hashes the original input). None when a value is not a scalar: it cannot be shown plainly."""
+    other key, sorted, as `key: value` (long or multi-line text goes on its own lines after a `key:` header; a value
+    that is not a string as `key (bool|number|null): <JSON>`, so `1` and `"1"` differ). Only real keys start at column
+    0: every continuation line of the main field and every line of a block value is indented by two spaces. The text
+    itself is never altered (the grant hashes the original input). None when a value is not a scalar or a key is not a
+    plain identifier: it cannot be shown plainly."""
     command = tool_input.get("command")
     if tool == "Bash" and isinstance(command, str) and command:
         main_key, main = "command", command
     else:
         main_key = next((k for k in _PATH_KEYS if isinstance(tool_input.get(k), str) and tool_input[k]), None)
         main = f"{tool} {tool_input[main_key]}" if main_key else tool
-    lines = [main]
+    lines = [_indented(main)]
     for key in sorted(k for k in tool_input if k not in _GRANT_IGNORED and k != main_key):
         value = tool_input[key]
-        if not (value is None or isinstance(value, str | int | float | bool)):
+        if not (isinstance(key, str) and _KEY.fullmatch(key)):
             return None
-        text = str(value)
-        if isinstance(value, str) and ("\n" in text or len(text) > 80):
-            lines.append(f"{key}:\n{text}")
-        else:
-            lines.append(f"{key}: {text}")
+        if isinstance(value, str):
+            if "\n" in value or len(value) > 80:
+                lines.append(f"{key}:\n{_INDENT}{_indented(value)}")
+            else:
+                lines.append(f"{key}: {value}")
+            continue
+        tag = next((t for kind, t in _TYPE_TAGS if isinstance(value, kind)), None)
+        if tag is None:
+            return None
+        lines.append(f"{key} ({tag}): {json.dumps(value)}")
     return "\n".join(lines)
 
 
+# Letters that pass for ASCII or punctuation in the window: dotless i, kra (k), long s (f), n preceded by apostrophe.
+_CONFUSABLE = frozenset("\u0131\u0138\u017f\u0149")
+
+
 def _allowed_char(c: str) -> bool:
-    """ASCII text, newline, tab and Latin letters with diacritics (U+00C0–U+024F); nothing that can render blank or hide text."""
+    """ASCII text, newline, tab and Latin letters with diacritics (U+00C0–U+017F, Latin-1 Supplement and Extended-A,
+    without the few that look like ASCII); nothing that can render blank, hide text or pass for another character."""
     if c in "\n\t" or "\x20" <= c <= "\x7e":
         return True
-    return "\u00c0" <= c <= "\u024f" and unicodedata.category(c).startswith("L")
+    return "\u00c0" <= c <= "\u017f" and unicodedata.category(c).startswith("L") and c not in _CONFUSABLE
+
+
+_BLANK_LINES = re.compile(r"\A[ \t]*\n|\n[ \t]*\n[ \t]*\n|\n[ \t]*\Z")
 
 
 def _plainly_shown(shown: str | None) -> bool:
     """The password window is a small scrolled box: only text that can be read whole is shown — an allowlist of characters
-    and limits on length, lines, line length and runs of blanks (padding hides the tail below the fold)."""
+    and limits on length, lines, line length (indentation included) and blanks: no run of more than 8 spaces or tabs, no
+    two blank lines in a row and no blank first or last line (padding hides the tail below the fold)."""
     if shown is None or len(shown) > SHOWN_MAX or not all(_allowed_char(c) for c in shown):
         return False
     lines = shown.split("\n")
-    return len(lines) <= SHOWN_LINES and all(len(x) <= SHOWN_LINE for x in lines) and not re.search(r"[ \t]{%d,}" % (SHOWN_RUN + 1), shown)
+    return (
+        len(lines) <= SHOWN_LINES
+        and all(len(x) <= SHOWN_LINE for x in lines)
+        and not re.search(r"[ \t]{%d,}" % (SHOWN_RUN + 1), shown)
+        and not _BLANK_LINES.search(shown)
+    )
 
 
 def _snippet(tool: str, tool_input: dict) -> str:

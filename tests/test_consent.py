@@ -477,13 +477,34 @@ class GateConsentTests(unittest.TestCase):
         command = self.read_cmd + " # " + "y" * 30 + " end\nnext\tline"
         out, dialog = self.password_gate(command)
         self.assertIsNone(out)
-        self.assertEqual(dialog.call_args.kwargs["shown"], command)  # never altered
+        shown = dialog.call_args.kwargs["shown"]
+        self.assertEqual(shown, command.replace("\n", "\n  "))  # continuation lines indented, nothing else changed
         self.assertNotIn("y" * 30, dialog.call_args.args[0])
-        self.assertIn("(the command below: 2 lines, %d characters)" % len(command), dialog.call_args.args[0])
+        self.assertIn("(the command below: 2 lines, %d characters)" % len(shown), dialog.call_args.args[0])
         self.assertLessEqual(len(dialog.call_args.args[0]), 290)
 
     def test_padding_with_newlines_is_denied(self):
         self.assert_not_plain(*self.password_gate(self.read_cmd + "\n" * 200 + "echo tail"))
+
+    def test_blank_lines_are_denied(self):
+        for command in (
+            self.read_cmd + "\n\t \n\t \n  # x",  # two whitespace-only lines
+            self.read_cmd + "\n" * 13 + "echo tail",  # within the line limit
+            self.read_cmd + "\n\n\n# x",
+            "\n" + self.read_cmd,  # starts with a blank line
+            " \t\n" + self.read_cmd,
+            self.read_cmd + "\n",  # ends with a blank line
+            self.read_cmd + "\n \t",
+        ):
+            with self.subTest(command=command):
+                self.assert_not_plain(*self.password_gate(command))
+        out, dialog = self.password_gate(self.read_cmd + "\n\n# x")  # one blank line between is fine
+        self.assertIsNone(out)
+        dialog.assert_called_once()
+        self.assertFalse(hook_module._plainly_shown("a\n  \n\t\nb"))
+        self.assertFalse(hook_module._plainly_shown("\na"))
+        self.assertFalse(hook_module._plainly_shown("a\n "))
+        self.assertTrue(hook_module._plainly_shown("a\n\nb"))
 
     def test_blank_run_limit(self):
         self.assert_not_plain(*self.password_gate(self.read_cmd + " " * 9 + "# x"))
@@ -498,8 +519,15 @@ class GateConsentTests(unittest.TestCase):
                 self.assert_not_plain(*self.password_gate(self.read_cmd + f" #{ch}x"))
         self.assert_not_plain(*self.password_gate(self.read_cmd + " #e\u0301"))  # a combining mark after a letter
 
+    def test_confusable_letters_are_denied(self):
+        # click letters look like | and !, dotless i like i, U+0196 like l; kra, long s and 'n pass for k, f and 'n
+        for ch in ("ǀ", "ǁ", "ǂ", "ǃ", "ı", "Ɩ", "ĸ", "ſ", "ŉ", "ƀ",
+                   "÷"):
+            with self.subTest(ch=repr(ch)):
+                self.assert_not_plain(*self.password_gate(self.read_cmd + f" #{ch}x"))
+
     def test_latin_diacritics_are_shown(self):
-        command = self.read_cmd + " # zażółć gęślą jaźń"
+        command = self.read_cmd + " # zażółć gęślą jaźń ZAŻÓŁĆ GĘŚLĄ JAŹŃ äöüß éèç"
         out, dialog = self.password_gate(command)
         self.assertIsNone(out)
         self.assertEqual(dialog.call_args.kwargs["shown"], command)
@@ -519,11 +547,19 @@ class GateConsentTests(unittest.TestCase):
         self.assertEqual(len(exact), 200)
         self.assertTrue(fits(exact))
         self.assert_not_plain(*self.password_gate(exact + "a"))
-        rest = 800 - len(self.read_cmd) - 1
-        rows = [("#" * 100)] * (rest // 101) + ["#" * (rest % 101 - 1)] if rest % 101 > 1 else [("#" * 100)] * (rest // 101)
-        total800 = "\n".join([self.read_cmd, *rows])
-        total800 += "#" * (800 - len(total800))
-        self.assertEqual(len(total800), 800)
+        # a continuation line is indented by two: 198 characters fit the 200 limit, 199 do not
+        self.assertTrue(fits(self.read_cmd + "\n" + "#" * 198))
+        self.assert_not_plain(*self.password_gate(self.read_cmd + "\n" + "#" * 199))
+
+        def shown_len(command):
+            return len(hook_module._shown("Bash", {"command": command}))
+
+        total800 = self.read_cmd
+        while 800 - shown_len(total800) > 150:
+            total800 += "\n" + "#" * 100
+        total800 += "\n" + "#" * (800 - shown_len(total800) - 3)
+        self.assertEqual(shown_len(total800), 800)  # the limit counts the indentation too
+        self.assertLessEqual(len(total800.split("\n")[-1]), 198)
         self.assertTrue(fits(total800))
         self.assert_not_plain(*self.password_gate(total800 + "#"))
 
@@ -534,11 +570,41 @@ class GateConsentTests(unittest.TestCase):
         self.assertIsNone(out)
         shown = dialog.call_args.kwargs["shown"]
         self.assertTrue(shown.startswith(self.read_cmd))
-        self.assertIn("run_in_background: True", shown)
-        self.assertIn("dangerouslyDisableSandbox: False", shown)
+        self.assertIn("\nrun_in_background (bool): true", shown)
+        self.assertIn("\ndangerouslyDisableSandbox (bool): false", shown)
         self.assertNotIn("DESCRX", shown)
         self.assertNotIn("1234", shown)
         self.assertLess(shown.index("dangerouslyDisableSandbox"), shown.index("run_in_background"))  # sorted
+
+    def test_forged_key_lines_are_indented(self):
+        command = self.read_cmd + "\nrun_in_background: False"
+        out, dialog = self.password_gate(command, run_in_background=True)
+        self.assertIsNone(out)
+        lines = dialog.call_args.kwargs["shown"].split("\n")
+        self.assertIn("  run_in_background: False", lines)  # the forged text only indented
+        self.assertNotIn("run_in_background: False", lines)
+        self.assertIn("run_in_background (bool): true", lines)  # the real key at column 0
+        shown = hook_module._shown("Write", {"file_path": "/p/x", "content": "a\nfile_path: /etc/passwd"})
+        self.assertEqual(shown, "Write /p/x\ncontent:\n  a\n  file_path: /etc/passwd")
+        shown = hook_module._shown("Write", {"file_path": "/p/x\nmode: safe", "content": "a"})
+        self.assertEqual(shown, "Write /p/x\n  mode: safe\ncontent: a")
+        for key in ("a\nb", "a b", "a:b", "", "a (bool)"):  # only plain identifiers can be keys
+            with self.subTest(key=key):
+                self.assertIsNone(hook_module._shown("Bash", {"command": "x", key: "y"}))
+
+    def test_non_string_values_carry_their_type(self):
+        def field(value):
+            return hook_module._shown("Bash", {"command": "x", "k": value}).split("\n", 1)[1]
+
+        self.assertEqual(field(1), "k (number): 1")
+        self.assertEqual(field("1"), "k: 1")
+        self.assertEqual(field(1.5), "k (number): 1.5")
+        self.assertEqual(field(True), "k (bool): true")
+        self.assertEqual(field("True"), "k: True")
+        self.assertEqual(field("true"), "k: true")
+        self.assertEqual(field(None), "k (null): null")
+        self.assertEqual(field("null"), "k: null")
+        self.assertEqual(len({field(v) for v in (1, "1", True, "True", "true", None, "null", "None")}), 8)
 
     def test_edit_and_notebook_fields_are_shown(self):
         path = str(self.root / "sens" / "people.csv")
@@ -548,13 +614,13 @@ class GateConsentTests(unittest.TestCase):
         self.assertIsNone(out)
         shown = dialog.call_args.kwargs["shown"]
         self.assertTrue(shown.startswith(f"Edit {path}"))
-        for needle in ("old_string: OLDTEXT", "new_string: NEWTEXT", "replace_all: True"):
+        for needle in ("old_string: OLDTEXT", "new_string: NEWTEXT", "replace_all (bool): true"):
             self.assertIn(needle, shown)
         shown = hook_module._shown("NotebookEdit", {"notebook_path": "/p/n", "new_source": "SRC", "edit_mode": "delete", "cell_id": "c1"})
         for needle in ("NotebookEdit /p/n", "new_source: SRC", "edit_mode: delete", "cell_id: c1"):
             self.assertIn(needle, shown)
         shown = hook_module._shown("Write", {"file_path": "/p/x", "content": "line1\nline2"})
-        self.assertIn("content:\nline1\nline2", shown)
+        self.assertIn("content:\n  line1\n  line2", shown)
 
     def test_non_scalar_field_is_denied(self):
         for value in ({"a": 1}, ["x"]):
