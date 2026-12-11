@@ -356,6 +356,17 @@ def _inside(path: str, directories: list[str]) -> bool:
     return any(path == k or path.startswith(k.rstrip("/") + "/") for k in directories)
 
 
+def _may_be_dotdot(segment: str) -> bool:
+    """A path segment that is, or that a shell glob may expand to, `..`: `..` itself, a leading dot with a wildcard
+    (`.?`, `.[.]`, `.*`) or only dots and wildcards with a dot among them (`[.][.]`, `?[.]`). Python's glob never lists
+    `..`, so its matches cannot prove such a segment stays inside a directory."""
+    if segment == "..":
+        return True
+    if not re.search(r"[*?\[]", segment):
+        return False
+    return segment.startswith(".") or ("." in segment and re.fullmatch(r"[.*?\[\]!^]+", segment) is not None)
+
+
 def _ancestor(path: str, directories: list[str]) -> bool:
     """Whether any of the directories lies UNDER the path (searching ~ covers ~/Documents/piigate/Sensitive-data)."""
     return any(_inside(k, [path]) for k in directories)
@@ -765,7 +776,7 @@ class Gate:
         return self.is_public_tree(self._pattern_root(token))
 
     def _stays_in_exempt(self, token: str) -> bool:
-        if not self.exempt or "{" in token or ".." in token.split("/"):
+        if not self.exempt or "{" in token or any(_may_be_dotdot(s) for s in token.split("/")):
             return False
         expanded = config.expand_tilde(os.path.expandvars(token))
         pattern = expanded if os.path.isabs(expanded) else os.path.join(self.cwd, expanded)

@@ -2865,6 +2865,18 @@ class TestPhiPlacesOnly(unittest.TestCase):
         (nested / "link.md").unlink()
         self.assertFalse(b.touches_extension(f"grep -n x {nested}/*.md"))
 
+    def test_dot_glob_segments_not_exempted(self):
+        """#50: a segment the shell may expand to `..` (a leading dot with a wildcard, or only dots and wildcards: `.?`,
+        `.[.]`, `[.][.]`) is not provably inside the exempt directory — Python's glob never lists `..` itself."""
+        b, nested, _, _ = self._exempt_nested()
+        for segment in (".?", ".[.]", ".*", "[.][.]", "[.]?", "?[.]"):
+            with self.subTest(segment):
+                self.assertTrue(b.touches_extension(f"grep -n x {nested}/{segment}/*.md"))
+                self.assertTrue(b.touches_extension(f"cat {nested}/{segment}/{segment}/x.csv"))
+        for command in (f"grep -n x {nested}/*.md", f"grep -n x {nested}/a?md", f"grep -n x {nested}/[a].md"):
+            with self.subTest(command):
+                self.assertFalse(b.touches_extension(command))
+
     def test_listing_names(self):
         b = self.gate()
         data = os.environ["PIIGATE_DATA_DIR"]  # the filter's protected directory (map) lies under TMP
