@@ -11,7 +11,7 @@ Commands (exit 0 ok, 1 refused or failed, 2 usage):
     restore <id> <expected> … [--opis <text>]
     project-add <dir>                        (via pkexec: PKEXEC_UID only; additions only, otherwise refused)
     project-approve <dir> <expected> …       (via sudo: SUDO_UID only)
-    history                                  (prints both journals; root only, through sudo — the directory is 0700)
+    history                                  (prints both journals; via sudo)
 
 `project-approve` `<expected>` is the human-visible description of the difference between the approved snapshot and
 the current project file: one argv item per entry, in the Op syntax `<field>-=<value>` for an entry that is gone
@@ -31,7 +31,7 @@ Every free-text value (argv values, --opis, paths, JSON strings) passes `_printa
 
 Layout under SYSTEM_DIR: `config.json` (0644, overrides only), `projekty/<key>.json` (0644, snapshots),
 `historia/<YYYYmmdd-HHMMSS>[-N].json` (0600, the configuration as it was BEFORE the change) and `historia/dziennik.jsonl`
-(0600, one JSON line per config change) and `historia/projekty.jsonl` (project-add/approve, ids `p-…`, own rotation). SYSTEM_DIR is 0755, `projekty/` 0755, `historia/` 0700. A lock file serialises writers.
+(0644, one JSON line per config change, with the sha256 of the written config.json) and `historia/projekty.jsonl` (project-add/approve, ids `p-…`, own rotation). SYSTEM_DIR is 0755, `projekty/` 0755, `historia/` 0755 (the user reads the journals without a password; the saved configurations stay 0600). A lock file serialises writers.
 """
 
 import contextlib
@@ -322,8 +322,15 @@ def _read_current() -> tuple[dict, bytes]:
 
 
 def _history_dir():
+    """The history directory is world-readable (0755): the user's `status` and settings window read the journal without a
+    password. The saved configurations inside stay 0600. An older 0700 install is repaired on every call."""
     path = config.SYSTEM_DIR / "historia"
-    _ensure_dir(path, 0o700)
+    _ensure_dir(path, 0o755)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, 0o755)
+    finally:
+        os.close(fd)
     return path
 
 
@@ -347,11 +354,12 @@ def _log(directory, entry: dict, name: str = "dziennik") -> None:
     try:
         if os.lstat(path).st_size > MAX_JOURNAL:
             os.replace(path, os.path.join(directory, f"{name}.1.jsonl"))  # one older generation
+            os.chmod(os.path.join(directory, f"{name}.1.jsonl"), 0o644)
     except FileNotFoundError:
         pass
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
-        os.fchmod(fd, 0o600)
+        os.fchmod(fd, 0o644)  # world-readable: the journal holds no secrets and the user reads it without a password
         os.write(fd, line)
         os.fsync(fd)
     finally:
@@ -376,8 +384,9 @@ def _write_config_locked(cfg: dict, description: str, ops: list[str], uid: int, 
     _check_config(cfg)
     if cfg == current:
         raise AdminError("no change: the configuration already has these values")
-    entry_id = _record(previous, description, ops, uid, extra)
-    _atomic_write(config.SYSTEM_DIR, "config.json", _json_bytes(cfg), 0o644)
+    data = _json_bytes(cfg)
+    entry_id = _record(previous, description, ops, uid, {**(extra or {}), "sha256": hashlib.sha256(data).hexdigest()})
+    _atomic_write(config.SYSTEM_DIR, "config.json", data, 0o644)
     return entry_id
 
 

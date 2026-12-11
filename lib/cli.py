@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from piigate import FilterError, admin, analysis, anonymization, config, consent, files, project, table, text, engines
+from piigate import FilterError, admin, analysis, anonymization, config, consent, files, project, system, table, text, engines
 from piigate.pseudonym_map import PseudonymMap
 
 HELP = """\
@@ -290,7 +290,12 @@ def shadow_cmd(arg, cfg: dict) -> int:
         return 0
     if arg.command == "shadow":
         print(shadow.report())
-        print(f"shadow mode: {'ON' if shadow.enabled(cfg) else 'off'} (`shell_shadow` in {config.config_dir() / 'config.json'})")
+        where = (
+            f"`shell_shadow` in {config.SYSTEM_DIR / 'config.json'} (the settings window); {config.config_dir() / 'config.json'} is only the user overlay"
+            if config.system_mode()
+            else f"`shell_shadow` in {config.config_dir() / 'config.json'}"
+        )
+        print(f"shadow mode: {'ON' if shadow.enabled(cfg) else 'off'} ({where})")
         return 0
     if _agent():
         print(
@@ -329,10 +334,18 @@ def shadow_cmd(arg, cfg: dict) -> int:
 
 def status(cfg: dict) -> int:
     folder = config.data_dir()
-    print(
-        f"configuration: {config.DEFAULT_CONFIG} + {config.config_dir() / 'config.json'}"
-        f" ({'present' if (config.config_dir() / 'config.json').is_file() else 'missing — defaults'})"
-    )
+    overlay = config.config_dir() / "config.json"
+    if config.system_mode():
+        print(
+            f"configuration: {config.DEFAULT_CONFIG} + {config.SYSTEM_DIR / 'config.json'} (system settings, change them in the settings window)"
+            f" + user overlay {overlay} (can only tighten; {'present' if overlay.is_file() else 'missing'})"
+        )
+    else:
+        print(f"configuration: {config.DEFAULT_CONFIG} + {overlay} ({'present' if overlay.is_file() else 'missing — defaults'})")
+    if system.any_installed():
+        print("system install:")
+        for c in system.checks():
+            print(f"  {'ok' if c.ok else '!!'} {c.text['en']}")
     print(f"sensitive directories: {', '.join(config.sensitive_dirs(cfg))}")
     if p := cfg.get("project"):
         print("\n".join(_project_description(p)))

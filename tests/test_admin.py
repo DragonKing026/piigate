@@ -164,10 +164,31 @@ class TestSet(AdminCase):
         mode = lambda p: stat.S_IMODE(os.stat(p).st_mode)  # noqa: E731
         self.assertEqual(mode(self.system), 0o755)
         self.assertEqual(mode(self.system / "config.json"), 0o644)
-        self.assertEqual(mode(self.system / "historia"), 0o700)
-        self.assertEqual(mode(self.system / "historia" / "dziennik.jsonl"), 0o600)
+        self.assertEqual(mode(self.system / "historia"), 0o755)
+        self.assertEqual(mode(self.system / "historia" / "dziennik.jsonl"), 0o644)
         entry = next((self.system / "historia").glob("2*.json"))
         self.assertEqual(mode(entry), 0o600)
+
+    def test_old_private_history_is_repaired(self):
+        run("set", "consent=false")
+        hist = self.system / "historia"
+        os.chmod(hist, 0o700)
+        os.chmod(hist / "dziennik.jsonl", 0o600)
+        run("set", "consent=true")
+        mode = lambda p: stat.S_IMODE(os.stat(p).st_mode)  # noqa: E731
+        self.assertEqual(mode(hist), 0o755)
+        self.assertEqual(mode(hist / "dziennik.jsonl"), 0o644)
+        self.assertEqual(mode(next(hist.glob("2*.json"))), 0o600)  # copies stay private
+
+    def test_journal_entries_carry_the_config_digest(self):
+        import hashlib
+
+        run("set", "consent=false")
+        first = self.journal()[-1]
+        self.assertEqual(first["sha256"], hashlib.sha256((self.system / "config.json").read_bytes()).hexdigest())
+        run("restore", self.journal()[-1]["id"], "consent=true")
+        last = self.journal()[-1]
+        self.assertEqual(last["sha256"], hashlib.sha256((self.system / "config.json").read_bytes()).hexdigest())
 
     def test_set_rejects_invalid(self):
         run("set", "consent=false")
@@ -508,7 +529,7 @@ class TestProjects(AdminCase):
         self.assertEqual((hist / "dziennik.jsonl").read_bytes(), before)
         self.assertFalse((hist / "dziennik.1.jsonl").exists())
         self.assertTrue((hist / "projekty.1.jsonl").exists())
-        self.assertEqual(stat.S_IMODE(os.stat(hist / "projekty.jsonl").st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(hist / "projekty.jsonl").st_mode), 0o644)
         self.assertEqual([p.name for p in hist.glob("p-*")], [])
         out = run("history")[1]
         self.assertTrue(out.index("consent=false") < out.index("project-add"))  # config entries first
@@ -519,7 +540,7 @@ class TestProjects(AdminCase):
                 self.assertEqual(run("set", f"sources.extensions+=.r{n}")[0], 0)
         hist = self.system / "historia"
         self.assertTrue((hist / "dziennik.1.jsonl").exists())
-        self.assertEqual(stat.S_IMODE(os.stat(hist / "dziennik.1.jsonl").st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(hist / "dziennik.1.jsonl").st_mode), 0o644)
         total = len((hist / "dziennik.1.jsonl").read_text().splitlines()) + len((hist / "dziennik.jsonl").read_text().splitlines())
         self.assertLessEqual(total, 6)
         self.assertGreaterEqual(total, 2)
