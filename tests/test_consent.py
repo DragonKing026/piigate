@@ -399,6 +399,21 @@ class GateConsentTests(ConsentWorld):
         self.assertIsNone(hook_module.gate(self.data(self.read_cmd, session="s-cwd2")))
         self.assertEqual(self.decision(hook_module.gate(self.data(self.read_cmd, session="s-cwd2", cwd=other))), "ask")
 
+    def test_bash_with_other_input_keys_gets_the_plain_denial(self):
+        # F3: a background call returns its output later (BashOutput, the task file), past the filter; only a plain
+        # foreground command (command, description, timeout) may be consented
+        for extra in ({"run_in_background": True}, {"run_in_background": False}, {"dangerouslyDisableSandbox": True}, {"x": 1}):
+            for mode in ("default", "auto"):
+                with self.subTest(extra=extra, mode=mode), _line(return_value="granted") as dialog:
+                    tool_input = {"command": self.read_cmd, **extra}
+                    out = hook_module.gate(self.data(tool_input=tool_input, mode=mode, session="s-bg"))
+                    self.assertEqual(self.decision(out), "deny")
+                    self.assertNotIn("Consent", out["hookSpecificOutput"]["permissionDecisionReason"])
+                    dialog.assert_not_called()
+        self.assertEqual(consent.Store("s-bg")._read(), {"granted": [], "pending": {}})
+        plain = {"command": self.read_cmd, "description": "d", "timeout": 5}
+        self.assertEqual(self.decision(hook_module.gate(self.data(tool_input=plain, session="s-bg2"))), "ask")
+
     def test_password_in_auto_and_bypass(self):
         for mode in ("auto", "bypassPermissions"):
             with self.subTest(mode=mode), _line(return_value="granted") as dialog:
@@ -641,13 +656,20 @@ class GateConsentTests(ConsentWorld):
         self.assertTrue(fits(total800))
         self.assert_not_plain(*self.password_gate(total800 + "#"))
 
+    @property
+    def sens_file(self) -> str:
+        return str(self.root / "sens" / "people.csv")
+
     def test_every_input_key_is_shown_except_description_and_timeout(self):
-        out, dialog = self.password_gate(
-            self.read_cmd, run_in_background=True, dangerouslyDisableSandbox=False, description="DESCRX", timeout=1234
-        )
+        # Bash takes no other keys (F3); Read, Grep and MCP tools may: every one of them is shown
+        tool_input = {
+            "file_path": self.sens_file, "run_in_background": True, "dangerouslyDisableSandbox": False,
+            "description": "DESCRX", "timeout": 1234,
+        }
+        out, dialog = self.password_gate(tool="Read", tool_input=tool_input)
         self.assertIsNone(out)
         shown = dialog.call_args.kwargs["shown"]
-        self.assertTrue(shown.startswith(self.read_cmd))
+        self.assertTrue(shown.startswith(f"Read {self.sens_file}"))
         self.assertIn("\nrun_in_background (bool): true", shown)
         self.assertIn("\ndangerouslyDisableSandbox (bool): false", shown)
         self.assertNotIn("DESCRX", shown)
@@ -656,9 +678,12 @@ class GateConsentTests(ConsentWorld):
 
     def test_forged_key_lines_are_indented(self):
         command = self.read_cmd + "\nrun_in_background: False"
-        out, dialog = self.password_gate(command, run_in_background=True)
+        out, dialog = self.password_gate(command)
         self.assertIsNone(out)
         lines = dialog.call_args.kwargs["shown"].split("\n")
+        self.assertIn("  run_in_background: False", lines)  # the forged text only indented
+        self.assertNotIn("run_in_background: False", lines)
+        lines = hook_module._shown("Bash", {"command": command, "run_in_background": True}).split("\n")
         self.assertIn("  run_in_background: False", lines)  # the forged text only indented
         self.assertNotIn("run_in_background: False", lines)
         self.assertIn("run_in_background (bool): true", lines)  # the real key at column 0
@@ -701,7 +726,7 @@ class GateConsentTests(ConsentWorld):
     def test_non_scalar_field_is_denied(self):
         for value in ({"a": 1}, ["x"]):
             with self.subTest(value=value):
-                self.assert_not_plain(*self.password_gate(self.read_cmd, extra=value))
+                self.assert_not_plain(*self.password_gate(tool="Read", tool_input={"file_path": self.sens_file, "extra": value}))
         self.assertIsNone(hook_module._shown("Bash", {"command": "x", "k": [1]}))
 
     def test_description_counts(self):

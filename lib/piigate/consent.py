@@ -45,6 +45,7 @@ SUDO = "/usr/bin/sudo"
 DIALOG_TIMEOUT_S = 120
 REASON_MAX = 290
 _IGNORED_INPUT = ("description", "timeout")
+BASH_KEYS = frozenset({"command", "description", "timeout"})  # a plain foreground command: nothing else may be consented
 
 
 def is_hard(reason: str) -> bool:
@@ -59,6 +60,16 @@ def is_opaque(reason: str) -> bool:
 
     label = getattr(reason, "label", None)
     return label in OPAQUE or label not in shadow.REASON_LABELS
+
+
+def offerable(tool: str, tool_input: dict) -> bool:
+    """Whether the shape of this call may be offered for consent at all (the label decides the rest, `is_hard`). Bash:
+    only a plain foreground command — any other input key (`run_in_background`, `dangerouslyDisableSandbox`…) keeps
+    the plain denial: a background call returns its output later, through BashOutput or the task output file, which
+    the filter never sees. Further checks on the command itself belong here."""
+    if tool == "Bash":
+        return isinstance(tool_input.get("command"), str) and set(tool_input) <= BASH_KEYS
+    return True
 
 
 def command_key(session_id: str, tool: str, tool_input: dict, cwd: str) -> str:

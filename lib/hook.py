@@ -229,9 +229,11 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
 
         session_id = data.get("session_id")
         mode = data.get("permission_mode")
+        tool_input = data.get("tool_input") or {}
         if (
             not consent.enabled(cfg)
             or not consent_tool(cfg, tool)
+            or not consent.offerable(tool, tool_input)
             or consent.is_hard(reason)
             or not isinstance(session_id, str)
             or not session_id
@@ -239,7 +241,6 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
         ):
             _log(denial)
             return _deny(reason)
-        tool_input = data.get("tool_input") or {}
         key = _consent_key(data, session_id, tool)
         store = consent.Store(session_id)
         if store.is_granted(key):
