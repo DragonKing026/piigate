@@ -11,7 +11,7 @@ Commands (exit 0 ok, 1 refused or failed, 2 usage):
     restore <id> <expected> … [--opis <text>]
     project-add <dir>                        (via pkexec: PKEXEC_UID only; additions only, otherwise refused)
     project-approve <dir> <expected> …       (via sudo: SUDO_UID only)
-    history                                  (prints dziennik.jsonl; root only — the directory is 0700)
+    history                                  (prints both journals; root only, through sudo — the directory is 0700)
 
 `project-approve` `<expected>` is the human-visible description of the difference between the approved snapshot and
 the current project file: one argv item per entry, in the Op syntax `<field>-=<value>` for an entry that is gone
@@ -31,7 +31,7 @@ Every free-text value (argv values, --opis, paths, JSON strings) passes `_printa
 
 Layout under SYSTEM_DIR: `config.json` (0644, overrides only), `projekty/<key>.json` (0644, snapshots),
 `historia/<YYYYmmdd-HHMMSS>[-N].json` (0600, the configuration as it was BEFORE the change) and `historia/dziennik.jsonl`
-(0600, one JSON line per change). SYSTEM_DIR is 0755, `projekty/` 0755, `historia/` 0700. A lock file serialises writers.
+(0600, one JSON line per config change) and `historia/projekty.jsonl` (project-add/approve, ids `p-…`, own rotation). SYSTEM_DIR is 0755, `projekty/` 0755, `historia/` 0700. A lock file serialises writers.
 """
 
 import contextlib
@@ -341,12 +341,12 @@ def _reserve_id(directory) -> str:
             candidate = f"{base}-{n}"
 
 
-def _log(directory, entry: dict) -> None:
+def _log(directory, entry: dict, name: str = "dziennik") -> None:
     line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
-    path = os.path.join(directory, "dziennik.jsonl")
+    path = os.path.join(directory, f"{name}.jsonl")
     try:
         if os.lstat(path).st_size > MAX_JOURNAL:
-            os.replace(path, os.path.join(directory, "dziennik.1.jsonl"))  # one older generation
+            os.replace(path, os.path.join(directory, f"{name}.1.jsonl"))  # one older generation
     except FileNotFoundError:
         pass
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -437,6 +437,8 @@ def config_diff(current: dict, target: dict, defaults: dict) -> list[str]:
 def restore(entry_id: str, expected: list[str], uid: int, description: str = "") -> str:
     """config.json becomes the content saved in history entry `entry_id` (the state before that change) — only when
     `expected` is exactly the diff from the current configuration (see the module docstring)."""
+    if entry_id.startswith("p-"):
+        raise AdminError(f"{entry_id}: a project entry — it saved no configuration, nothing to restore")
     if not ID_RE.fullmatch(entry_id):
         raise AdminError(f"{entry_id!r}: not a history id")
     defaults = json.loads(config.DEFAULT_CONFIG.read_text(encoding="utf-8"))
@@ -448,7 +450,7 @@ def restore(entry_id: str, expected: list[str], uid: int, description: str = "")
         except OSError as e:
             raise AdminError(f"{entry_id}: unreadable ({e})") from None
         if not raw:
-            raise AdminError(f"{entry_id}: a project entry — it saved no configuration, nothing to restore")
+            raise AdminError(f"{entry_id}: empty history entry")
         try:
             saved = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError):
@@ -573,12 +575,26 @@ def _write_snapshot(root: str, current: dict) -> None:
 
 
 def _project_entry(uid: int, description: str, ops: list[str], extra: dict | None = None) -> None:
+    """Project entries live in their own journal (projekty.jsonl, own rotation): passwordless project-add traffic can
+    never push password-gated entries out of dziennik.jsonl. Ids `p-<time>[-N]`; N makes them unique among the ids
+    still in the project journal (current and one older generation) — no marker files."""
     directory = _history_dir()
-    entry_id = _reserve_id(directory)
+    base = "p-" + time.strftime("%Y%m%d-%H%M%S")
+    used = set()
+    for name in ("projekty.1.jsonl", "projekty.jsonl"):
+        try:
+            with open(os.path.join(directory, name), encoding="utf-8") as f:
+                used.update(json.loads(line).get("id") for line in f if line.strip())
+        except (FileNotFoundError, ValueError):
+            pass
+    entry_id, n = base, 1
+    while entry_id in used:
+        n += 1
+        entry_id = f"{base}-{n}"
     _log(directory, {
         "id": entry_id, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "uid": uid,
         "description": description, "ops": ops, **(extra or {}),
-    })  # fmt: skip
+    }, "projekty")  # fmt: skip
 
 
 def _project_count() -> int:
@@ -676,7 +692,7 @@ def _split_description(args: list[str]) -> tuple[list[str], str]:
 def history() -> int:
     base = config.SYSTEM_DIR / "historia"
     try:
-        for name in ("dziennik.1.jsonl", "dziennik.jsonl"):
+        for name in ("dziennik.1.jsonl", "dziennik.jsonl", "projekty.1.jsonl", "projekty.jsonl"):  # config entries first
             try:
                 with open(base / name, encoding="utf-8") as f:
                     sys.stdout.write(f.read())
@@ -692,7 +708,11 @@ def _run(argv: list[str]) -> int:
     if not argv:
         raise AdminError("usage: piigate-admin set|restore|project-add|project-approve|history …")
     command, args = argv[0], argv[1:]
+    if env_get("PKEXEC_UID") is not None and command != "project-add":
+        raise AdminError(f"{command} runs through sudo only (not pkexec)")  # polkit's action is passwordless
     if command == "history":
+        if os.geteuid() == 0:
+            caller_uid("SUDO_UID")
         return history()
     if os.geteuid() != 0:
         raise AdminError("must run as root (through sudo)")

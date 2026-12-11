@@ -42,11 +42,17 @@ def verify_tree(plugin_root: str, ancestors: bool = True) -> str | None:
     if ancestors and (reason := check_ancestors(plugin_root)):
         return reason
     paths = [root, os.path.join(root, "config.json")]
+    def fail(e: OSError) -> None:
+        raise e  # an unlistable subtree must not be skipped silently
+
     for sub in ("lib", "bin"):
         top = os.path.join(root, sub)
         paths.append(top)
-        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
-            paths += [os.path.join(dirpath, n) for n in (*dirnames, *filenames)]
+        try:
+            for dirpath, dirnames, filenames in os.walk(top, onerror=fail, followlinks=False):
+                paths += [os.path.join(dirpath, n) for n in (*dirnames, *filenames)]
+        except OSError as e:
+            return f"{e.filename or top}: {e.strerror}"
     for path in paths:
         try:
             st = os.lstat(path)

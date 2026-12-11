@@ -55,8 +55,8 @@ class AdminCase(unittest.TestCase):
     def conf(self) -> dict:
         return json.loads((self.system / "config.json").read_text(encoding="utf-8"))
 
-    def journal(self) -> list[dict]:
-        text = (self.system / "historia" / "dziennik.jsonl").read_text(encoding="utf-8")
+    def journal(self, name: str = "dziennik") -> list[dict]:
+        text = (self.system / "historia" / f"{name}.jsonl").read_text(encoding="utf-8")
         return [json.loads(line) for line in text.splitlines()]
 
     def no_tmp(self):
@@ -212,7 +212,8 @@ class TestSet(AdminCase):
         (proj / ".claude" / "piigate.json").write_text("{}", encoding="utf-8")
         run("set", "consent=false")
         cid = self.journal()[0]["id"]
-        for cmd in (["set", "engine.threshold=0.4"], ["restore", cid, "consent=true"], ["project-approve", str(proj), "x+=y"]):
+        for cmd in (["set", "engine.threshold=0.4"], ["restore", cid, "consent=true"], ["project-approve", str(proj), "x+=y"],
+                    ["history"], ["bogus"]):
             for env in (pk, both):
                 code, _, err = run(*cmd, env=env)
                 self.assertEqual(code, 1, (cmd, env))
@@ -221,6 +222,14 @@ class TestSet(AdminCase):
         self.assertEqual(run("project-add", str(proj), env=both)[0], 1)
         self.assertEqual(run("project-add", str(proj), env={})[0], 1)
         self.assertEqual(run("project-add", str(proj), env=pk)[0], 0)
+
+    def test_history_needs_sudo_when_root(self):
+        run("set", "consent=false")
+        self.assertEqual(run("history", env={"PKEXEC_UID": str(UID)})[0], 1)
+        self.assertEqual(run("history", env={})[0], 1)  # root without sudo's uid
+        code, out, _ = run("history")
+        self.assertEqual(code, 0)
+        self.assertIn("consent=false", out)
 
     def test_argv_too_long(self):  # H
         code, _, err = run("set", "consent=false", "--opis", "x" * 299, *[f"sources.extensions+=.{'y' * 400}{i}" for i in range(23)])
@@ -280,11 +289,16 @@ class TestSet(AdminCase):
         run("project-add", str(proj))
         run("set", "consent=true")
         ids = [j["id"] for j in self.journal()]
-        self.assertEqual(len(ids), 4)
-        self.assertEqual(len(set(ids)), 4)
-        code, _, err = run("restore", ids[0], "consent=true")
-        self.assertEqual(code, 1)
-        self.assertIn("project entry", err)
+        self.assertEqual(len(ids), 2)  # project entries are in their own journal
+        pids = [json.loads(line)["id"] for line in (self.system / "historia" / "projekty.jsonl").read_text().splitlines()]
+        self.assertEqual(len(pids), 2)
+        self.assertEqual(len(set(ids + pids)), 4)
+        self.assertTrue(all(i.startswith("p-") for i in pids))
+        for pid in pids:
+            code, _, err = run("restore", pid, "consent=true")
+            self.assertEqual(code, 1)
+            self.assertIn("project entry", err)
+        self.assertEqual(sorted(p.name for p in (self.system / "historia").glob("2*.json")), sorted(f"{i}.json" for i in ids))  # no markers
 
     def test_two_writes_after_each_other(self):  # RF4
         run("set", "sources.extensions+=.aaa")
@@ -335,7 +349,8 @@ class TestSet(AdminCase):
 
     def test_wrapper_is_absolute_and_shellcheck_clean_text(self):
         text = (ROOT / "bin" / "piigate-admin").read_text(encoding="utf-8")
-        self.assertIn("exec /usr/bin/python3 -I", text)
+        self.assertIn("exec /usr/bin/python3 -I -B", text)
+        self.assertIn("umask 022", text)
 
 
 class TestProjects(AdminCase):
@@ -459,11 +474,27 @@ class TestProjects(AdminCase):
     def test_project_add_journal_is_bounded(self):  # G
         self.write({"directories": ["/secret-looking-path"], "tables": ["t1", "t2"]})
         run("project-add", str(self.proj))
-        entry = self.journal()[-1]
+        entry = self.journal("projekty")[-1]
         self.assertEqual(entry["ops"], [])
         self.assertEqual(entry["added"], {"directories": 1, "tables": 2})
         self.assertEqual(len(entry["sha256"]), 64)
         self.assertNotIn("secret-looking-path", json.dumps(entry))
+
+    def test_project_traffic_does_not_rotate_config_journal(self):  # 3
+        run("set", "consent=false")
+        before = (self.system / "historia" / "dziennik.jsonl").read_bytes()
+        with unittest.mock.patch.object(admin, "MAX_JOURNAL", 200):
+            for n in range(8):
+                self.write({"tables": [f"t{i}" for i in range(n + 1)]})
+                self.assertEqual(run("project-add", str(self.proj))[0], 0)
+        hist = self.system / "historia"
+        self.assertEqual((hist / "dziennik.jsonl").read_bytes(), before)
+        self.assertFalse((hist / "dziennik.1.jsonl").exists())
+        self.assertTrue((hist / "projekty.1.jsonl").exists())
+        self.assertEqual(stat.S_IMODE(os.stat(hist / "projekty.jsonl").st_mode), 0o600)
+        self.assertEqual([p.name for p in hist.glob("p-*")], [])
+        out = run("history")[1]
+        self.assertTrue(out.index("consent=false") < out.index("project-add"))  # config entries first
 
     def test_journal_rotation(self):  # G
         with unittest.mock.patch.object(admin, "MAX_JOURNAL", 300):
@@ -495,7 +526,7 @@ class TestProjects(AdminCase):
         expected = ["consent-=false", "directories-=/a", "directories+=/b", "patterns-=PATIENT_ID:ID[0-9]{1,8}", "tables+=t1"]
         self.assertEqual(run("project-approve", str(self.proj), *reversed(expected))[0], 0)
         self.assertEqual(self.snapshot()["approved"]["directories"], ["/b"])
-        self.assertEqual(self.journal()[-1]["ops"], sorted(expected))
+        self.assertEqual(self.journal("projekty")[-1]["ops"], sorted(expected))
 
     def test_project_approve_needs_snapshot_and_change(self):
         self.write({"directories": ["/a"]})
@@ -544,6 +575,27 @@ class TestTrustedTree(unittest.TestCase):  # A
         (self.root / "config.json").unlink()
         (self.root / "config.json").symlink_to(self.root / "bin/piigate-admin")
         self.assertIn("symlink", admin_main.verify_tree(str(self.root), ancestors=False))
+
+    def test_pycache(self):  # 2
+        self.assertIsNone(admin_main.verify_tree(str(self.root), ancestors=False))  # no __pycache__ at all
+        cache = self.root / "lib/piigate/__pycache__"
+        cache.mkdir()
+        cache.chmod(0o775)
+        (cache / "admin.cpython-314.pyc").write_bytes(b"x")
+        self.assertIn("writable", admin_main.verify_tree(str(self.root), ancestors=False))  # correct refusal
+        cache.chmod(0o755)
+        (cache / "admin.cpython-314.pyc").chmod(0o644)
+        self.assertIsNone(admin_main.verify_tree(str(self.root), ancestors=False))
+
+    def test_unlistable_subtree_refused(self):  # 4
+        sub = self.root / "lib/piigate/sealed"
+        sub.mkdir()
+        (sub / "x.py").write_text("x")
+        sub.chmod(0o000)
+        self.addCleanup(sub.chmod, 0o755)
+        if os.access(sub, os.R_OK):
+            self.skipTest("running as a user who can list anything")
+        self.assertIsNotNone(admin_main.verify_tree(str(self.root), ancestors=False))
 
     def test_missing_config_refused(self):
         (self.root / "config.json").unlink()
