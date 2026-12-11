@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # piigate-admin — the root helper, the only writer of /etc/piigate (run through `sudo -A`). Description: lib/piigate/admin.py.
 set -euo pipefail
 root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"

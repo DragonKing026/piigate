@@ -8,9 +8,9 @@ agent on the same Unix account can call it too, write any user file, plant symli
 Commands (exit 0 ok, 1 refused or failed, 2 usage):
 
     set <key>=<value> | <list>+=<item> | <list>-=<item> … [--opis <text>]
-    restore <id> [--opis <text>]
-    project-add <dir>                        (uid from PKEXEC_UID; additions only, otherwise refused)
-    project-approve <dir> <expected> …       (uid from SUDO_UID)
+    restore <id> <expected> … [--opis <text>]
+    project-add <dir>                        (via pkexec: PKEXEC_UID only; additions only, otherwise refused)
+    project-approve <dir> <expected> …       (via sudo: SUDO_UID only)
     history                                  (prints dziennik.jsonl; root only — the directory is 0700)
 
 `project-approve` `<expected>` is the human-visible description of the difference between the approved snapshot and
@@ -20,6 +20,15 @@ the string), patterns (value = `LABEL:pattern`), consent (value = `true`/`false`
 actual difference exactly — otherwise nothing is written (the file changed after the dialog was shown, or the caller
 lied). A difference containing control characters is refused: the dialog could not show it faithfully.
 
+`restore` `<expected>` is the diff from the CURRENT configuration to the restored one, in the Op syntax, compared on
+EFFECTIVE values (override, else the shipped default): a scalar that changes is `key=<new effective value>` (booleans
+true/false, numbers as JSON, strings literally, dict/argv as compact sorted JSON, `null`); an override that disappears
+shows as `key=<shipped default>`; list items that go are `key-=item`, items that come are `key+=item`. Order does not
+matter; an empty diff or any mismatch refuses. Project entries in the journal cannot be restored.
+
+Every journal id is unique (reserved as `historia/<id>.json` with O_EXCL; project entries leave an empty marker file).
+Every free-text value (argv values, --opis, paths, JSON strings) passes `_printable`: the dialog must not be spoofable.
+
 Layout under SYSTEM_DIR: `config.json` (0644, overrides only), `projekty/<key>.json` (0644, snapshots),
 `historia/<YYYYmmdd-HHMMSS>[-N].json` (0600, the configuration as it was BEFORE the change) and `historia/dziennik.jsonl`
 (0600, one JSON line per change). SYSTEM_DIR is 0755, `projekty/` 0755, `historia/` 0700. A lock file serialises writers.
@@ -27,6 +36,7 @@ Layout under SYSTEM_DIR: `config.json` (0644, overrides only), `projekty/<key>.j
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -39,15 +49,23 @@ from dataclasses import dataclass
 
 from . import FilterError, config, project, schema
 
-MAX_ARGV_BYTES = 64 * 1024
-MAX_PROJECT_FILE = 1024 * 1024
+MAX_ARGV_BYTES = 8 * 1024
+MAX_OPS = 24
+MAX_FILE = 1024 * 1024  # config, snapshots, history entries (root-written)
+MAX_PROJECT_FILE = project.MAX_FILE_SIZE  # a user-written project file
+MAX_LIST_ENTRIES = 200
+MAX_PROJECTS = 500
+MAX_JOURNAL = 1024 * 1024
 MAX_DESCRIPTION = 300
-KEY_RE = re.compile(r"[A-Za-z0-9_.]+")
-ID_RE = re.compile(r"\d{8}-\d{6}(?:-\d+)?")
+KEY_RE = re.compile(r"[A-Za-z0-9_.]+", re.ASCII)
+ID_RE = re.compile(r"\d{8}-\d{6}(?:-\d+)?", re.ASCII)
+UID_RE = re.compile(r"\d{1,10}", re.ASCII)
 ACTIONS = ("=", "+=", "-=")
 LIST_KINDS = ("path_list", "str_list", "regex_list")
-INT_RE = re.compile(r"-?\d{1,18}")
-FLOAT_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+INT_RE = re.compile(r"-?\d{1,18}", re.ASCII)
+FLOAT_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", re.ASCII)
+BAD_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp", "Mn", "Me"})
+BAD_CHARS = frozenset("\u115f\u1160\u3164\uffa0\u2800")
 
 
 class AdminError(Exception):
@@ -65,15 +83,42 @@ class Op:
 
 
 def _printable(text: str, what: str) -> None:
-    """No control, format or line-separator characters: the dialog must show exactly what is written."""
+    """The dialog must show exactly what is written: no control, format, private, unassigned, line-separator or combining
+    characters, no space but U+0020, no blank-looking letters, NFC only, no outer whitespace, no Latin mixed with
+    Cyrillic or Greek letters."""
+    if unicodedata.normalize("NFC", text) != text:
+        raise AdminError(f"{what}: not in Unicode normal form NFC")
+    if text != text.strip():
+        raise AdminError(f"{what}: leading or trailing whitespace is not allowed")
+    scripts = set()
     for ch in text:
-        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"):
-            raise AdminError(f"{what}: control or invisible character U+{ord(ch):04X} is not allowed")
+        cat = unicodedata.category(ch)
+        if cat in BAD_CATEGORIES or ch in BAD_CHARS or (cat == "Zs" and ch != " "):
+            raise AdminError(f"{what}: control, invisible or combining character U+{ord(ch):04X} is not allowed")
+        if ch.isalpha():
+            name = unicodedata.name(ch, "")
+            scripts.update(sc for sc in ("LATIN", "CYRILLIC", "GREEK") if name.startswith(sc))
+    if "LATIN" in scripts and len(scripts) > 1:
+        raise AdminError(f"{what}: Latin letters mixed with Cyrillic or Greek ones")
+
+
+def _printable_json(value, what: str) -> None:
+    if isinstance(value, str):
+        _printable(value, what)
+    elif isinstance(value, list):
+        for item in value:
+            _printable_json(item, what)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _printable(k, what)
+            _printable_json(v, what)
 
 
 def parse_ops(args: list[str]) -> list[Op]:
     """Splits every argument at the FIRST `=` (a `+`/`-` right before it makes the action `+=` / `-=`); the value is
     taken literally (spaces, `=`, Polish letters stay as they are)."""
+    if len(args) > MAX_OPS:
+        raise AdminError(f"at most {MAX_OPS} operations per call")
     ops = []
     for arg in args:
         i = arg.find("=")
@@ -121,9 +166,11 @@ def _scalar(setting: schema.Setting, op: Op):
         if kind == "argv" and v in ("", "null"):
             return None
         try:
-            return json.loads(v)
-        except ValueError:
+            value = json.loads(v)
+        except (ValueError, RecursionError):
             raise AdminError(f"{op.key}: JSON expected") from None
+        _printable_json(value, op.key)
+        return value
     return v  # str, choice, url, path (validated later by the schema)
 
 
@@ -220,7 +267,7 @@ def _ensure_dir(path, mode: int) -> None:
 
 
 def _read_nofollow(path, limit: int, dir_fd: int | None = None) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)  # NONBLOCK: a FIFO must not hang root
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -265,7 +312,7 @@ def _read_current() -> tuple[dict, bytes]:
         return {}, b"{}\n"
     try:
         config._check_owner()
-        raw = _read_nofollow(path, MAX_PROJECT_FILE)
+        raw = _read_nofollow(path, MAX_FILE)
         cfg = json.loads(raw.decode("utf-8"))
     except (ValueError, OSError) as e:
         raise AdminError(f"the existing system configuration is unreadable ({e})") from None
@@ -280,18 +327,29 @@ def _history_dir():
     return path
 
 
-def _new_id(directory) -> str:
+def _reserve_id(directory) -> str:
+    """A journal id nobody else has: `<id>.json` is created with O_EXCL (empty — a marker — until a saved configuration
+    replaces it)."""
     base = time.strftime("%Y%m%d-%H%M%S")
     candidate, n = base, 1
-    while os.path.lexists(os.path.join(directory, f"{candidate}.json")):
-        n += 1
-        candidate = f"{base}-{n}"
-    return candidate
+    while True:
+        try:
+            os.close(os.open(os.path.join(directory, f"{candidate}.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+            return candidate
+        except FileExistsError:
+            n += 1
+            candidate = f"{base}-{n}"
 
 
 def _log(directory, entry: dict) -> None:
     line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(os.path.join(directory, "dziennik.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    path = os.path.join(directory, "dziennik.jsonl")
+    try:
+        if os.lstat(path).st_size > MAX_JOURNAL:
+            os.replace(path, os.path.join(directory, "dziennik.1.jsonl"))  # one older generation
+    except FileNotFoundError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         os.fchmod(fd, 0o600)
         os.write(fd, line)
@@ -300,24 +358,25 @@ def _log(directory, entry: dict) -> None:
         os.close(fd)
 
 
-def _record(previous: bytes | None, description: str, ops: list[str], uid: int) -> str:
+def _record(previous: bytes | None, description: str, ops: list[str], uid: int, extra: dict | None = None) -> str:
     """History: the previous content (when there is one) under a fresh id plus a journal line. Caller holds the lock."""
     directory = _history_dir()
-    entry_id = _new_id(directory)
+    entry_id = _reserve_id(directory)
     if previous is not None:
         _atomic_write(directory, f"{entry_id}.json", previous, 0o600)
     _log(directory, {
         "id": entry_id, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "uid": uid,
-        "description": description, "ops": ops,
+        "description": description, "ops": ops, **(extra or {}),
     })  # fmt: skip
     return entry_id
 
 
-def _write_config_locked(cfg: dict, description: str, ops: list[Op], uid: int, previous: bytes, current: dict) -> str:
+def _write_config_locked(cfg: dict, description: str, ops: list[str], uid: int, previous: bytes, current: dict,
+                         extra: dict | None = None) -> str:
     _check_config(cfg)
     if cfg == current:
         raise AdminError("no change: the configuration already has these values")
-    entry_id = _record(previous, description, format_ops(ops), uid)
+    entry_id = _record(previous, description, ops, uid, extra)
     _atomic_write(config.SYSTEM_DIR, "config.json", _json_bytes(cfg), 0o644)
     return entry_id
 
@@ -326,36 +385,86 @@ def write_config(cfg: dict, description: str, ops: list[Op], uid: int) -> str:
     """Validates and atomically replaces config.json with `cfg` (the history keeps the previous one); returns the id."""
     with _locked():
         current, previous = _read_current()
-        return _write_config_locked(cfg, description, ops, uid, previous, current)
+        return _write_config_locked(cfg, description, format_ops(ops), uid, previous, current)
 
 
 def set_config(ops: list[Op], description: str, uid: int) -> str:
-    """Read-modify-write under one lock, so concurrent `set`s serialise."""
+    """Read-modify-write under one lock, so concurrent `set`s serialise. The journal keeps the full resulting list of
+    every list key touched (a list change starts from the shipped default, so the dialog's one item is not the whole)."""
     if not ops:
         raise AdminError("nothing to set")
     defaults = json.loads(config.DEFAULT_CONFIG.read_text(encoding="utf-8"))
     with _locked():
         current, previous = _read_current()
         new = apply_ops(current, ops, defaults)
-        return _write_config_locked(new, description, ops, uid, previous, current)
+        touched = {op.key: schema.get(new, op.key) for op in ops if op.action != "="}
+        return _write_config_locked(new, description, format_ops(ops), uid, previous, current, {"result": touched} if touched else None)
 
 
-def restore(entry_id: str, uid: int) -> str:
-    """config.json becomes the content saved in history entry `entry_id` (the state before that change)."""
+def _lookup(cfg: dict, key: str) -> tuple[bool, object]:
+    node: object = cfg
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def _fmt(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def config_diff(current: dict, target: dict, defaults: dict) -> list[str]:
+    """Op-syntax difference of the EFFECTIVE values (override, else shipped default) from `current` to `target`."""
+    out = []
+    for s in schema.SETTINGS:
+        have_c, cur = _lookup(current, s.key)
+        have_t, tgt = _lookup(target, s.key)
+        _, dflt = _lookup(defaults, s.key)
+        eff_c, eff_t = (cur if have_c else dflt), (tgt if have_t else dflt)
+        if s.kind in LIST_KINDS:
+            a, b = list(eff_c or []), list(eff_t or [])
+            out += [f"{s.key}-={x}" for x in a if x not in b] + [f"{s.key}+={x}" for x in b if x not in a]
+        elif json.dumps(eff_c, sort_keys=True) != json.dumps(eff_t, sort_keys=True):
+            out.append(f"{s.key}={_fmt(eff_t)}")
+    return sorted(out)
+
+
+def restore(entry_id: str, expected: list[str], uid: int, description: str = "") -> str:
+    """config.json becomes the content saved in history entry `entry_id` (the state before that change) — only when
+    `expected` is exactly the diff from the current configuration (see the module docstring)."""
     if not ID_RE.fullmatch(entry_id):
         raise AdminError(f"{entry_id!r}: not a history id")
+    defaults = json.loads(config.DEFAULT_CONFIG.read_text(encoding="utf-8"))
     with _locked():
         try:
-            raw = _read_nofollow(os.path.join(_history_dir(), f"{entry_id}.json"), MAX_PROJECT_FILE)
-            saved = json.loads(raw.decode("utf-8"))
+            raw = _read_nofollow(os.path.join(_history_dir(), f"{entry_id}.json"), MAX_FILE)
         except FileNotFoundError:
             raise AdminError(f"{entry_id}: no such history entry") from None
-        except (ValueError, OSError) as e:
+        except OSError as e:
             raise AdminError(f"{entry_id}: unreadable ({e})") from None
+        if not raw:
+            raise AdminError(f"{entry_id}: a project entry — it saved no configuration, nothing to restore")
+        try:
+            saved = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise AdminError(f"{entry_id}: unreadable") from None
         if not isinstance(saved, dict):
             raise AdminError(f"{entry_id}: not a JSON object")
         current, previous = _read_current()
-        return _write_config_locked(saved, f"restore {entry_id}", [], uid, previous, current)
+        _check_config(saved)
+        diff = config_diff(current, saved, defaults)
+        if not diff:
+            raise AdminError("nothing to restore: the entry has the same effective values as the current configuration")
+        for item in diff:
+            _printable(item, "difference")
+        if sorted(expected) != diff:
+            raise AdminError("refused: the described changes differ from the actual ones (the configuration changed?)")
+        return _write_config_locked(saved, description or f"restore {entry_id}", diff, uid, previous, current, {"restored": entry_id})
 
 
 # --- projects -----------------------------------------------------------------------------------------------
@@ -365,13 +474,38 @@ def _snapshot_path(root: str):
     return config.SYSTEM_DIR / "projekty" / f"{project._key(root)}.json"
 
 
-def _read_project_file(project_dir: str) -> tuple[str, dict]:
-    """(canonical root, validated current project data). `.claude` and the file are opened without following symlinks."""
-    root = os.path.realpath(project_dir)
+def _canonical(project_dir: str) -> str:
+    """The directory must be given in its canonical form: absolute, no symlink, no `..`, nothing the dialog could hide."""
+    if not os.path.isabs(project_dir):
+        raise AdminError(f"{project_dir!r}: an absolute path is required")
+    real = os.path.realpath(project_dir)
+    if real != project_dir:
+        raise AdminError(f"{project_dir!r}: not canonical — use {real}")
+    _printable(project_dir, "project directory")
+    return real
+
+
+def _open_dir_chain(root: str) -> int:
+    """Opens `root` component by component (O_DIRECTORY | O_NOFOLLOW from `/`): no symlink swap can redirect it."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        for part in root.split("/")[1:]:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_project_file(project_dir: str) -> tuple[str, dict]:
+    """(canonical root, validated current project data). Every component is opened without following symlinks."""
+    root = _canonical(project_dir)
+    try:
+        root_fd = _open_dir_chain(root)
     except OSError as e:
-        raise AdminError(f"{project_dir}: cannot open the directory ({e.strerror})") from None
+        raise AdminError(f"{root}: cannot open the directory ({e.strerror})") from None
     try:
         try:
             claude_fd = os.open(".claude", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
@@ -388,8 +522,11 @@ def _read_project_file(project_dir: str) -> tuple[str, dict]:
         os.close(root_fd)
     try:
         current = project.validate(json.loads(raw.decode("utf-8")), "project file")
-    except (ValueError, FilterError) as e:
+    except (ValueError, FilterError, RecursionError) as e:
         raise AdminError(f"{e}") from None
+    for field in project.LIST_FIELDS:
+        if len(current[field]) > MAX_LIST_ENTRIES:
+            raise AdminError(f"project file: `{field}` has more than {MAX_LIST_ENTRIES} entries")
     if patterns := [w["pattern"] for w in current["patterns"]]:
         if reason := schema.probe(patterns):
             raise AdminError(f"project file: {reason}")
@@ -398,7 +535,7 @@ def _read_project_file(project_dir: str) -> tuple[str, dict]:
 
 def _read_snapshot(root: str) -> dict | None:
     try:
-        raw = _read_nofollow(_snapshot_path(root), MAX_PROJECT_FILE)
+        raw = _read_nofollow(_snapshot_path(root), MAX_FILE)
     except FileNotFoundError:
         return None
     except OSError as e:
@@ -435,21 +572,42 @@ def _write_snapshot(root: str, current: dict) -> None:
     _atomic_write(directory, f"{project._key(root)}.json", data, 0o644)
 
 
+def _project_entry(uid: int, description: str, ops: list[str], extra: dict | None = None) -> None:
+    directory = _history_dir()
+    entry_id = _reserve_id(directory)
+    _log(directory, {
+        "id": entry_id, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "uid": uid,
+        "description": description, "ops": ops, **(extra or {}),
+    })  # fmt: skip
+
+
+def _project_count() -> int:
+    try:
+        return sum(1 for n in os.listdir(config.SYSTEM_DIR / "projekty") if n.endswith(".json"))
+    except FileNotFoundError:
+        return 0
+
+
 def project_add(project_dir: str, uid: int = 0) -> None:
-    """The project file becomes (part of) the approved snapshot — additions only; a removal or change is refused."""
+    """The project file becomes (part of) the approved snapshot — additions only; a removal or change is refused. It runs
+    without a password, so the journal gets only counts per field and a digest of the added entries."""
     root, current = _read_project_file(project_dir)
     with _locked():
         snapshot = _read_snapshot(root)
+        if snapshot is None and _project_count() >= MAX_PROJECTS:
+            raise AdminError(f"refused: already {MAX_PROJECTS} projects")
         diff = _diff(snapshot or project.validate({}, "empty"), current)
         if removed := [d for d in diff if _is_removal(d)]:
             raise AdminError("refused: the file removes or changes approved entries (a human must approve): " + "; ".join(removed[:5]))
         if snapshot is not None and not diff:
             return
         _write_snapshot(root, current)
-        _log(_history_dir(), {
-            "id": _new_id(_history_dir()), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "uid": uid,
-            "description": f"project-add {root}", "ops": diff,
-        })  # fmt: skip
+        counts: dict[str, int] = {}
+        for item in diff:
+            field = item.split("+=", 1)[0]
+            counts[field] = counts.get(field, 0) + 1
+        digest = hashlib.sha256("\n".join(diff).encode("utf-8")).hexdigest()
+        _project_entry(uid, f"project-add {root}", [], {"added": counts, "sha256": digest})
 
 
 def project_approve(project_dir: str, expected: list[str], uid: int = 0) -> None:
@@ -467,21 +625,35 @@ def project_approve(project_dir: str, expected: list[str], uid: int = 0) -> None
         if sorted(expected) != diff:
             raise AdminError("refused: the described changes differ from the actual ones; the file may have changed")
         _write_snapshot(root, current)
-        _log(_history_dir(), {
-            "id": _new_id(_history_dir()), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "uid": uid,
-            "description": f"project-approve {root}", "ops": diff,
-        })  # fmt: skip
+        _project_entry(uid, f"project-approve {root}", diff)
 
 
 # --- command line -------------------------------------------------------------------------------------------
 
 
+def env_get(name: str) -> str | None:
+    return os.environ.get(name)
+
+
 def caller_uid(var: str) -> int:
     """uid of the human behind sudo / pkexec; refuses anything that is not a plain non-negative integer."""
-    raw = os.environ.get(var, "")
-    if not re.fullmatch(r"\d{1,10}", raw):
+    raw = env_get(var) or ""
+    if not UID_RE.fullmatch(raw):
         raise AdminError(f"{var} is not set to a user id (run through sudo/pkexec)")
     return int(raw)
+
+
+def _caller_for(command: str) -> int:
+    """polkit's allow_active action would let `pkexec piigate-admin set …` run without a password: pkexec may only
+    ever start `project-add`, and sudo may start everything but that."""
+    via_pkexec, via_sudo = env_get("PKEXEC_UID") is not None, env_get("SUDO_UID") is not None
+    if command == "project-add":
+        if via_sudo:
+            raise AdminError("project-add runs through pkexec only")
+        return caller_uid("PKEXEC_UID")
+    if via_pkexec:
+        raise AdminError(f"{command} runs through sudo only (not pkexec)")
+    return caller_uid("SUDO_UID")
 
 
 def _split_description(args: list[str]) -> tuple[list[str], str]:
@@ -502,11 +674,14 @@ def _split_description(args: list[str]) -> tuple[list[str], str]:
 
 
 def history() -> int:
+    base = config.SYSTEM_DIR / "historia"
     try:
-        with open(config.SYSTEM_DIR / "historia" / "dziennik.jsonl", encoding="utf-8") as f:
-            sys.stdout.write(f.read())
-    except FileNotFoundError:
-        return 0
+        for name in ("dziennik.1.jsonl", "dziennik.jsonl"):
+            try:
+                with open(base / name, encoding="utf-8") as f:
+                    sys.stdout.write(f.read())
+            except FileNotFoundError:
+                continue
     except PermissionError:
         print("piigate-admin: the history is readable by root only — run it through sudo", file=sys.stderr)
         return 1
@@ -521,38 +696,40 @@ def _run(argv: list[str]) -> int:
         return history()
     if os.geteuid() != 0:
         raise AdminError("must run as root (through sudo)")
+    if command not in ("set", "restore", "project-add", "project-approve"):
+        raise AdminError(f"{command}: unknown command")
+    uid = _caller_for(command)
     if command == "set":
         rest, description = _split_description(args)
-        ops = parse_ops(rest)
-        entry = set_config(ops, description, caller_uid("SUDO_UID"))
-        print(f"ok {entry}")
+        print(f"ok {set_config(parse_ops(rest), description, uid)}")
     elif command == "restore":
         rest, description = _split_description(args)
-        if len(rest) != 1:
-            raise AdminError("usage: restore <id>")
-        print(f"ok {restore(rest[0], caller_uid('SUDO_UID'))}")
+        if len(rest) < 2 or len(rest) > MAX_OPS + 1:
+            raise AdminError("usage: restore <id> <expected change>… [--opis <text>]")
+        print(f"ok {restore(rest[0], rest[1:], uid, description)}")
     elif command == "project-add":
         if len(args) != 1:
             raise AdminError("usage: project-add <dir>")
-        project_add(args[0], caller_uid("PKEXEC_UID"))
-        print("ok")
-    elif command == "project-approve":
-        if len(args) < 2:
-            raise AdminError("usage: project-approve <dir> <expected change>…")
-        project_approve(args[0], args[1:], caller_uid("SUDO_UID"))
+        project_add(args[0], uid)
         print("ok")
     else:
-        raise AdminError(f"{command}: unknown command")
+        if not 2 <= len(args) <= MAX_OPS + 1:
+            raise AdminError("usage: project-approve <dir> <expected change>…")
+        project_approve(args[0], args[1:], uid)
+        print("ok")
     return 0
 
 
 def main(argv: list[str]) -> int:
     try:
         if sum(len(a.encode("utf-8", "surrogateescape")) for a in argv) > MAX_ARGV_BYTES:
-            raise AdminError("arguments longer than 64 KiB")
+            raise AdminError(f"arguments longer than {MAX_ARGV_BYTES // 1024} KiB")
         return _run(argv)
     except AdminError as e:
         print(f"piigate-admin: {e}", file=sys.stderr)
+        return 1
+    except (RecursionError, MemoryError):
+        print("piigate-admin: input too deeply nested or too large", file=sys.stderr)
         return 1
     except OSError as e:
         print(f"piigate-admin: I/O error: {e.strerror or type(e).__name__}", file=sys.stderr)

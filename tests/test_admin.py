@@ -17,6 +17,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 ROOT = TESTS_DIR.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
+import admin_main  # noqa: E402
 from piigate import admin, config, project  # noqa: E402
 
 REAL_CALLER_UID = admin.caller_uid
@@ -24,7 +25,14 @@ TMP = Path(tempfile.mkdtemp(prefix="piigate-admin-test-"))
 UID = os.getuid()
 
 
-def run(*argv: str) -> tuple[int, str, str]:
+ENV: dict = {}
+
+
+def run(*argv: str, env: dict | None = None) -> tuple[int, str, str]:
+    """Runs the CLI; by default as sudo does it (SUDO_UID), project-add as pkexec does (PKEXEC_UID)."""
+    global ENV
+    key = "PKEXEC_UID" if argv[:1] == ("project-add",) else "SUDO_UID"
+    ENV = {key: str(UID)} if env is None else env
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         code = admin.main(list(argv))
@@ -38,7 +46,7 @@ class AdminCase(unittest.TestCase):
             unittest.mock.patch.object(config, "SYSTEM_DIR", self.system),
             unittest.mock.patch.object(config, "SYSTEM_OWNER_UID", UID),
             unittest.mock.patch.object(os, "geteuid", lambda: 0),
-            unittest.mock.patch.object(admin, "caller_uid", lambda var: UID),
+            unittest.mock.patch.object(admin, "env_get", lambda name: ENV.get(name)),
         ]
         for p in self.patches:
             p.start()
@@ -69,6 +77,45 @@ class TestOps(unittest.TestCase):
         for bad in ("noequals", "=x", "bad key=1", "a=b\nc", "a=b\x1b[31m", "a=b‮c"):
             with self.assertRaises(admin.AdminError, msg=bad):
                 admin.parse_ops([bad])
+
+    def test_printable_classes(self):  # E: one example per rejected class
+        rejected = {
+            "Cc tab": "a\tb", "Cf zero width": "a\u200bb", "Cf RLO": "a\u202eb", "Co private": "a\ue000b",
+            "Cs surrogate": "a\udc80b", "Cn unassigned": "a\u0378b", "Zl": "a\u2028b", "Zp": "a\u2029b",
+            "Mn combining": "e\u0301", "Me enclosing": "a\u20ddb", "Zs nbsp": "a\u00a0b", "Zs ideographic": "a\u3000b",
+            "hangul filler 115F": "a\u115fb", "hangul filler 1160": "a\u1160b", "3164": "a\u3164b", "FFA0": "a\uffa0b",
+            "braille blank": "a\u2800b", "not NFC": "\u1100\u1161", "leading space": " ab",
+            "trailing space": "ab ", "latin+cyrillic": "p\u0430ypal", "latin+greek": "a\u03b1",
+        }
+        for name, value in rejected.items():
+            with self.assertRaises(admin.AdminError, msg=name):
+                admin._printable(value, "x")
+        import unicodedata
+
+        self.assertNotEqual(unicodedata.normalize("NFC", "\u1100\u1161"), "\u1100\u1161")
+        for ok in ("~/Dokumenty/Klient Łódź", "ąęłóśżźćń ĄĘŁÓŚŻŹĆŃ", "Привет мир", "αβγ", "a b", ""):
+            admin._printable(ok, "x")
+
+    def test_json_values_checked_recursively(self):
+        for bad in ('{"a": ["x\\u202ey"]}', '{"k\\u200b": "v"}'):
+            with self.assertRaises(admin.AdminError, msg=bad):
+                admin.apply_ops({}, admin.parse_ops([f"text.labels={bad}"]))
+        self.assertEqual(admin.apply_ops({}, admin.parse_ops(['text.labels={"a":"b"}']))["text"]["labels"], {"a": "b"})
+        with self.assertRaises(admin.AdminError):
+            admin.apply_ops({}, admin.parse_ops(["text.labels=" + "[" * 5000]))
+
+    def test_ascii_digits_only(self):
+        for bad in ("\u0663\u0662", "\uff11"):  # Arabic-Indic, fullwidth digits
+            self.assertIsNone(admin.INT_RE.fullmatch(bad))
+            self.assertIsNone(admin.FLOAT_RE.fullmatch(bad))
+            self.assertIsNone(admin.ID_RE.fullmatch(bad * 4 + "-" + bad * 3))
+            self.assertIsNone(admin.UID_RE.fullmatch(bad))
+
+    def test_op_count_limit(self):  # H
+        ok = [f"sources.extensions+=.e{i}" for i in range(admin.MAX_OPS)]
+        self.assertEqual(len(admin.parse_ops(ok)), admin.MAX_OPS)
+        with self.assertRaises(admin.AdminError):
+            admin.parse_ops([*ok, "consent=false"])
 
     def test_apply_ops(self):
         cfg = admin.apply_ops({}, admin.parse_ops(["consent=false", "engine.threshold=0.3", "sources.public_repo_min_age_h=5"]))
@@ -149,31 +196,95 @@ class TestSet(AdminCase):
         self.assertFalse(self.system.exists())
 
     def test_caller_uid_parsing(self):
-        for bad in ("", "-1", "abc", "1e3", "12345678901"):
-            with unittest.mock.patch.dict(os.environ, {"SUDO_UID": bad}), self.assertRaises(admin.AdminError, msg=bad):
-                REAL_CALLER_UID("SUDO_UID")
-        with unittest.mock.patch.dict(os.environ, {"SUDO_UID": "1000"}):
-            self.assertEqual(REAL_CALLER_UID("SUDO_UID"), 1000)
-        with unittest.mock.patch.object(admin, "caller_uid", REAL_CALLER_UID), unittest.mock.patch.dict(os.environ, {"SUDO_UID": "x"}):
-            self.assertEqual(run("set", "consent=false")[0], 1)
+        for bad in ("", "-1", "abc", "1e3", "12345678901", "\u0661\u0662"):
+            with unittest.mock.patch.object(admin, "env_get", lambda name, bad=bad: bad), self.assertRaises(admin.AdminError, msg=bad):
+                admin.caller_uid("SUDO_UID")
+        with unittest.mock.patch.object(admin, "env_get", lambda name: "1000"):
+            self.assertEqual(admin.caller_uid("SUDO_UID"), 1000)
+        self.assertEqual(run("set", "consent=false", env={"SUDO_UID": "x"})[0], 1)
+        self.assertEqual(run("set", "consent=false", env={})[0], 1)
 
-    def test_argv_too_long(self):
-        code, _, err = run("set", "consent=false", "--opis", "x" * 70000)
+    def test_pkexec_sudo_guard(self):  # F
+        both = {"SUDO_UID": str(UID), "PKEXEC_UID": str(UID)}
+        pk = {"PKEXEC_UID": str(UID)}
+        proj = Path(tempfile.mkdtemp(dir=TMP, prefix="proj-"))
+        (proj / ".claude").mkdir()
+        (proj / ".claude" / "piigate.json").write_text("{}", encoding="utf-8")
+        run("set", "consent=false")
+        cid = self.journal()[0]["id"]
+        for cmd in (["set", "engine.threshold=0.4"], ["restore", cid, "consent=true"], ["project-approve", str(proj), "x+=y"]):
+            for env in (pk, both):
+                code, _, err = run(*cmd, env=env)
+                self.assertEqual(code, 1, (cmd, env))
+        self.assertEqual(self.conf(), {"consent": False})
+        self.assertEqual(run("project-add", str(proj), env={"SUDO_UID": str(UID)})[0], 1)  # sudo may not run project-add
+        self.assertEqual(run("project-add", str(proj), env=both)[0], 1)
+        self.assertEqual(run("project-add", str(proj), env={})[0], 1)
+        self.assertEqual(run("project-add", str(proj), env=pk)[0], 0)
+
+    def test_argv_too_long(self):  # H
+        code, _, err = run("set", "consent=false", "--opis", "x" * 299, *[f"sources.extensions+=.{'y' * 400}{i}" for i in range(23)])
         self.assertEqual(code, 1)
-        self.assertIn("64 KiB", err)
+        self.assertIn("8 KiB", err)
+        code, _, err = run("set", *[f"sources.extensions+=.e{i}" for i in range(25)])
+        self.assertEqual(code, 1)
+        self.assertIn("at most", err)
+        self.assertFalse((self.system / "config.json").exists())
 
-    def test_restore(self):
+    def test_journal_records_full_list_result(self):  # B
+        run("set", "sources.extensions+=.zzz")
+        entry = self.journal()[0]
+        self.assertEqual(entry["ops"], ["sources.extensions+=.zzz"])
+        self.assertEqual(entry["result"], {"sources.extensions": self.conf()["sources"]["extensions"]})
+        self.assertGreater(len(entry["result"]["sources.extensions"]), 1)  # defaults came along
+
+    def test_restore(self):  # C
         run("set", "consent=false")
         run("set", "engine.threshold=0.4")
         journal = self.journal()
-        code, out, _ = run("restore", journal[1]["id"])
-        self.assertEqual(code, 0, out)
+        self.assertEqual(run("restore", journal[1]["id"])[0], 1)  # the diff is mandatory
+        self.assertEqual(run("restore", journal[1]["id"], "engine.threshold=0.4")[0], 1)  # wrong direction
+        self.assertEqual(run("restore", journal[1]["id"], "engine.threshold=0.5", "consent=true")[0], 1)  # extra
+        self.assertEqual(self.conf(), {"consent": False, "engine": {"threshold": 0.4}})
+        self.assertEqual(len(self.journal()), 2)
+        default = json.loads(config.DEFAULT_CONFIG.read_text(encoding="utf-8"))["engine"]["threshold"]
+        code, out, err = run("restore", journal[1]["id"], f"engine.threshold={default}", "--opis", "undo threshold")
+        self.assertEqual(code, 0, err)
         self.assertEqual(self.conf(), {"consent": False})
         journal = self.journal()
         self.assertEqual(len(journal), 3)
-        self.assertTrue(journal[2]["description"].startswith("restore "))
-        self.assertEqual(run("restore", "../../etc/passwd")[0], 1)
-        self.assertEqual(run("restore", "20200101-000000")[0], 1)
+        self.assertEqual(journal[2]["description"], "undo threshold")
+        self.assertEqual(journal[2]["ops"], [f"engine.threshold={default}"])
+        self.assertEqual(journal[2]["restored"], journal[1]["id"])
+        self.assertEqual(run("restore", "../../etc/passwd", "a=b")[0], 1)
+        self.assertEqual(run("restore", "20200101-000000", "a=b")[0], 1)
+        self.assertEqual(run("restore", journal[2]["id"], "consent=false")[0], 1)  # equal to current -> nothing to restore
+
+    def test_restore_list_diff(self):
+        run("set", "sources.extensions+=.aaa")
+        run("set", "sources.extensions+=.bbb")
+        first = self.journal()[1]["id"]  # state before the second change: only .aaa added
+        self.assertEqual(run("restore", first, "sources.extensions+=.bbb")[0], 1)
+        self.assertEqual(run("restore", first)[0], 1)
+        self.assertEqual(run("restore", first, "sources.extensions-=.bbb", "sources.extensions-=.ccc")[0], 1)
+        self.assertEqual(run("restore", first, "sources.extensions-=.bbb")[0], 0)
+        self.assertNotIn(".bbb", self.conf()["sources"]["extensions"])
+
+    def test_restore_refuses_project_entries_and_ids_are_unique(self):  # I
+        proj = Path(tempfile.mkdtemp(dir=TMP, prefix="proj-"))
+        (proj / ".claude").mkdir()
+        (proj / ".claude" / "piigate.json").write_text(json.dumps({"directories": ["/a"]}), encoding="utf-8")
+        self.assertEqual(run("project-add", str(proj))[0], 0)
+        run("set", "consent=false")
+        (proj / ".claude" / "piigate.json").write_text(json.dumps({"directories": ["/a", "/b"]}), encoding="utf-8")
+        run("project-add", str(proj))
+        run("set", "consent=true")
+        ids = [j["id"] for j in self.journal()]
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(len(set(ids)), 4)
+        code, _, err = run("restore", ids[0], "consent=true")
+        self.assertEqual(code, 1)
+        self.assertIn("project entry", err)
 
     def test_two_writes_after_each_other(self):  # RF4
         run("set", "sources.extensions+=.aaa")
@@ -285,14 +396,85 @@ class TestProjects(AdminCase):
         (self.proj / ".claude").symlink_to(real)
         self.assertEqual(run("project-add", str(self.proj))[0], 1)
 
-    def test_project_add_canonicalises(self):
+    def test_project_dir_must_be_canonical_and_printable(self):  # D
         self.write({"directories": ["/a"]})
         alias = TMP / "alias-link"
         if alias.is_symlink():
             alias.unlink()
         alias.symlink_to(self.proj)
-        self.assertEqual(run("project-add", str(alias))[0], 0)
+        code, _, err = run("project-add", str(alias))
+        self.assertEqual(code, 1)
+        self.assertIn(os.path.realpath(self.proj), err)  # names the canonical path
+        self.assertEqual(run("project-add", ".claude/..")[0], 1)
+        self.assertEqual(run("project-add", f"{self.proj}/")[0], 1)
+        self.assertEqual(run("project-add", f"{self.proj}/../{self.proj.name}")[0], 1)
+        spoof = TMP / "pr\u202eoj"  # a real directory whose name would spoof the dialog
+        (spoof / ".claude").mkdir(parents=True)
+        (spoof / ".claude" / "piigate.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(run("project-add", str(spoof))[0], 1)
+        self.assertEqual(run("project-approve", str(spoof), "directories-=/a")[0], 1)
+        self.assertEqual(run("project-add", str(self.proj))[0], 0)
         self.assertEqual(self.snapshot()["path"], os.path.realpath(self.proj))
+
+    def test_project_add_fifo_refused_quickly(self):  # G
+        fifo = self.proj / ".claude" / "piigate.json"
+        os.mkfifo(fifo)
+        result = []
+        t = threading.Thread(target=lambda: result.append(run("project-add", str(self.proj))[0]), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "root hung on a FIFO")
+        self.assertEqual(result, [1])
+
+    def test_project_add_size_and_list_caps(self):  # G
+        path = self.proj / ".claude" / "piigate.json"
+        path.write_text(json.dumps({"directories": ["/a"], "_description": "x" * project.MAX_FILE_SIZE}), encoding="utf-8")
+        code, _, err = run("project-add", str(self.proj))
+        self.assertEqual(code, 1)
+        self.assertIn("larger than", err)
+        self.write({"directories": [f"/d{i}" for i in range(admin.MAX_LIST_ENTRIES)]})
+        self.assertEqual(run("project-add", str(self.proj))[0], 0)
+        self.write({"directories": [f"/d{i}" for i in range(admin.MAX_LIST_ENTRIES + 1)]})
+        code, _, err = run("project-add", str(self.proj))
+        self.assertEqual(code, 1)
+        self.assertIn("more than", err)
+        self.assertEqual(len(self.snapshot()["approved"]["directories"]), admin.MAX_LIST_ENTRIES)
+
+    def test_project_count_cap(self):  # G
+        with unittest.mock.patch.object(admin, "MAX_PROJECTS", 2):
+            for n in range(3):
+                d = Path(tempfile.mkdtemp(dir=TMP, prefix="many-"))
+                (d / ".claude").mkdir()
+                (d / ".claude" / "piigate.json").write_text(json.dumps({"tables": [f"t{n}"]}), encoding="utf-8")
+                code, _, err = run("project-add", str(d))
+                self.assertEqual(code, 0 if n < 2 else 1, err)
+            self.write({"tables": ["again"]})  # an already known project may still add entries
+            self.assertEqual(run("project-add", str(d))[0], 1)  # (d is the refused 3rd one: still new)
+            first = next((self.system / "projekty").glob("*.json"))
+            snap = json.loads(first.read_text(encoding="utf-8"))
+            path = snap["path"]
+            (Path(path) / ".claude" / "piigate.json").write_text(json.dumps({"tables": [*snap["approved"]["tables"], "t9"]}), encoding="utf-8")
+            self.assertEqual(run("project-add", path)[0], 0)
+
+    def test_project_add_journal_is_bounded(self):  # G
+        self.write({"directories": ["/secret-looking-path"], "tables": ["t1", "t2"]})
+        run("project-add", str(self.proj))
+        entry = self.journal()[-1]
+        self.assertEqual(entry["ops"], [])
+        self.assertEqual(entry["added"], {"directories": 1, "tables": 2})
+        self.assertEqual(len(entry["sha256"]), 64)
+        self.assertNotIn("secret-looking-path", json.dumps(entry))
+
+    def test_journal_rotation(self):  # G
+        with unittest.mock.patch.object(admin, "MAX_JOURNAL", 300):
+            for n in range(6):
+                self.assertEqual(run("set", f"sources.extensions+=.r{n}")[0], 0)
+        hist = self.system / "historia"
+        self.assertTrue((hist / "dziennik.1.jsonl").exists())
+        self.assertEqual(stat.S_IMODE(os.stat(hist / "dziennik.1.jsonl").st_mode), 0o600)
+        total = len((hist / "dziennik.1.jsonl").read_text().splitlines()) + len((hist / "dziennik.jsonl").read_text().splitlines())
+        self.assertLessEqual(total, 6)
+        self.assertGreaterEqual(total, 2)
 
     def test_project_approve_mismatch(self):
         self.write({"directories": ["/a", "/b"]})
@@ -326,6 +508,64 @@ class TestProjects(AdminCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("must run as root", res.stderr)
         self.assertNotIn("Traceback", res.stderr)
+
+
+class TestTrustedTree(unittest.TestCase):  # A
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(dir=TMP, prefix="plugin-"))
+        for d in ("lib/piigate", "bin"):
+            (self.root / d).mkdir(parents=True)
+        for f in ("lib/admin_main.py", "lib/piigate/admin.py", "bin/piigate-admin", "config.json"):
+            (self.root / f).write_text("x", encoding="utf-8")
+        for p in [self.root, *self.root.rglob("*")]:
+            p.chmod(0o755 if p.is_dir() else 0o644)
+        patch = unittest.mock.patch.object(admin_main, "TRUSTED_UID", UID)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_good_tree(self):
+        self.assertIsNone(admin_main.verify_tree(str(self.root), ancestors=False))
+
+    def test_foreign_owner_refused(self):
+        with unittest.mock.patch.object(admin_main, "TRUSTED_UID", UID + 1):
+            self.assertIn("not owned", admin_main.verify_tree(str(self.root), ancestors=False))
+
+    def test_group_writable_refused(self):
+        (self.root / "lib").chmod(0o775)
+        self.assertIn("writable", admin_main.verify_tree(str(self.root), ancestors=False))
+        (self.root / "lib").chmod(0o755)
+        (self.root / "lib/piigate/admin.py").chmod(0o646)
+        self.assertIn("writable", admin_main.verify_tree(str(self.root), ancestors=False))
+
+    def test_symlink_in_tree_refused(self):
+        (self.root / "lib/piigate/evil.py").symlink_to(self.root / "config.json")
+        self.assertIn("symlink", admin_main.verify_tree(str(self.root), ancestors=False))
+        (self.root / "lib/piigate/evil.py").unlink()
+        (self.root / "config.json").unlink()
+        (self.root / "config.json").symlink_to(self.root / "bin/piigate-admin")
+        self.assertIn("symlink", admin_main.verify_tree(str(self.root), ancestors=False))
+
+    def test_missing_config_refused(self):
+        (self.root / "config.json").unlink()
+        self.assertIsNotNone(admin_main.verify_tree(str(self.root), ancestors=False))
+
+    def test_ancestors(self):
+        self.assertIsNotNone(admin_main.verify_tree(str(self.root)))  # /tmp is world-writable: refused
+        with unittest.mock.patch.object(admin_main, "TRUSTED_UID", 0):
+            self.assertIsNone(admin_main.check_ancestors("/usr/lib"))
+            self.assertIn("writable", admin_main.check_ancestors(str(TMP)))  # /tmp is world-writable
+
+    def test_main_checks_only_as_root(self):
+        with unittest.mock.patch.object(os, "geteuid", lambda: 0), unittest.mock.patch.object(admin_main, "verify_tree", lambda root: "boom"):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(admin_main.main(), 1)
+            self.assertIn("not trusted", err.getvalue())
+        empty = Path(tempfile.mkdtemp(dir=TMP, prefix="etc-"))
+        with unittest.mock.patch.object(os, "geteuid", lambda: 1000), unittest.mock.patch.object(admin_main, "verify_tree", lambda root: "boom"), \
+                unittest.mock.patch.object(config, "SYSTEM_DIR", empty), unittest.mock.patch.object(sys, "argv", ["x", "history"]), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(admin_main.main(), 0)  # not root: no tree check, history just works
 
 
 if __name__ == "__main__":
