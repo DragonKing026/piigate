@@ -124,8 +124,12 @@ class Store:
         for p in self.dir.iterdir():
             with contextlib.suppress(OSError):
                 st = p.lstat()
-                if stat.S_ISREG(st.st_mode) and st.st_mtime < limit:
-                    p.unlink()
+                if not (stat.S_ISREG(st.st_mode) and st.st_mtime < limit):
+                    continue
+                # a lock whose .json still exists is in use: unlinking it would let two processes lock different inodes
+                if p.name.endswith(".json.lock") and p.with_suffix("").exists():
+                    continue
+                p.unlink()
 
     @contextlib.contextmanager
     def _locked(self):
