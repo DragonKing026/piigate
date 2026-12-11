@@ -1109,6 +1109,35 @@ class TestIssueRegressions(Base):
         self.deny("mkdir d; sh -c 'psql -c \"select f(+a)\"'")
         self.allow("echo x > /dev/null; docker exec c sh -c 'psql -c \"select string_agg(a, \\\",\\\") from t\"' 2>&1")
 
+    def test_34_no_assignment_and_only_plain_flags_before_the_dash_c_script(self):
+        """An assignment (`PS4=… sh -x`) or a flag that reads more code (`-x`, `-s`, `-i`, `-l`, `-o`, `-O`, `--rcfile`), or a
+        `-c` that follows a file operand (`sh /dev/stdin -c`) ends the exception (review of 7340b53)."""
+        q = "*(e:id:)"
+        ps4 = "PS4='$(/usr/bin/z?h -fc \"print e_*(e:\\\"echo PWN >&2\\\":)\")'"
+        for command in (
+            f"{ps4} sh -xc 'true'",
+            f"{ps4} bash -xc 'true'",
+            f"{ps4}; export PS4; sh -xc 'true'",
+            f"X=1 sh -c 'psql <<S\nselect {q}\nS'",
+            f"X=1 docker exec -i c sh -c 'psql -At' <<'S'\nselect {q}\nS",
+            f"bash ./run.sh -c '{q}'",
+            f"sh -- /dev/stdin -c <<'X'\n{q}\nX",
+            f"sh /dev/fd/0 -c <<'X'\n{q}\nX",
+            f"echo '{q}' | sh /dev/stdin -c",
+            f"sh -x -c '{q}'",
+            f"sh -lc '{q}'",
+            f"sh -o xtrace -c '{q}'",
+            f"bash --rcfile f -c '{q}'",
+        ):
+            with self.subTest(command):
+                self.deny(command)
+        for command in (
+            "sh -ec 'psql -c \"select string_agg(a, \\\",\\\" order by b)\"'",
+            "sh -euc 'psql -c \"select string_agg(a, \\\",\\\" order by b)\"'",
+        ):
+            with self.subTest(command):
+                self.allow(command)
+
     def test_34_a_word_that_only_looks_like_a_qualifier_in_sql_for_a_known_program_is_allowed(self):
         self.allow("docker exec -i c sh -c 'psql -At' <<'SQL'\nSELECT source, string_agg(a, ',' ORDER BY b) FROM t WHERE source='x' GROUP BY source;\nSQL")
         self.allow("docker exec -i c sh -c 'psql -At' <<'SQL'\nSELECT eval, string_agg(a, ',' ORDER BY b) FROM t;\nSQL")

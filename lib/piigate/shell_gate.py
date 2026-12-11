@@ -1650,8 +1650,6 @@ class AstGate(gate.Gate):
         "seq", "expr", "uname", "id", "whoami", "hostname", "tr", "column", "fold", "rev",
         "od", "hexdump", "strings", "base64", "md5sum", "sha1sum", "sha256sum", "sha512sum", "b2sum", "cksum",
     })
-    # an assignment that changes how a command name is looked up or what a shell reads at start
-    LOOKUP_VARIABLES = frozenset({"PATH", "path", "ENV", "BASH_ENV", "ZDOTDIR", "SHELL", "FPATH", "fpath"})
     _BARE_NAME = re.compile(r"(?:/bin/|/usr/bin/|/usr/local/bin/)?([A-Za-z0-9_+-]+)")
     _EXEC_OPTIONS = frozenset({"-i", "-t", "-T", "-it", "-ti", "--interactive", "--tty", "--no-TTY", "-d", "--detach"})
     _EXEC_VALUE_OPTIONS = frozenset({"-u", "--user", "-w", "--workdir", "-e", "--env"})
@@ -1686,12 +1684,12 @@ class AstGate(gate.Gate):
         program? The command word must be written literally and stand first (no `sudo`, `env`, `exec -a`, `ssh`, `xterm -e`…)."""
         if c.opaque_code or c.loop_var or c.declared:
             return False
-        if any(a.name in self.LOOKUP_VARIABLES or a.name.startswith("LD_") for a in c.assigns):
-            return False  # `PATH=/tmp/x:$PATH sh -c …`, `path=(…)`: `sh` may be another program
+        if c.assigns:
+            return False  # any assignment: `PATH=…`, `PS4=…` (`sh -x`), `IFS`, `SHELLOPTS`… changes what a shell or program does
         if not self._reads_only(c):
             return False
         if not c.argv:
-            return bool(c.assigns)
+            return False
         name = self._literal_name(c.argv[0])
         if name is None:
             return False
@@ -1720,10 +1718,18 @@ class AstGate(gate.Gate):
             args = words[i + 2 :]
         else:
             args = c.argv[1:]
-        if name in self.NON_ZSH_SHELLS:  # only a script given by `-c` (the tree walks it); a file, stdin or `-s` is a script nobody read
-            flags = [w.text for w in args if w.static and w.text.startswith("-") and not w.text.startswith("--")]
-            if not any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", f) for f in flags) or any("s" in f[1:] for f in flags):
+        if name in self.NON_ZSH_SHELLS:
+            # only a script given by `-c`, found as the tree finds it (`shell._script_words`: flags before the first operand),
+            # with no flag but `-c` / `-e` / `-u` (`-x` runs PS4, `-s`, `-i`, `-l`, `-o`, `-O`, `--rcfile` read more code)
+            shell_words = [shell.Word(name, "none", False), *args]
+            found = shell._script_words(shell_words)
+            if found is None or not found[1]:
                 return False
+            for w in shell_words[1:]:
+                if w is found[1][0]:
+                    break
+                if not w.static or not re.fullmatch(r"-[ceu]+", w.text):
+                    return False
         return name in self.NON_ZSH_SHELLS or name in self.DATA_PROGRAMS or name in self.DATA_EXTERNAL
 
     def _zsh_syntax(self, command: str) -> str | None:
