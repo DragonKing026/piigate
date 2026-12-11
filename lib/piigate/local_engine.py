@@ -67,7 +67,9 @@ class ModelError(Exception):
 
 def models_dir() -> Path:
     """<data dir>/models: PIIGATE_DATA_DIR (tests), else $XDG_DATA_HOME/piigate, else ~/.local/share/piigate."""
-    if config.env("PIIGATE_DATA_DIR"):
+    if config.system_mode():
+        base = config.data_dir()  # no environment, no $HOME
+    elif config.env("PIIGATE_DATA_DIR"):
         base = Path(config.env("PIIGATE_DATA_DIR"))
     else:
         base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "piigate"

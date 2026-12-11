@@ -385,6 +385,9 @@ SETTINGS: tuple[Setting, ...] = (
        ("Serwery poczty MCP", "Wyrażenia nazw narzędzi MCP poczty, których wynik jest pseudonimizowany."),
        ("Mail MCP tools", "Regexes of mail MCP tool names whose output is pseudonymized.")),
     # --- projects
+    _s("paths.documents", "path", "projects", "root_only",
+       ("Katalog Dokumenty", "Katalog użyty za {documents} w trybie systemowym; puste = ~/Documents."),
+       ("Documents folder", "Documents folder used for {documents} in system mode; empty = ~/Documents.")),
     _s("project_directories.sensitive", "str", "projects", "root_only",
        ("Katalog wrażliwy w projekcie", "Nazwa podkatalogu projektu z danymi wrażliwymi."),
        ("Sensitive directory in a project", "Name of the project subdirectory holding sensitive data.")),
@@ -440,8 +443,9 @@ def _is_argv(v) -> bool:
     return isinstance(v, list) and bool(v) and all(isinstance(a, str) and a and "\0" not in a for a in v)
 
 
-def _check(s: Setting, v) -> str | None:
-    """None when `v` is a valid value of the setting, else the reason."""
+def _check(s: Setting, v, run_probe: bool = True) -> str | None:
+    """None when `v` is a valid value of the setting, else the reason. `run_probe=False`: regexes are compiled but not
+    run on adversarial texts (the root-owned configuration: no subprocess on every hook call)."""
     kind = s.kind
     if kind == "bool":
         return None if isinstance(v, bool) else "true or false expected"
@@ -459,6 +463,8 @@ def _check(s: Setting, v) -> str | None:
             return "a single directory name expected (no slash, not . or ..)"
         return None
     if kind == "path":
+        if s.key == "paths.documents" and v == "":
+            return None  # empty = ~/Documents
         return None if _is_path(v) else "an absolute path (or ~/…, {documents}/…) expected"
     if kind == "choice":
         return None if v in s.choices else f"one of: {', '.join(s.choices)}"
@@ -493,7 +499,7 @@ def _check(s: Setting, v) -> str | None:
                 re.compile(item)
             except re.error as e:
                 return f"{item!r}: invalid regular expression ({e.msg})"
-    if kind == "regex_list" and v and (reason := probe(v)):
+    if kind == "regex_list" and v and run_probe and (reason := probe(v)):
         return reason
     return None
 
@@ -511,8 +517,9 @@ def _flatten(node: dict, prefix: str = "") -> list[tuple[str, Any]]:
     return found
 
 
-def validate(cfg: dict) -> list[str]:
-    """List of errors (empty = valid). Unknown keys are errors; `_*` keys (comments) are skipped."""
+def validate(cfg: dict, *, probe: bool = True) -> list[str]:
+    """List of errors (empty = valid). Unknown keys are errors; `_*` keys (comments) are skipped. `probe=False` skips
+    the subprocess probe of regex lists (for the root-owned configuration; the regexes are still compiled)."""
     if not isinstance(cfg, dict):
         return ["a JSON object expected"]
     errors = []
@@ -520,7 +527,7 @@ def validate(cfg: dict) -> list[str]:
         s = _BY_KEY.get(key)
         if s is None:
             errors.append(f"{key}: unknown setting")
-        elif reason := _check(s, value):
+        elif reason := _check(s, value, probe):
             errors.append(f"{key}: {reason}")
     return errors
 

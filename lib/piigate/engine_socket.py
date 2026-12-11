@@ -34,11 +34,11 @@ class EngineNotRunning(EngineUnavailable):
 
 
 def runtime_dir() -> Path:
-    base = os.environ.get("XDG_RUNTIME_DIR")
+    base = config.runtime_base()
     if base and Path(base).is_dir() and Path(base).stat().st_uid == os.getuid():
         d = Path(base) / "piigate"
     else:
-        d = Path.home() / ".local/share/piigate/run"
+        d = Path(config.home_dir() if config.system_mode() else Path.home()) / ".local/share/piigate/run"
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
     st = d.stat()
     if st.st_uid != os.getuid() or st.st_mode & 0o077:

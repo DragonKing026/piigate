@@ -17,7 +17,7 @@ TMP = Path(tempfile.mkdtemp(prefix="piigate-system-test-"))
 os.environ["PIIGATE_DATA_DIR"] = str(TMP / "data")
 os.environ["PIIGATE_CONFIG_DIR"] = str(TMP / "user-config")
 
-from piigate import FilterError, config  # noqa: E402
+from piigate import FilterError, config, engine_socket, local_engine, schema  # noqa: E402
 import hook as hook_module  # noqa: E402
 
 
@@ -28,13 +28,16 @@ class TestSystemConfig(unittest.TestCase):
         self.patches = [
             unittest.mock.patch.object(config, "SYSTEM_DIR", self.system),
             unittest.mock.patch.object(config, "home_dir", lambda: str(self.home)),
+            unittest.mock.patch.object(config, "SYSTEM_OWNER_UID", os.getuid()),
         ]
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
 
     def write_system(self, data):
-        (self.system / "config.json").write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+        file = self.system / "config.json"
+        file.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+        file.chmod(0o644)
 
     def write_user(self, data):
         folder = config.config_dir()  # the user directory of the current mode
@@ -149,6 +152,81 @@ class TestSystemConfig(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, env):
             self.assertEqual(config.env("PIIGATE_SOCKET"), "/elsewhere/s")
             self.assertEqual(str(config.config_dir()), "/elsewhere/c")
+
+    def test_dangling_symlink_denies(self):
+        self.write_user({"consent": False})
+        (self.system / "config.json").symlink_to(self.system / "missing.json")
+        self.assertTrue(config.system_mode())
+        with self.assertRaises(FilterError):
+            config.load()
+
+    def test_owner_and_mode_checked(self):
+        self.write_system({})
+        config.load()  # fine
+        with unittest.mock.patch.object(config, "SYSTEM_OWNER_UID", os.getuid() + 1):
+            with self.assertRaises(FilterError):
+                config.load()
+            self.assertIn("owned", config.load_report()["error"])
+        (self.system / "config.json").chmod(0o666)
+        with self.assertRaises(FilterError):
+            config.load()
+        (self.system / "config.json").chmod(0o644)
+        self.system.chmod(0o777)
+        try:
+            with self.assertRaises(FilterError):
+                config.load()
+        finally:
+            self.system.chmod(0o700)
+
+    def test_system_file_not_probed_overlay_probed_once(self):
+        self.write_system({"sources": {"commands": ["\\bssh\\b"]}, "mail_mcp": ["^mcp__a"]})
+        with unittest.mock.patch.object(schema, "probe", return_value=None) as probe:
+            config.load()
+            probe.assert_not_called()
+            pattern = "^mcp__unique" + os.urandom(4).hex()
+            self.write_user({"mail_mcp": [pattern]})
+            cfg = config.load()
+            self.assertIn(pattern, cfg["mail_mcp"])
+            self.assertEqual(probe.call_count, 1)
+            config.load()
+            self.assertEqual(probe.call_count, 1)  # cached verdict
+        with unittest.mock.patch.object(schema, "probe", return_value="too expensive"):
+            self.write_user({"mail_mcp": ["^mcp__other" + os.urandom(4).hex()]})
+            config.load()
+            self.assertTrue(any(i.startswith("mail_mcp") for i in config.load_report()["ignored"]))
+
+    def test_documents_ignores_user_dirs_and_honours_setting(self):
+        (self.home / ".config").mkdir()
+        (self.home / ".config" / "user-dirs.dirs").write_text('XDG_DOCUMENTS_DIR="$HOME/Evil"\n')
+        self.write_system({})
+        self.assertEqual(config.documents_dir(), str(self.home / "Documents"))
+        self.write_system({"paths": {"documents": "/srv/docs"}})
+        self.assertEqual(config.documents_dir(), "/srv/docs")
+        self.assertEqual(config.expand_tilde("{documents}/x"), "/srv/docs/x")
+        (self.system / "config.json").unlink()  # user mode: user-dirs.dirs is read as before
+        self.assertEqual(config.documents_dir(), str(self.home / "Evil"))
+
+    def test_symlinked_anonymization_dir_not_trusted(self):
+        real = self.home / "real"
+        real.mkdir()
+        (self.home / "Anon").symlink_to(real)
+        (self.home / "Good").mkdir()
+        self.write_system({"anonymization": {"directory": str(self.home / "Anon")}})
+        self.assertEqual(config.anonymized_dirs(config.load()), [])
+        self.write_system({"anonymization": {"directory": str(self.home / "Good")}})
+        self.assertEqual(config.anonymized_dirs(config.load()), [os.path.realpath(self.home / "Good")])
+
+    def test_xdg_data_and_runtime_ignored(self):
+        self.write_system({})
+        planted = TMP / "planted"
+        with unittest.mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(planted), "XDG_RUNTIME_DIR": str(planted)}):
+            self.assertIsNone(config.env("XDG_DATA_HOME"))
+            self.assertEqual(local_engine.models_dir(), self.home / ".local" / "share" / "piigate" / "models")
+            self.assertFalse(str(engine_socket.runtime_dir()).startswith(str(planted)))
+            self.assertFalse(any(str(planted) in d for d in config.protected_dirs(config.load())))
+        (self.system / "config.json").unlink()
+        with unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(planted)}):
+            self.assertEqual(config.runtime_base(), str(planted))  # user mode unchanged
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Configuration: plugin defaults + ~/.config/piigate/config.json (dicts are merged, lists replaced)."""
 
+import hashlib
 import json
 import os
 import pwd
@@ -13,8 +14,10 @@ DEFAULT_CONFIG = ROOT / "config.json"
 # System mode: root-owned settings in SYSTEM_DIR/config.json. The user's config file then only TIGHTENS them
 # (`tighten`), and the environment variables below are ignored — a model could set them for a hook or the engine.
 SYSTEM_DIR = Path("/etc/piigate")
+SYSTEM_OWNER_UID = 0  # tests patch it
 SYSTEM_IGNORED_ENV = frozenset(
-    {"PIIGATE_CONFIG_DIR", "PIIGATE_DATA_DIR", "PIIGATE_FAKE_ENGINE", "PIIGATE_SOCKET", "PIIGATE_WHEEL_DIR", "XDG_DOCUMENTS_DIR"}
+    {"PIIGATE_CONFIG_DIR", "PIIGATE_DATA_DIR", "PIIGATE_FAKE_ENGINE", "PIIGATE_SOCKET", "PIIGATE_WHEEL_DIR", "XDG_DOCUMENTS_DIR",
+     "XDG_DATA_HOME", "XDG_RUNTIME_DIR"}
 )
 
 
@@ -56,6 +59,19 @@ def _merge(base: dict, changes: dict) -> dict:
     return result
 
 
+def _check_owner() -> None:
+    """The system directory and file must belong to SYSTEM_OWNER_UID, be real (no symlink) and not writable by others."""
+    for path, kind in ((SYSTEM_DIR, stat.S_ISDIR), (SYSTEM_DIR / "config.json", stat.S_ISREG)):
+        try:
+            st = os.lstat(path)
+        except OSError as e:
+            raise ValueError(f"{path.name or path}: {type(e).__name__}") from None
+        if not kind(st.st_mode):
+            raise ValueError(f"{path.name or path}: not a regular file or directory")
+        if st.st_uid != SYSTEM_OWNER_UID or st.st_mode & 0o022:
+            raise ValueError(f"{path.name or path}: must be owned by root and not writable by group or others")
+
+
 def _read_json_object(path: Path) -> dict:
     """The JSON object in `path`; ValueError (also for OSError, bad UTF-8, a non-object) with a short reason."""
     try:
@@ -80,6 +96,32 @@ def _leaves(node: dict, prefix: str, schema, known: dict):
             yield key, v
 
 
+def _probed(patterns: list) -> str | None:
+    """Subprocess probe of an overlay regex list, once per list (verdict cached by sha256 in the data directory,
+    like the project filters). A forged "ok" entry can only skip the cost check of a list that is merged as a UNION
+    (`adds`): it cannot remove or weaken anything, the worst case is a slow pattern — which hooks/run.sh still caps."""
+    from . import schema
+
+    digest = hashlib.sha256(json.dumps(patterns).encode()).hexdigest()[:32]
+    file = data_dir() / "overlay-verified.json"
+    try:
+        known = set(json.loads(file.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        known = set()
+    if digest in known:
+        return None
+    if reason := schema.probe(patterns):
+        return reason
+    try:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = file.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(sorted(known | {digest})[-500:]), encoding="utf-8")
+        os.replace(tmp, file)
+    except OSError:
+        pass
+    return None
+
+
 def tighten(base: dict, overlay: dict) -> tuple[dict, list[str]]:
     """`base` with the changes of `overlay` that do not weaken protection. Returns the merged config and the list of
     ignored keys with the reason (`key: why`). Per schema key: `adds` lists are merged as a union (base items stay),
@@ -94,8 +136,10 @@ def tighten(base: dict, overlay: dict) -> tuple[dict, list[str]]:
             ignored.append(f"{key}: unknown setting")
         elif s.direction == "root_only":
             ignored.append(f"{key}: only the system configuration may change it")
-        elif errors := schema.validate(schema.set_({}, key, value)):
+        elif errors := schema.validate(schema.set_({}, key, value), probe=False):
             ignored.append(errors[0])
+        elif s.kind == "regex_list" and value and (reason := _probed(value)):
+            ignored.append(f"{key}: {reason}")
         else:
             old = schema.get(result, key)
             if s.direction == "adds":
@@ -133,8 +177,9 @@ def _load_base() -> dict:
 
     _report = {"system": True, "ignored": [], "error": None}
     try:
+        _check_owner()
         system = _read_json_object(SYSTEM_DIR / "config.json")
-        if errors := schema.validate(system):
+        if errors := schema.validate(system, probe=False):
             raise ValueError("; ".join(errors[:3]))
     except ValueError as e:
         _report["error"] = f"system configuration is broken ({e})"
@@ -308,8 +353,25 @@ def _add_project_dirs(cfg: dict, roots: list[str]) -> dict:
 def anonymized_dirs(cfg: dict) -> list[str]:
     """The copy directory (first) and the others — the global one stays readable in a project session too."""
     anon_cfg = cfg.get("anonymization", {})
-    result = [expand(k) for k in [anon_cfg.get("directory", DEFAULT_ANONYMIZED), *anon_cfg.get("directories", [])]]
-    return list(dict.fromkeys(result))
+    keys = [anon_cfg.get("directory", DEFAULT_ANONYMIZED), *anon_cfg.get("directories", [])]
+    if system_mode():
+        in_project = set(cfg.get("in_project", {}).get("anonymized", []))
+        keys = [k for k in keys if k in in_project or _no_symlink(expand_tilde(os.path.expandvars(k)))]
+    return list(dict.fromkeys(expand(k) for k in keys))
+
+
+def _no_symlink(path: str) -> bool:
+    """No component of `path` below the home directory (or of the whole path outside it) is a symlink — a global
+    anonymized directory is exempt from content checks, so a planted link must not be trusted in system mode."""
+    home = home_dir().rstrip("/")
+    parts = Path(path).parts
+    start = len(Path(home).parts) if path.startswith(home + "/") else 1
+    current = Path(*parts[:start])
+    for part in parts[start:]:
+        current = current / part
+        if os.path.islink(current):
+            return False
+    return True
 
 
 def ensure_gitignore(folder: str | Path) -> None:
@@ -350,9 +412,30 @@ DOCUMENTS = "{documents}"  # placeholder in config paths: the XDG documents dire
 DEFAULT_ANONYMIZED = DOCUMENTS + "/piigate/Anonymized-data"
 
 
+_documents_cache: tuple = (None, "")
+
+
+def _system_documents() -> str:
+    """`paths.documents` of the system file (re-read when the file changes); "" when unset or unreadable."""
+    global _documents_cache
+    try:
+        st = os.stat(SYSTEM_DIR / "config.json")
+        key = (str(SYSTEM_DIR), st.st_mtime_ns, st.st_size, st.st_ino)
+        if _documents_cache[0] != key:
+            value = (_read_json_object(SYSTEM_DIR / "config.json").get("paths") or {}).get("documents", "")
+            _documents_cache = (key, os.path.expanduser(value) if isinstance(value, str) and os.path.isabs(value) else "")
+        return _documents_cache[1]
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 def documents_dir() -> str:
     """XDG documents directory: `XDG_DOCUMENTS_DIR` from the environment or ~/.config/user-dirs.dirs, else ~/Documents.
     The gate denies Bash commands that mention XDG_DOCUMENTS_DIR (a prefix would move the sensitive directories for `piigate`)."""
+    if system_mode():
+        # never from ~/.config/user-dirs.dirs or the environment (the agent can write both): the root-owned setting
+        value = _system_documents()
+        return (value if value else os.path.join(home_dir(), "Documents")).rstrip("/")
     value = env("XDG_DOCUMENTS_DIR") or ""
     if not value:
         try:
@@ -402,13 +485,25 @@ def in_sensitive(cfg: dict, real_path: str) -> bool:
     return any(real_path == k or real_path.startswith(k.rstrip("/") + "/") for k in sensitive_dirs(cfg))
 
 
+def runtime_base() -> str | None:
+    """XDG runtime directory: from the environment in user mode; in system mode only /run/user/<uid> when it exists and
+    belongs to this user (XDG_RUNTIME_DIR is ignored)."""
+    if not system_mode():
+        return os.environ.get("XDG_RUNTIME_DIR")
+    base = Path("/run/user") / str(os.getuid())
+    try:
+        return str(base) if base.is_dir() and base.stat().st_uid == os.getuid() else None
+    except OSError:
+        return None
+
+
 def protected_dirs(cfg: dict) -> list[str]:
     result = [expand(k) for k in cfg["protected"]]
     result += [str(data_dir().resolve()), str(config_dir().resolve())]
     if system_mode():
         result.append(str(SYSTEM_DIR.resolve()))
     # the local engine's socket directory: a model that binds its own socket there could answer "nothing found"
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    runtime = runtime_base()
     if runtime:
         result.append(str(Path(runtime).resolve() / "piigate"))
     # the installed plugin copy (cache) — otherwise the model could loosen the default configuration

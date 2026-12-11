@@ -25,6 +25,7 @@
       "cp", "mv", "scp", "rsync", "mkdir", "rm", "rmdir", "touch", "chmod", "sha256sum"
     ]
   },
+  "paths": {"documents": ""},
   "protected": [
     "~/.local/share/piigate",
     "~/.config/piigate"
