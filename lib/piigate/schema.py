@@ -463,8 +463,11 @@ def _check(s: Setting, v, run_probe: bool = True) -> str | None:
             return "a single directory name expected (no slash, not . or ..)"
         return None
     if kind == "path":
-        if s.key == "paths.documents" and v == "":
-            return None  # empty = ~/Documents
+        if s.key == "paths.documents":
+            if v == "":
+                return None  # empty = ~/Documents
+            ok = isinstance(v, str) and len(v) <= MAX_STRING and "\0" not in v and (v.startswith("/") or v == "~" or v.startswith("~/"))
+            return None if ok else "empty, an absolute path or ~/… expected"
         return None if _is_path(v) else "an absolute path (or ~/…, {documents}/…) expected"
     if kind == "choice":
         return None if v in s.choices else f"one of: {', '.join(s.choices)}"

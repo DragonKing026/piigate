@@ -634,7 +634,7 @@ class Gate:
         self.exempt = [config.expand(k) for k in cfg["sources"].get("exempt_directories", [])]
         self.system = [os.path.realpath(config.expand(k)) for k in cfg["sources"].get("system_directories", SYSTEM_DIRS)]
         # copies made by `piigate anonymize/analyze` — read directly (a .csv extension does not block), sensors still apply
-        self.anonymized = config.anonymized_dirs(cfg)
+        self.anonymized = config.trusted_anonymized_dirs(cfg)  # exemption: no symlinked global directory in system mode
         # in-project data directories: `.gitignore` restored on every run (the directory may have been created by hand)
         config.ensure_project_gitignore(cfg)
         # `Sensitive-data` of any project (not only the session's and the cwd repo's) — by path component name

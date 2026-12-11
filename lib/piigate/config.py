@@ -354,6 +354,14 @@ def anonymized_dirs(cfg: dict) -> list[str]:
     """The copy directory (first) and the others — the global one stays readable in a project session too."""
     anon_cfg = cfg.get("anonymization", {})
     keys = [anon_cfg.get("directory", DEFAULT_ANONYMIZED), *anon_cfg.get("directories", [])]
+    return list(dict.fromkeys(expand(k) for k in keys))
+
+
+def trusted_anonymized_dirs(cfg: dict) -> list[str]:
+    """`anonymized_dirs` for the content-check EXEMPTION (the gate): in system mode without the global directories
+    reached through a symlink. The full list stays the destination of `piigate anonymize` (index 0 is always there)."""
+    anon_cfg = cfg.get("anonymization", {})
+    keys = [anon_cfg.get("directory", DEFAULT_ANONYMIZED), *anon_cfg.get("directories", [])]
     if system_mode():
         in_project = set(cfg.get("in_project", {}).get("anonymized", []))
         keys = [k for k in keys if k in in_project or _no_symlink(expand_tilde(os.path.expandvars(k)))]
@@ -416,17 +424,27 @@ _documents_cache: tuple = (None, "")
 
 
 def _system_documents() -> str:
-    """`paths.documents` of the system file (re-read when the file changes); "" when unset or unreadable."""
+    """`paths.documents` of the system file (re-read when the file changes); "" when unset. A value that cannot be
+    used (or an unreadable file) is an error — never a silent fallback to ~/Documents."""
+    from . import FilterError
+
     global _documents_cache
     try:
         st = os.stat(SYSTEM_DIR / "config.json")
         key = (str(SYSTEM_DIR), st.st_mtime_ns, st.st_size, st.st_ino)
         if _documents_cache[0] != key:
             value = (_read_json_object(SYSTEM_DIR / "config.json").get("paths") or {}).get("documents", "")
-            _documents_cache = (key, os.path.expanduser(value) if isinstance(value, str) and os.path.isabs(value) else "")
+            if not isinstance(value, str):
+                raise ValueError("paths.documents: a string expected")
+            if value == "~" or value.startswith("~/"):
+                value = home_dir() + value[1:]
+            if value and not os.path.isabs(value):
+                raise ValueError("paths.documents: an absolute path or ~/… expected")
+            _documents_cache = (key, value)
         return _documents_cache[1]
-    except (OSError, ValueError, AttributeError):
-        return ""
+    except (OSError, ValueError) as e:
+        _report["error"] = f"system configuration is broken ({e})"
+        raise FilterError(f"{_report['error']} — denying everything (deny by default)") from None
 
 
 def documents_dir() -> str:

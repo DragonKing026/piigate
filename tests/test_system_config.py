@@ -212,9 +212,39 @@ class TestSystemConfig(unittest.TestCase):
         (self.home / "Anon").symlink_to(real)
         (self.home / "Good").mkdir()
         self.write_system({"anonymization": {"directory": str(self.home / "Anon")}})
-        self.assertEqual(config.anonymized_dirs(config.load()), [])
+        cfg = config.load()
+        self.assertEqual(config.trusted_anonymized_dirs(cfg), [])
+        self.assertEqual(config.anonymized_dirs(cfg), [os.path.realpath(real)])  # destination: always present
         self.write_system({"anonymization": {"directory": str(self.home / "Good")}})
-        self.assertEqual(config.anonymized_dirs(config.load()), [os.path.realpath(self.home / "Good")])
+        cfg = config.load()
+        self.assertEqual(config.trusted_anonymized_dirs(cfg), [os.path.realpath(self.home / "Good")])
+        self.assertEqual(config.anonymized_dirs(cfg), [os.path.realpath(self.home / "Good")])
+
+    def test_symlinked_documents_destination_works_gate_does_not_exempt(self):
+        from piigate import anonymization, gate
+
+        real = self.home / "elsewhere"
+        real.mkdir()
+        (self.home / "Documents").symlink_to(real)
+        self.write_system({})
+        cfg = config.load()
+        self.assertEqual(anonymization.results_dir(cfg), Path(os.path.realpath(real / "piigate" / "Anonymized-data")))
+        self.assertEqual(config.trusted_anonymized_dirs(cfg), [])
+        self.assertEqual(gate.Gate(cfg, str(self.home)).anonymized, [])
+
+    def test_documents_tilde_and_strict_validation(self):
+        self.write_system({"paths": {"documents": "~/Dokumenty"}})
+        self.assertEqual(config.documents_dir(), str(self.home / "Dokumenty"))
+        for bad in ("{documents}/x", "~other/x", "relative/x"):
+            self.assertTrue(schema.validate({"paths": {"documents": bad}}), bad)
+        for good in ("", "/srv/d", "~", "~/d"):
+            self.assertEqual(schema.validate({"paths": {"documents": good}}), [], good)
+        self.write_system({"paths": {"documents": "relative/x"}})  # invalid in the schema: the gate denies
+        with self.assertRaises(FilterError):
+            config.load()
+        self.write_system({"paths": {"documents": 5}})
+        with self.assertRaises(FilterError):
+            config.load()
 
     def test_xdg_data_and_runtime_ignored(self):
         self.write_system({})
