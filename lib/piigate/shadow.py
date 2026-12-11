@@ -61,7 +61,7 @@ REASON_LABELS = (
     # the syntax-tree gate: text built with an expansion reaches a program that is no known data filter (the rule that refuses it)
     "text-to-shell", "stdin-interpreter", "stdin-receiver", "xargs-program", "env-assign", "receiver-env", "wrapper",
     "unknown-location", "unknown-receiver", "function", "rebound-names", "piigate-subcommand", "filter-options", "pager-command",
-    "filter-program",
+    "filter-program", "db-load",
     "other",
 )
 # the kind of a parse-error (`shell.PARSE_KINDS`; `syntax-error:<dialect>`, `unsupported-…:<shfmt node type>` or `:other`)

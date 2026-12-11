@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import gate, shell
+from . import gate, shell, verdict
 from .gate import DIRECT_LAUNCHERS, LAUNCHERS, SHELLS, QuotedToken, Reason
 
 OPERATOR_WORD = re.compile(r"[;&|()<>\n]+|\d*[<>]+[&|]?\d*-?")  # a WORD that the flat list would show as an operator
@@ -129,10 +129,21 @@ DB_OPTIONS = {
 DB_OPTIONS["mariadb"] = DB_OPTIONS["mysql"]
 # a file read by a database client that LOADS it (`pg_restore -d db < dump`, `psql -d db < dump.sql`, also through
 # `docker compose exec -T svc …` / `docker exec -i c …` and `sh -c '<client …>'`): what the client prints is its own status and the
-# results of the statements, which go through the output filter — the file's text is not the output. Only a client with options that
-# are KNOWN not to print or write its input (no echo, no verbose, no `-f` / `-l` / `-e` / `-c`, no output file) and, for `pg_restore`, a
-# target database (without one it writes the SQL of the archive to stdout). The path of the file is still judged as any path
-# (sensitive directories, symlinks); only the check of its CONTENT (data extension, size) is waived (#51).
+# results of the statements, which go through the output filter — the file's text is not the output (#51). The path of the file is
+# judged as any path (sensitive directories, symlinks). The check of its CONTENT is waived only where it has no verdict (too large,
+# binary, unknown — `_db_waived`); a verdict with personal data is a denial as before. And even then the line is not let through
+# silently: it is denied as `db-load` (not a hard label), a question for the user (consent), because the options below cannot make
+# the load safe by themselves. A client qualifies only when:
+#  - its options are KNOWN not to print or write its input (no echo, no verbose, no `-f` / `-l` / `-e` / `-c`, no output file);
+#  - it goes to the LOCAL server: no `-h` / `--host` or a literal localhost / 127.0.0.1 / ::1 / a socket path (`/…`), `--socket` a path,
+#    no connection string as `-d` / operand (`host=evil`, `postgres://…`), no `PG*` / `MYSQL_*` / `MARIADB_*` assignment on the line,
+#    no `docker exec -e`, no `--defaults-file` / `--login-path`. LIMIT: the environment of the process itself (`PGHOST` set in the
+#    session, `~/.pgpass`, `~/.my.cnf`, a service file) is unknown to the gate;
+#  - it does not go on after an error, which would repeat the text of the file in its messages (`LINE 3: …`, `near '…'`):
+#    `psql -v ON_ERROR_STOP=1`, `sqlite3 -bail`, `pg_restore --exit-on-error`; `mysql` stops by itself (so no `-f` / `--force`);
+#  - for `pg_restore` a target database (without one it writes the SQL of the archive to stdout).
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+DB_ENVIRONMENT = re.compile(r"(?:PG|MYSQL|MARIADB|LIBPQ)[A-Z0-9_]*")
 DB_LOAD = {
     "pg_restore": {
         "short": frozenset("ceO1xsavw") | {"C"}, "vshort": frozenset("UdhpnNtF"),
@@ -141,24 +152,26 @@ DB_LOAD = {
                            "--no-table-access-method", "--no-data-for-failed-tables", "--disable-triggers", "--data-only", "--schema-only",
                            "--verbose", "--no-password"}),
         "vlong": frozenset({"--username", "--dbname", "--host", "--port", "--schema", "--exclude-schema", "--table", "--format"}),
-        "need": frozenset({"-d", "--dbname"}), "operands": 0, "checked": {},
+        "need": frozenset({"-d", "--dbname"}), "operands": 0, "checked": {}, "conninfo": True,
+        "must": frozenset({"-e", "--exit-on-error"}),
     },
     "psql": {
         "short": frozenset("qAtXw1"), "vshort": frozenset("hpUdv"),
         "long": frozenset({"--quiet", "--no-psqlrc", "--single-transaction", "--no-password", "--no-align", "--tuples-only"}),
         "vlong": frozenset({"--host", "--port", "--username", "--dbname", "--set", "--variable"}),
         "need": frozenset(), "operands": 2,
-        "checked": {"-v": r"ON_ERROR_STOP=\w+", "--set": r"ON_ERROR_STOP=\w+", "--variable": r"ON_ERROR_STOP=\w+"},
+        "checked": {"-v": r"ON_ERROR_STOP=(?:1|on|true)", "--set": r"ON_ERROR_STOP=(?:1|on|true)", "--variable": r"ON_ERROR_STOP=(?:1|on|true)"},
+        "conninfo": True, "must": frozenset({"ON_ERROR_STOP"}),
     },
     "mysql": {
-        "short": frozenset("sBNqfCo"), "vshort": frozenset("hPuDS"),
-        "long": frozenset({"--batch", "--silent", "--skip-column-names", "--no-defaults", "--force", "--binary-mode", "--compress"}),
+        "short": frozenset("sBNqCo"), "vshort": frozenset("hPuDS"),
+        "long": frozenset({"--batch", "--silent", "--skip-column-names", "--no-defaults", "--binary-mode", "--compress"}),
         "vlong": frozenset({"--host", "--port", "--user", "--database", "--default-character-set", "--socket"}),
         "need": frozenset(), "operands": 1, "checked": {}, "password": True,
     },
     "sqlite3": {
         "short": frozenset(), "vshort": frozenset(), "long": frozenset(), "vlong": frozenset(), "need": frozenset(), "operands": 1, "checked": {},
-        "singles": frozenset({"-bail", "-batch", "-noheader", "-header"}), "min_operands": 1,
+        "singles": frozenset({"-bail", "-batch", "-noheader", "-header"}), "min_operands": 1, "must": frozenset({"-bail"}),
     },
 }
 DB_LOAD["mariadb"] = DB_LOAD["mysql"]
@@ -243,6 +256,7 @@ class AstGate(gate.Gate):
         self._model: shell.VarModel | None = None
         self._named_dirs: dict[str, str] = {}
         self._current: _Parsed | None = None
+        self._db_waived = False  # a loaded file had no content verdict and the check was waived: the line is denied as `db-load`
         self._db_loads: set[str] = set()  # real paths of the files a database client of the line loads (`db-load`, see `_db_load_files`)
         self._stage_log: list[tuple[list[str], set[int], list, bool]] = []  # per stage judged by the last `_touches` (see `_creates_only`)
 
@@ -678,6 +692,7 @@ class AstGate(gate.Gate):
         self.parse_error = self.parse_kind = self.internal_error = ""
         self._current = None
         self._db_loads = set()
+        self._db_waived = False
         if "\x00" in command:
             return super().bash(command, files)
         try:
@@ -727,6 +742,13 @@ class AstGate(gate.Gate):
                         f"gate cannot read that code, and a sensitive source is configured. {gate.HINT}",
                         self._code_label,
                     )
+            if self._db_waived:
+                return Reason(
+                    "piigate: the command loads a data file into a LOCAL database client (its content could not be checked here: too "
+                    "large, binary or unknown). The client prints only its own status, but the file may hold personal data — it needs the "
+                    "user's confirmation.",
+                    "db-load",
+                )
             return None
         except Exception as e:  # whatever the adapter did not foresee: deny, and say so
             self.internal_error = f"{type(e).__name__}: {e}"[:200]
@@ -736,9 +758,19 @@ class AstGate(gate.Gate):
 
     def path_kind(self, s: str, *, ancestor: bool = False, content: bool = True, searching: bool = False, protected: bool = True):
         """A file that a database client of the line only LOADS (`_db_load_files`) is judged as a path — sensitive directories, symlinks —
-        but its content is not read into a verdict: a dump of 30 MB cannot be checked, and nothing of it comes back as the output."""
-        if content and self._db_loads and gate._path(s, self.cwd) in self._db_loads:
-            content = False
+        and for its content only where the content has no verdict (too large, binary, unknown): there the check is waived and the
+        line is denied as `db-load` at the end of `_bash_in` (`_db_waived`). A verdict with personal data stays a denial as before."""
+        kind = super().path_kind(s, ancestor=ancestor, content=False, searching=searching, protected=protected)
+        if kind is not None or not content:
+            return kind
+        p = gate._path(s, self.cwd)
+        if p in self._db_loads and self.has_extension(p) and os.path.isfile(p):
+            w = self.verdicts[p] = self.verdicts.get(p) or self.judge.file(p)
+            if w.result == verdict.PERSONAL:
+                return "extension"
+            if w.result != verdict.CLEAN:
+                self._db_waived = True
+            return None
         return super().path_kind(s, ancestor=ancestor, content=content, searching=searching, protected=protected)
 
     @staticmethod
@@ -746,6 +778,7 @@ class AstGate(gate.Gate):
         """Every option of `args` is one of `spec`: known not to print or write what it reads. An option that takes a value takes the
         next word, whatever it is (`-U "$POSTGRES_USER"`); everything else is a literal word. The operands are at most `spec["operands"]`."""
         seen: set[str] = set()
+        flags: set[str] = set()  # what the "must" of the spec asks for: an option given, or `ON_ERROR_STOP` set
         operands = 0
         i = 0
         rest_are_operands = False
@@ -759,6 +792,8 @@ class AstGate(gate.Gate):
                 if t == "-" or t.startswith("-") and not rest_are_operands:
                     return False
                 operands += 1
+                if spec.get("conninfo") and re.search(r"=|://|\s", t):
+                    return False  # a connection string names its own host
                 continue
             if t == "--":
                 rest_are_operands = True
@@ -767,6 +802,7 @@ class AstGate(gate.Gate):
             key = ""
             if t.startswith("--"):
                 if t in spec["long"]:
+                    flags.add(t)
                     continue
                 if name not in spec["vlong"]:
                     return False
@@ -777,6 +813,7 @@ class AstGate(gate.Gate):
                     value_word, i = args[i], i + 1
                     value = value_word.text if value_word.static else None
             elif t in spec.get("singles", ()):
+                flags.add(t)
                 continue
             elif spec.get("password") and t.startswith("-p"):
                 continue  # mysql `-p` / `-psecret`: the password, no option follows in the same word
@@ -790,14 +827,25 @@ class AstGate(gate.Gate):
                     value_word, i = args[i], i + 1
                     value = value_word.text if value_word.static else None
             elif all(ch in spec["short"] for ch in t[1:]):
+                flags.update("-" + ch for ch in t[1:])
                 continue
             else:
                 return False
             seen.add(key)
-            if key in spec["checked"] and (value is None or not re.fullmatch(spec["checked"][key], value)):
+            if key in spec["checked"]:
+                if value is None or not re.fullmatch(spec["checked"][key], value):
+                    return False
+                flags.add(value.partition("=")[0])
+            if key in ("-h", "--host") and (value is None or not (value in LOCAL_HOSTS or value.startswith("/"))):
+                return False  # another server would get the file
+            if key in ("-S", "--socket") and (value is None or not value.startswith("/")):
+                return False
+            if spec.get("conninfo") and key in ("-d", "--dbname") and (value is None or re.search(r"=|://|\s", value)):
                 return False
         if operands > spec["operands"] or operands < spec.get("min_operands", 0):
             return False
+        if spec.get("must") and not spec["must"] & flags:
+            return False  # a client that goes on after an error repeats the text of the file in its messages
         return not spec["need"] or bool(spec["need"] & seen)
 
     def _db_client_inside(self, words: list[shell.Word]) -> bool:
@@ -872,6 +920,11 @@ class AstGate(gate.Gate):
         has no other input, and nothing else on the line names that file or a directory above it — a `cat` of it would put its text in
         the output. Empty when anything is uncertain."""
         rebound = shell.may_define_code(p.calls)
+        for c in p.calls:  # where the client connects: PGHOST, PGSERVICE, MYSQL_HOST… assigned anywhere on the line
+            if any(DB_ENVIRONMENT.fullmatch(a.name) for a in c.assigns) or any(
+                (m := re.match(r"([A-Za-z_]\w*)=", w.text)) and DB_ENVIRONMENT.fullmatch(m.group(1)) for w in c.argv[1:]
+            ):
+                return set()
         found: dict[int, tuple[shell.Call, list[str]]] = {}
         for c in p.calls:
             ins = [r for r in c.redirects if r.op in ("<", "<<", "<<<", "<>", "<&", "<<-")]
