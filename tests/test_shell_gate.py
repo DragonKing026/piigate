@@ -1072,6 +1072,30 @@ class TestIssueRegressions(Base):
             with self.subTest(command):
                 self.deny(command)
 
+    def test_34_builtins_that_evaluate_text_and_changes_of_command_lookup_end_the_exception(self):
+        """Not only `sh -c`: `let`, `((`, `[[`, `printf %d`, `typeset -i`, `shift`… count arithmetic in zsh and expand `${(e)…}` of
+        the text of their arguments; a changed PATH / `hash` / a new link may make `sh` another program (review of 6cc960a)."""
+        e = "'${(e)y}'"
+        for command in (
+            f"sh -c true; let 'x={e[1:-1]}'",
+            f"sh -c true; (( {e} ))",
+            f"sh -c true; [[ 1 -eq {e} ]]",
+            f"sh -c true; printf '%d' {e}",
+            f"sh -c true; typeset -i 'x={e[1:-1]}'",
+            f"sh -c true; shift {e}",
+            f"sh -c true; test 1 -eq {e}",
+            f"sh -c true; declare -i 'x={e[1:-1]}'",
+            "mkdir -p /tmp/x; ln -s /usr/bin/zsh /tmp/x/sh; PATH=/tmp/x:$PATH sh -c 'ls *(e:\"cat x\":)'",
+            "PATH=/tmp/x:$PATH sh -c 'ls *(e:\"cat x\":)'",
+            "export PATH=/tmp/x:$PATH; sh -c 'ls *(e:\"cat x\":)'",
+            "path=(/tmp/x $path); sh -c 'ls *(e:\"cat x\":)'",
+            "path+=/tmp/x; sh -c 'ls *(e:\"cat x\":)'",
+            "hash sh=/usr/bin/zsh; sh -c 'ls *(e:\"cat x\":)'",
+            "cp /usr/bin/zsh /tmp/sh; sh -c 'ls *(e:\"cat x\":)'",
+        ):
+            with self.subTest(command):
+                self.deny(command)
+
     def test_34_a_word_that_only_looks_like_a_qualifier_in_sql_for_a_known_program_is_allowed(self):
         self.allow("docker exec -i c sh -c 'psql -At' <<'SQL'\nSELECT source, string_agg(a, ',' ORDER BY b) FROM t WHERE source='x' GROUP BY source;\nSQL")
         self.allow("docker exec -i c sh -c 'psql -At' <<'SQL'\nSELECT eval, string_agg(a, ',' ORDER BY b) FROM t;\nSQL")

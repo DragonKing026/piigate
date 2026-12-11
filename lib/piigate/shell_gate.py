@@ -1641,6 +1641,17 @@ class AstGate(gate.Gate):
     NON_ZSH_SHELLS = frozenset({"sh", "bash", "dash", "ash", "ksh"})
     # programs that get their text as data (never run it) besides shell.DATA_ONLY: database clients and `piigate`
     DATA_PROGRAMS = frozenset({"psql", "pg_dump", "pg_dumpall", "pg_restore", "mysql", "mysqldump", "mariadb", "piigate"})
+    # EXTERNAL programs of shell.DATA_ONLY (and the builtins that only print): no builtin or keyword that evaluates arithmetic
+    # or expands the text of its arguments (`let`, `((`, `[[`, `test`, `typeset -i`, `shift`, `printf %d`, `read`…), and nothing
+    # that creates a file or link a later command could be (`ln`, `cp`, `mv`, `chmod`, `install`)
+    DATA_EXTERNAL = frozenset({
+        "echo", "true", "false", ":", "cat", "tac", "head", "tail", "nl", "wc", "uniq", "cut", "paste", "join", "comm", "diff",
+        "cmp", "grep", "egrep", "fgrep", "zgrep", "ls", "file", "du", "date", "basename", "dirname", "realpath", "readlink",
+        "mkdir", "rmdir", "rm", "touch", "seq", "expr", "uname", "id", "whoami", "hostname", "tr", "column", "fold", "rev",
+        "od", "xxd", "hexdump", "strings", "base64", "md5sum", "sha1sum", "sha256sum", "sha512sum", "b2sum", "cksum",
+    })
+    # an assignment that changes how a command name is looked up or what a shell reads at start
+    LOOKUP_VARIABLES = frozenset({"PATH", "path", "ENV", "BASH_ENV", "ZDOTDIR", "SHELL", "FPATH", "fpath"})
     _BARE_NAME = re.compile(r"(?:/bin/|/usr/bin/|/usr/local/bin/)?([A-Za-z0-9_+-]+)")
     _EXEC_OPTIONS = frozenset({"-i", "-t", "-T", "-it", "-ti", "--interactive", "--tty", "--no-TTY", "-d", "--detach"})
     _EXEC_VALUE_OPTIONS = frozenset({"-u", "--user", "-w", "--workdir", "-e", "--env"})
@@ -1652,16 +1663,18 @@ class AstGate(gate.Gate):
         if not w.static or w.quoting != "none" or w.kinds:
             return None
         m = cls._BARE_NAME.fullmatch(w.text)
-        if m is None and w.text in shell.DATA_ONLY:  # `[`, `:`, `((`
+        if m is None and w.text in cls.DATA_EXTERNAL:  # `:`
             return w.text
         return m.group(1) if m else None
 
     def _known_call(self, c: shell.Call) -> bool:
         """Is this command one that is KNOWN not to run its text as zsh code: a non-zsh shell, a data-only program
-        (`shell.DATA_ONLY`, a database client, `piigate`), or `docker [compose] exec [options] container PROGRAM …` of such a
+        (`DATA_EXTERNAL`, a database client, `piigate`), or `docker [compose] exec [options] container PROGRAM …` of such a
         program? The command word must be written literally and stand first (no `sudo`, `env`, `exec -a`, `ssh`, `xterm -e`…)."""
         if c.opaque_code or c.loop_var or c.declared:
             return False
+        if any(a.name in self.LOOKUP_VARIABLES or a.name.startswith("LD_") for a in c.assigns):
+            return False  # `PATH=/tmp/x:$PATH sh -c …`, `path=(…)`: `sh` may be another program
         if not c.argv:
             return bool(c.assigns)
         name = self._literal_name(c.argv[0])
@@ -1689,7 +1702,7 @@ class AstGate(gate.Gate):
             name = self._literal_name(words[i + 1])
             if name is None:
                 return False
-        return name in self.NON_ZSH_SHELLS or name in self.DATA_PROGRAMS or name in shell.DATA_ONLY
+        return name in self.NON_ZSH_SHELLS or name in self.DATA_PROGRAMS or name in self.DATA_EXTERNAL
 
     def _zsh_syntax(self, command: str) -> str | None:
         """The zsh qualifier / flag check of the raw line. Text that only a non-zsh shell (`sh`, `bash`, `dash`, `ash`, `ksh`)
