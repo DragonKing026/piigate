@@ -142,6 +142,23 @@ DB_OPTIONS["mariadb"] = DB_OPTIONS["mysql"]
 #  - it does not go on after an error, which would repeat the text of the file in its messages (`LINE 3: …`, `near '…'`):
 #    `psql -v ON_ERROR_STOP=1`, `sqlite3 -bail`, `pg_restore --exit-on-error`; `mysql` stops by itself (so no `-f` / `--force`);
 #  - for `pg_restore` a target database (without one it writes the SQL of the archive to stdout).
+#  - the client's options take literal values, or a plain `$VAR` (`-U "$POSTGRES_USER"`: the environment of the container), never `$(…)`;
+#  - the file is named once on the line (the basename occurs once in its text) and nothing else reads it; the client's output goes
+#    nowhere (no pipe, no redirect).
+# NOT guaranteed: `-h 127.0.0.1 -p <port>` may be a tunnel to another server, and `-S <path>` a socket of an unknown server. A verdict
+# CLEAN (checked, no personal data) says nothing about meta commands IN the file (`\copy … TO STDOUT`, `\!`, `.read`, `.shell`, a SELECT)
+# — the old gate allows such a file as well, so nothing changes for it; and for the file that was not checked the first error of a
+# client that stops prints the statement that failed.
+# the labels no consent can lift (`db-load` and the others are questions or ordinary denials)
+HARD_LABELS = frozenset({"filter-files", "mcp-piigate", "human-only", "piigate-subcommand", "marker-dir", "human-only-precise"})
+
+
+def DB_VAR_VALUE(w) -> bool:
+    """The value of a client option that is not literal: a plain `$VAR` / `"$VAR"` / `${VAR}` — the environment of the container
+    (`-U "$POSTGRES_USER"`) — never a substitution, an arithmetic or a pattern."""
+    return len(w.segs) == 1 and w.segs[0][0] == "var" and not ({"cmd", "proc", "arith", "glob"} & w.kinds)
+
+
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 DB_ENVIRONMENT = re.compile(r"(?:PG|MYSQL|MARIADB|LIBPQ)[A-Z0-9_]*")
 DB_LOAD = {
@@ -675,18 +692,38 @@ class AstGate(gate.Gate):
     # ------------------------------------------------------------------------------------------------ entry
 
     def bash(self, command: str, files: bool = True) -> str | None:
-        """Judged in the grammar of `$SHELL`; when the shell is unknown, in both — refused if either refuses."""
-        reason = None
+        """Judged in the grammar of `$SHELL`; when the shell is unknown, in both — refused if either refuses; the denial that is
+        returned is the hardest of them (`hardest`), so a question for the user (`db-load`) never hides a plain denial."""
+        denials: list[tuple[Reason, tuple[str, str, str]]] = []
         errors: list[tuple[str, str]] = []
         for dialect in self._dialects:
             self.dialect = dialect
             self._cache = {}
             reason = self._bash_in(command, files)
             if reason:
-                return reason
+                denials.append((reason, (self.parse_error, self.parse_kind, self.internal_error)))
+                if self.denial_rank(reason) == 0:
+                    break
+                continue
             errors.append((self.parse_error, self.parse_kind))
+        if denials:
+            reason = self.hardest([d[0] for d in denials])
+            self.parse_error, self.parse_kind, self.internal_error = next(d[1] for d in denials if d[0] is reason)
+            return reason
         self.parse_error, self.parse_kind = next((e for e in errors if e[0]), ("", ""))
         return None
+
+    @staticmethod
+    def denial_rank(reason) -> int:
+        """0: a hard label or no label (nothing a user can allow), 1: any other, 2: `db-load` (a question for the user)."""
+        label = getattr(reason, "label", None)
+        if label is None or label in HARD_LABELS:
+            return 0
+        return 2 if label == "db-load" else 1
+
+    @classmethod
+    def hardest(cls, reasons: list):
+        return min(reasons, key=cls.denial_rank)  # (min keeps the first of equal rank)
 
     def _bash_in(self, command: str, files: bool = True) -> str | None:
         self.parse_error = self.parse_kind = self.internal_error = ""
@@ -700,7 +737,7 @@ class AstGate(gate.Gate):
                 # the names the line defines (variables, functions) are resolved first: the line is judged as the shell will read it
                 command = shell.expand_line(command, self.dialect) or command
                 self._current = self._store(command)
-                self._db_loads = self._db_load_files(self._current)
+                self._db_loads = self._db_load_files(self._current, command)
             except shell.ParseError as e:
                 self.parse_error = str(e)
                 self.parse_kind = e.kind
@@ -744,9 +781,9 @@ class AstGate(gate.Gate):
                     )
             if self._db_waived:
                 return Reason(
-                    "piigate: the command loads a data file into a LOCAL database client (its content could not be checked here: too "
-                    "large, binary or unknown). The client prints only its own status, but the file may hold personal data — it needs the "
-                    "user's confirmation.",
+                    "piigate: the command loads a data file into a LOCAL database client; the file could not be checked here (too large, binary "
+                    "or unknown), so its content is unknown: it may hold SELECTs, `\\copy … TO STDOUT`, `\\!` or `.shell`, and the first error "
+                    "of the client prints part of the failed statement. It needs the user's confirmation.",
                     "db-load",
                 )
             return None
@@ -812,6 +849,8 @@ class AstGate(gate.Gate):
                         return False
                     value_word, i = args[i], i + 1
                     value = value_word.text if value_word.static else None
+                    if not (value_word.static or DB_VAR_VALUE(value_word)):
+                        return False
             elif t in spec.get("singles", ()):
                 flags.add(t)
                 continue
@@ -826,6 +865,8 @@ class AstGate(gate.Gate):
                         return False
                     value_word, i = args[i], i + 1
                     value = value_word.text if value_word.static else None
+                    if not (value_word.static or DB_VAR_VALUE(value_word)):
+                        return False
             elif all(ch in spec["short"] for ch in t[1:]):
                 flags.update("-" + ch for ch in t[1:])
                 continue
@@ -915,10 +956,11 @@ class AstGate(gate.Gate):
             return False
         return self._db_client_inside(words[i + 1 :])  # (words[i] is the service or container)
 
-    def _db_load_files(self, p: _Parsed) -> set[str]:
+    def _db_load_files(self, p: _Parsed, text: str) -> set[str]:
         """The real paths of the files that a database client of the line loads by `< file` (#51): the target is a literal, the call
-        has no other input, and nothing else on the line names that file or a directory above it — a `cat` of it would put its text in
-        the output. Empty when anything is uncertain."""
+        has no other input, no output redirect and no pipe after it, the name of the file stands ONCE in the text of the line (a `dd if=f`,
+        `curl -d @f`, `python3 -c 'open("f")'` names it too), and nothing else on the line names that file or a directory above it. A
+        substitution in the client's own words is not the client (only the `sh -c '…'` operand is). Empty when anything is uncertain."""
         rebound = shell.may_define_code(p.calls)
         for c in p.calls:  # where the client connects: PGHOST, PGSERVICE, MYSQL_HOST… assigned anywhere on the line
             if any(DB_ENVIRONMENT.fullmatch(a.name) for a in c.assigns) or any(
@@ -930,6 +972,9 @@ class AstGate(gate.Gate):
             ins = [r for r in c.redirects if r.op in ("<", "<<", "<<<", "<>", "<&", "<<-")]
             if len(ins) != 1 or ins[0].op != "<" or ins[0].fd not in (None, "0") or ins[0].target is None or not ins[0].target.static:
                 continue
+            base = os.path.basename(ins[0].target.text.rstrip("/"))
+            if len(c.redirects) != 1 or c.pipes_out or not base or text.count(base) != 1:
+                continue
             if not c.cwd_known or not c.cwds or not self._db_loader(c, p, rebound):
                 continue
             found[id(c)] = (c, sorted({gate._path(ins[0].target.text, d) for d in c.cwds} | {gate._path(ins[0].target.text, self.cwd)}))
@@ -939,6 +984,8 @@ class AstGate(gate.Gate):
         stack = [c for c, _ in found.values()]
         while stack:  # what the line's `sh -c '…'` operand made of the client is the same call
             for sub in stack.pop().substitutions:
+                if sub.origin != "-c":
+                    return set()  # `-U "$(cat f)"`, `<(…)`: code of its own in the client's words
                 mine.add(id(sub))
                 stack.append(sub)
         paths = {x for _, ps in found.values() for x in ps}

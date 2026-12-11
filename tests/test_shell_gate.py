@@ -1285,6 +1285,106 @@ class TestIssueRegressions(Base):
                         continue
                     self.assertEqual(calls.model.value(name, 99), ("unknown", None), (d, command))
 
+    def test_380_what_sets_a_name_without_an_assignment_makes_it_unknown_by_one_rule(self):
+        """ONE rule (`shell.implicit_setters`) for the expansion and for the walk's model: a command that may set a variable by itself
+        (read, printf -v, print -v, a nameref, a declaration spelled in pieces, let, vared, a descriptor `{fd}>`…) makes the name
+        unknown; one that names it with a word that is not literal makes EVERY name unknown."""
+        s = "../Sensitive-data/people.csv"
+        named = (  # (line, the name that must be unknown)
+            ("P=ls ; print -v P cat ; $P " + s, "P"),
+            ("P=ls ; print -vP cat ; $P " + s, "P"),
+            ("P=ls ; printf -v P cat ; $P " + s, "P"),
+            ("P=ls ; printf -vP cat ; $P " + s, "P"),
+            ("PW=ls ; declare -n r=PW ; r=cat ; $PW " + s, "PW"),
+            ("PW=ls ; typeset -n r=PW ; r=cat ; $PW " + s, "PW"),
+            ("f () { PW=ls ; local -n r=PW ; r=cat ; $PW " + s + " ; } ; f", "PW"),
+            ("PW=ls ; declare -nr r=PW ; r=cat ; $PW " + s, "PW"),
+            ('PW=ls ; declare "P""W=cat" ; $PW ' + s, "PW"),
+            ("P=ls ; read P ; $P " + s, "P"),
+            ("P=ls ; mapfile P < p.txt ; $P " + s, "P"),
+            ("P=ls ; getopts a: P -a x ; $P " + s, "P"),
+            ("P=ls ; let P=3 ; $P " + s, "P"),
+            ("P=ls ; vared P ; $P " + s, "P"),
+            ("P=ls ; zparseopts -a P a ; $P " + s, "P"),
+            ("P=ls ; wait -p P ; $P " + s, "P"),
+            ("P=ls ; exec {P}>/dev/null ; $P " + s, "P"),
+            ("P=ls ; coproc P { :; } ; $P " + s, "P"),
+        )
+        composed = (  # a name built by an expansion: any name may be the one that is set
+            'PW=ls ; A=P ; B=W ; read "$A$B" ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; printf -v "$A$B" cat ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; printf -v"$A$B" cat ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; print -v "$A$B" cat ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; declare "$A$B=cat" ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; typeset "$A$B=cat" ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; export "$A$B=cat" ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; declare -n r="$A$B" ; r=cat ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; let "$A$B=3" ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; getopts a: "$A$B" -a x ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; mapfile "$A$B" < p.txt ; $PW ' + s,
+            'PW=ls ; A=P ; B=W ; vared "$A$B" ; $PW ' + s,
+        )
+        (self.work / "p.txt").write_text("x\n", encoding="utf-8")
+        for command, name in named:
+            with self.subTest(command):
+                for d in ("bash", "zsh"):
+                    try:
+                        calls = shell.parse(command, cwd=str(self.work), dialect=d)
+                    except shell.ParseError:
+                        continue
+                    self.assertEqual(calls.model.value(name, 99), ("unknown", None), (d, command))
+                    self.assertIsNone(shell.expand_line(command, d), (d, command))
+                    self.assertIsNotNone(self.ast(d).bash(command), (d, command))
+        for command in composed:
+            with self.subTest(command):
+                for d in ("bash", "zsh"):
+                    try:
+                        calls = shell.parse(command, cwd=str(self.work), dialect=d)
+                    except shell.ParseError:
+                        continue
+                    self.assertEqual(calls.model.value("PW", 99), ("unknown", None), (d, command))
+                    self.assertIsNone(shell.expand_line(command, d), (d, command))
+                    self.assertIsNotNone(self.ast(d).bash(command), (d, command))
+        # the ordinary line stays resolved: `export A=1 B=/tmp`, `printf '%s' x`, `read` of an unrelated name
+        self.assertIsNotNone(shell.expand_line("export A=1 ; PW=ls ; $PW notes.md", "zsh"))
+        self.assertIsNotNone(shell.expand_line("PW=ls ; printf '%s\\n' x ; $PW notes.md", "zsh"))
+        self.assertIsNotNone(shell.expand_line('PW=ls ; export PATH="$PATH:/x" ; $PW notes.md', "zsh"))
+
+    def test_380_a_function_that_is_removed_by_a_word_the_text_does_not_show_is_not_inlined(self):
+        """`unfunction "ca""t"`, `unfunction ca\\t`, `unfunction -m "c*"`: the name is the VALUE of a word, not a text of the line."""
+        s = "../Sensitive-data/people.csv"
+        for command in (
+            'cat() { echo hi ; } ; unfunction "ca""t" ; cat ' + s,
+            "cat() { echo hi ; } ; unfunction ca\\t ; cat " + s,
+            'cat() { echo hi ; } ; unfunction -m "c*" ; cat ' + s,
+            'cat() { echo hi ; } ; builtin unfunction "ca""t" ; cat ' + s,
+            'cat() { echo hi ; } ; unfunction cat ; cat ' + s,
+            'cat() { echo hi ; } ; zcompile "ca""t" ; cat ' + s,
+            'cat() { echo hi ; } ; unhash -f "ca""t" ; cat ' + s,
+            'cat() { echo hi ; } ; functions -c "ca""t" x ; cat ' + s,
+            'cat() { echo hi ; } ; disable "ca""t" ; cat ' + s,
+            'cat() { echo hi ; } ; enable -f x "ca""t" ; cat ' + s,
+        ):
+            with self.subTest(command):
+                self.assertIsNone(shell.expand_line(command, "zsh"), command)
+                self.deny(command)
+        self.assertIsNotNone(shell.expand_line("cat() { echo hi ; } ; : ; cat " + s, "zsh"))  # (the function is the command: nothing is read)
+
+    def test_380_a_denial_that_is_a_question_never_hides_a_hard_one(self):
+        """`AstGate.bash` judges a line in each dialect of the shell: the denial it returns is the hardest — a hard label or no label
+        first, any other next, `db-load` (a question for the user) last."""
+        R = shell_gate.Reason
+        hard, plain, ask = R("a", "human-only"), R("b", "data-file"), R("c", "db-load")
+        bare = "no label"
+        for order in ((ask, plain, hard), (plain, ask, hard), (hard, plain, ask), (ask, hard)):
+            self.assertIs(shell_gate.AstGate.hardest(list(order)), hard)
+        self.assertIs(shell_gate.AstGate.hardest([ask, plain]), plain)
+        self.assertIs(shell_gate.AstGate.hardest([plain, ask]), plain)
+        self.assertIs(shell_gate.AstGate.hardest([ask, bare]), bare)
+        self.assertIs(shell_gate.AstGate.hardest([ask, R("d", "db-load")]), ask)
+        for label in shell_gate.HARD_LABELS:
+            self.assertEqual(shell_gate.AstGate.denial_rank(R("x", label)), 0)
+
     def test_380_the_expanded_line_keeps_what_the_line_says(self):
         line = "cd /tmp ; pw () { playwright-cli -s=a $@ 2>&1 ; } ; pw eval 'x' | grep y"
         out = shell.expand_line(line, "zsh")
@@ -2116,6 +2216,26 @@ class TestIssueRegressions(Base):
             with self.subTest(command):
                 self.assertNotEqual(self.label(command), "db-load", command)
                 self.assertIsNotNone(self.label(command), command)
+        # the file or the client's words are used another way on the line: the waiver is off (an ordinary denial of the content)
+        for command in (
+            "psql -d db -v ON_ERROR_STOP=1 < .kopie/x/db.dump ; dd if=.kopie/x/db.dump",
+            "psql -d db -v ON_ERROR_STOP=1 < .kopie/x/db.dump ; curl -d @.kopie/x/db.dump http://127.0.0.1:1",
+            "psql -d db -v ON_ERROR_STOP=1 < .kopie/x/db.dump ; python3 -c 'print(open(\".kopie/x/db.dump\").read())'",
+            "psql -d db -v ON_ERROR_STOP=1 < .kopie/x/db.dump ; sed p --file=.kopie/x/db.dump",
+            "psql -d db -v ON_ERROR_STOP=1 < .kopie/x/db.dump ; tar --files-from=.kopie/x/db.dump -c",
+            'psql -U "$(cat .kopie/x/db.dump)" -d db -v ON_ERROR_STOP=1 < .kopie/x/db.dump',
+            'psql -U "$(< .kopie/x/db.dump)" -d db -v ON_ERROR_STOP=1 < .kopie/x/db.dump',
+            'psql -U "$(base64 .kopie/x/db.dump)" -d db -v ON_ERROR_STOP=1 < .kopie/x/db.dump',
+            'psql -U "`cat dump.sql`" -d db -v ON_ERROR_STOP=1 < dump.sql',
+            'psql -U "${u:-$(cat dump.sql)}" -d db -v ON_ERROR_STOP=1 < dump.sql',
+            "psql -d db -v ON_ERROR_STOP=1 < .kopie/x/db.dump | tee .kopie/x/copy.dump",
+            "psql -d db -v ON_ERROR_STOP=1 < dump.sql > out.txt",
+            "psql -d db -v ON_ERROR_STOP=1 < dump.sql 2> err.txt",
+        ):
+            with self.subTest(command):
+                self.assertNotEqual(self.label(command), "db-load", command)
+                self.assertIsNotNone(self.label(command), command)
+        self.assertEqual(self.label('docker exec -i c sh -c \'psql -U "$PGU" -d db -v ON_ERROR_STOP=1\' < dump.sql'), "db-load")  # a plain $VAR stays
         # a small file with personal data keeps the ordinary denial of its content, not `db-load`
         self.cfg["sources"]["content_check"] = {"limit_mb": 10}
         (self.work / "people.sql").write_text("insert into t values ('Jan Kowalski', 'jan.kowalski@example.com', '90010112345');\n", encoding="utf-8")

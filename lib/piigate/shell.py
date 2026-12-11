@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import errno
 import json
+import fnmatch
 import os
 import re
 import hashlib
@@ -729,6 +730,70 @@ DECLARATIONS = {"declare", "typeset", "local", "readonly", "export"}
 CODE_ARRAYS = {"functions", "aliases", "galiases", "saliases"}  # zsh: assigning to an element defines code
 # builtins that assign to the variables named in their arguments: every identifier among the arguments is unknown after
 ASSIGNING = {"read", "mapfile", "readarray", "getopts", "unset", "coproc"}
+# builtins that set the variables named in their arguments without an assignment (zsh modules included)
+NAMING_BUILTINS = frozenset(
+    {"read", "mapfile", "readarray", "getopts", "unset", "coproc", "vared", "zparseopts", "sysread", "zstat", "strftime", "zformat", "wait",
+     "let", "select", "compgen", "zstyle", "zle", "unsetopt", "setopt"}
+)
+_DECLARING = DECLARATIONS | {"integer", "float"}
+_NAMEREF_FLAG = re.compile(r"[-+][A-Za-z]*n[A-Za-z]*")
+_IDENT = re.compile(r"[A-Za-z_]\w*")
+
+
+def implicit_setters(commands) -> tuple[set[str], bool]:
+    """The ONE rule of what a line may set without an assignment the model sees. `commands` is (head, args: list[Word], assigned: set)
+    of every command of the line (`assigned`: the names a declaration assigns in the plain form `declare x=1`). Returns (names, composed):
+    the names that a command sets by itself — `read x`, `mapfile`, `getopts`, `unset`, `vared`, `print -v x`, `printf -vx`, `let x=1`,
+    `declare -n r=x` (a nameref: BOTH names), `declare "P""W=x"`, a coprocess, `{fd}>` — and `composed` when such a command names a
+    variable with a word that is not literal (`read "$A$B"`, `printf -v "$A$B"`, `declare "$A$B=x"`, `let "$A$B=3"`): then ANY
+    name may be the one it sets, and every name is unknown."""
+    names: set[str] = set()
+    composed = False
+    for head, args, assigned in commands:
+        if head in ("print", "printf"):
+            for i, w in enumerate(args):
+                m = re.fullmatch(r"-[A-Za-z]*v(.*)", w.text, re.S)
+                if not m:
+                    continue
+                rest = m.group(1)
+                if rest:  # `printf -vNAME`
+                    named = _IDENT.match(rest) if w.static else None
+                    if named:
+                        names.add(named.group(0))
+                    else:
+                        composed = True
+                elif i + 1 < len(args) and args[i + 1].static and _IDENT.match(args[i + 1].text):
+                    names.add(_IDENT.match(args[i + 1].text).group(0))
+                else:
+                    composed = True
+        elif head in NAMING_BUILTINS:
+            for w in args:
+                if not w.static:
+                    composed = True
+                else:
+                    names.update(_IDENT.findall(w.text))
+        elif head in _DECLARING:
+            nameref = any(w.static and _NAMEREF_FLAG.fullmatch(w.text) for w in args)
+            for w in args:
+                if nameref:  # `declare -n r=x`: `r` is the other name — both are unknown
+                    if not w.static:
+                        composed = True
+                    else:
+                        names.update(_IDENT.findall(w.text))
+                    continue
+                if w.static and re.fullmatch(r"[-+][A-Za-z]*", w.text):
+                    continue  # an option
+                m = _IDENT.match(w.text)
+                if not m:
+                    composed = True  # a name built by an expansion: `declare "$A$B=x"`
+                elif w.static and m.group(0) not in assigned:
+                    names.add(m.group(0))  # `declare "P""W=x"`: a word, not an assignment the model has
+    return names, composed
+
+
+def redirect_variables(redirects) -> set[str]:
+    """The variables a `{name}>file` redirection sets (the descriptor)."""
+    return {r.fd[1:-1] for r in redirects if r.fd and r.fd.startswith("{") and r.fd.endswith("}")}
 
 
 # names that `read`, `select`, `[[ =~ ]]`, `getopts`, `cd`, `coproc`, `mapfile`, `$_` set without naming them: an assignment on the line says nothing
@@ -750,6 +815,7 @@ class VarModel:
     env: dict  # the environment the line may rely on, said explicitly
     dialect: str = DEFAULT_DIALECT
     depth: int = 0
+    all_unknown: bool = False  # a command names a variable it sets with a word that is not literal: any name may be set (`implicit_setters`)
 
     def elements(self, words, use: int, origin: str, positional, pwd, partial: bool = False) -> list[str] | None:
         """The values of a list of words (an array literal, the items of a `for`): each word's variants, flattened. A glob
@@ -790,6 +856,8 @@ class VarModel:
             return ("list", list(positional)) if positional is not None else ("unknown", None)
         if name == "#":
             return ("static", str(len(positional))) if positional is not None else ("unknown", None)
+        if self.all_unknown:
+            return "unknown", None
         found = self.sites.get(name)
         if found and name in IMPLICITLY_SET:
             return "unknown", None  # `REPLY=x ; read < f ; cat "$REPLY"`: the shell changes it without an assignment on the line
@@ -870,18 +938,20 @@ def build_model(calls: list, assigned_in_expansions=(), session: str = "/", dial
         if c.loop_var:
             items = c.argv[1:]
             sites.setdefault(c.loop_var, []).append((i, "loop", (list(items), True)) if items else (i, "dynamic", None))
-        words = [w.text for w in c.argv[1:] if w.static]
-        if c.name in ASSIGNING:
-            unknown |= {t for t in words if re.fullmatch(r"[A-Za-z_]\w*", t)}
-        elif c.name == "printf" and "-v" in words:
-            unknown |= set(words[words.index("-v") + 1 : words.index("-v") + 2])
-        elif c.name in DECLARATIONS and any(t.startswith("-") and "n" in t for t in words):
-            unknown |= {t.split("=")[0] for t in words if not t.startswith("-")}  # a nameref: `declare -n r=x`
+    commands = []
+    for c in calls:
+        eff = _effective(c.argv)
+        if eff and eff[0].static:
+            commands.append((os.path.basename(eff[0].text), eff[1:], {a.name for a in c.assigns}))
+    names, composed = implicit_setters(commands)
+    unknown |= names
+    for c in calls:
+        unknown |= redirect_variables(c.redirects)
     # the environment a line may rely on, said explicitly: nothing else is "known" (`$USER` stays the text `$USER`)
     env = {"HOME": os.path.expanduser("~"), "TMPDIR": os.environ.get("TMPDIR") or "/tmp"}
     if os.environ.get("SHELL"):
         env["SHELL"] = os.environ["SHELL"]
-    return VarModel(sites, unknown, env, dialect)
+    return VarModel(sites, unknown, env, dialect, all_unknown=composed)
 
 
 MAX_VARIANTS = 64
@@ -1875,7 +1945,8 @@ _PARAM_GLOB = re.compile(r"[*?\[]")
 _EXPAND_BLOCKERS = frozenset(
     {"eval", "source", ".", "trap", "alias", "unalias", "enable", "disable", "hash", "unhash", "functions", "autoload", "emulate",
      "setopt", "unsetopt", "set", "shopt", "typeset", "declare", "local", "readonly", "export", "read", "unset", "mapfile",
-     "readarray", "getopts", "printf", "let", "coproc", "integer", "float", "compdef", "zmodload", "vared", "zparseopts", "zstyle", "zle", "select"}
+     "readarray", "getopts", "printf", "let", "coproc", "integer", "float", "compdef", "zmodload", "vared", "zparseopts", "zstyle", "zle", "select", "unfunction", "zcompile", "sysread", "zstat",
+     "strftime", "zformat", "wait"}
 )
 # ... of those, the ones that only name variables: allowed when none of the names is a name the expansion relied on
 _EXPAND_NAMING = frozenset({"typeset", "declare", "local", "readonly", "export", "read", "unset", "mapfile", "readarray", "getopts", "printf", "let", "integer", "float"})
@@ -2029,6 +2100,60 @@ def _read_use(u: dict, src: bytes) -> tuple[str, bool] | None:
     return name, split
 
 
+def tree_setters(tree: dict) -> tuple[set[str], bool]:
+    """`implicit_setters` of the commands of a syntax tree (the same rule the walk's model uses)."""
+    commands = []
+    names: set[str] = set()
+    stack = [tree]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, list):
+            stack.extend(n)
+            continue
+        if not isinstance(n, dict):
+            continue
+        t = n.get("Type")
+        if t == "CallExpr":
+            eff = _effective([_word(a) for a in n.get("Args") or []])
+            if eff and eff[0].static:
+                commands.append((os.path.basename(eff[0].text), eff[1:], set()))
+        elif t == "DeclClause":
+            words, assigned = [], set()
+            for a in n.get("Args") or []:
+                if a.get("Name") and (a.get("Value") or a.get("Array") or a.get("Index") is not None):
+                    v = _word(a["Value"]) if a.get("Value") else Word("", "none", False)
+                    words.append(Word(_text(a["Name"]) + "=" + v.text, v.quoting, v.expands, v.kinds))
+                    assigned.add(_text(a["Name"]))
+                elif a.get("Name"):
+                    words.append(Word(_text(a["Name"]), "none", False))
+                elif a.get("Value"):
+                    words.append(_word(a["Value"]))
+            commands.append((_text(n.get("Variant") or {}) or "declare", words, assigned))
+        elif t == "LetClause":
+            commands.append(("let", [_word(x) for x in _find_words(n)], set()))
+        elif t == "CoprocClause":
+            commands.append(("coproc", [_word(n["Name"])] if n.get("Name") else [], set()))
+        fd = n.get("N")
+        if isinstance(fd, dict) and str(fd.get("Value", "")).startswith("{") and "Op" in n:
+            names.add(str(fd["Value"]).strip("{}"))
+        stack.extend(n.values())
+    found, composed = implicit_setters(commands)
+    return found | names, composed
+
+
+def _stray_words(calls, name: str, allowed: list[tuple[int, int]]) -> bool:
+    """Is `name` the VALUE of a word of a command anywhere but in the places that define or read it — after the quoting is removed
+    (`unfunction "ca""t"`, `unfunction ca\\t`, `read "P""W"`), or a pattern that matches it (`unfunction -m "c*"`)?"""
+    for call, _, _, _ in calls:
+        for a in call.get("Args") or []:
+            v = _word_value(a)
+            if v is None or any(x <= _off(a) and _off(a, "End") <= y for x, y in allowed):
+                continue
+            if v == name or (re.search(r"[*?\[]", v) and fnmatch.fnmatchcase(name, v)):
+                return True
+    return False
+
+
 def _stray(src: bytes, name: str, allowed: list[tuple[int, int]], function: bool = False) -> bool:
     """Is `name` written anywhere but in the places that are known to only define it once or read / call it?"""
     cls = b"A-Za-z0-9_.-" if function else b"A-Za-z0-9_"
@@ -2157,7 +2282,7 @@ def _apply(src: bytes, splices: list[tuple[int, int, str]], base: int = 0, end: 
     return b"".join(out)
 
 
-def _expansion_round(text: str, dialect: str, what: str, resolved: set[str]) -> str:
+def _expansion_round(text: str, dialect: str, what: str, resolved: set[str], forbidden: set[str] = frozenset()) -> str:
     """One pass over the line: `what` is "vars" or "funcs". Returns the new text (the same when nothing could be resolved)."""
     src = text.encode("utf-8", "surrogateescape")
     tree = ast(text, dialect)
@@ -2177,12 +2302,12 @@ def _expansion_round(text: str, dialect: str, what: str, resolved: set[str]) -> 
                     plain = not (a.get("Append") or a.get("Array") or a.get("Index") is not None) and a.get("Value")
                     defs.setdefault(name, []).append((a, _assign_value(a["Value"]) if plain else None, _off(s, "End")))
         for name, sites in defs.items():
-            if len(sites) != 1 or sites[0][1] is None or _special_name(name) or name in found["funcs"]:
+            if len(sites) != 1 or sites[0][1] is None or _special_name(name) or name in forbidden or name in found["funcs"]:
                 continue
             node, value, after = sites[0]
             reads = [u for u in uses if (r := _read_use(u, src)) and r[0] == name]
             allowed = [(_off(node["Name"]), _off(node["Name"], "End"))] + [(_off(u["node"]), _off(u["node"], "End")) for u in reads]
-            if _stray(src, name, allowed):
+            if _stray(src, name, allowed) or _stray_words(calls, name, allowed):
                 continue
             for u in reads:
                 if u["hdoc"] or u["word"] is None or _off(u["node"]) < after:
@@ -2202,7 +2327,7 @@ def _expansion_round(text: str, dialect: str, what: str, resolved: set[str]) -> 
             body = decl.get("Body") or {}
             block = body.get("Cmd") or {}
             if (
-                not _FUNC_NAME.fullmatch(name) or found["funcs"].get(name) != 1 or body.get("Redirs") or body.get("Background")
+                not _FUNC_NAME.fullmatch(name) or name in forbidden or found["funcs"].get(name) != 1 or body.get("Redirs") or body.get("Background")
                 or block.get("Type") != "Block" or not block.get("Stmts") or not all(_body_ok(x) for x in block["Stmts"])
             ):
                 continue
@@ -2229,7 +2354,7 @@ def _expansion_round(text: str, dialect: str, what: str, resolved: set[str]) -> 
                 if a0 is not None and not hdoc and not call.get("Assigns") and _off(call) >= after and _word_value(a0) == name:
                     ours.append((call, stmt, piped))
             allowed = skipped + [(_off(decl["Name"]), _off(decl["Name"], "End"))] + [(_off(c["Args"][0]), _off(c["Args"][0], "End")) for c, _, _ in ours]
-            if _stray(src, name, allowed, function=True):
+            if _stray(src, name, allowed, function=True) or _stray_words(calls, name, allowed):
                 continue
             for call, stmt, piped in ours:
                 args = [_Arg(a, src) for a in call["Args"][1:]]
@@ -2313,10 +2438,13 @@ def expand_line(command: str, dialect: str = DEFAULT_DIALECT) -> str | None:
     text = command
     names: set[str] = set()  # what was resolved: nothing in the line may assign to it
     try:
+        forbidden, composed = tree_setters(ast(command, dialect))  # the rule of the walk's model: one for both
+        if composed:
+            return None
         for _ in range(EXPAND_ROUNDS):
             before = text
             for what in ("vars", "funcs"):
-                text = _expansion_round(text, dialect, what, names)
+                text = _expansion_round(text, dialect, what, names, forbidden)
                 if len(text.encode("utf-8", "surrogateescape")) > limit:
                     return None
             if text == before:
@@ -2324,6 +2452,9 @@ def expand_line(command: str, dialect: str = DEFAULT_DIALECT) -> str | None:
         else:
             return None  # still changing: a cycle of functions
         if text == command:
+            return None
+        final, composed = tree_setters(ast(text, dialect))
+        if composed or final & names:
             return None
         return text if _expansion_trusted(text, dialect, names) else None
     except (ParseError, _Refused, RecursionError, KeyError, TypeError, ValueError, IndexError, AttributeError):
