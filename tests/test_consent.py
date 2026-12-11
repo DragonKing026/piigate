@@ -460,9 +460,11 @@ class GateConsentTests(unittest.TestCase):
         self.assertTrue(dialog.call_args.args[0].startswith("WARNING: piigate cannot tell"))
         self.assertLessEqual(len(dialog.call_args.args[0]), 290)
 
-    def password_gate(self, command=None, **kw):
+    def password_gate(self, command=None, tool="Bash", tool_input=None, **extra):
+        if tool_input is None:
+            tool_input = {"command": command, **extra}
         with _line(return_value="granted") as dialog:
-            out = hook_module.gate(self.data(command, mode="auto", session=f"s-{self.n}", **kw))
+            out = hook_module.gate(self.data(tool=tool, tool_input=tool_input, mode="auto", session=f"s-{self.n}"))
         self.n += 1
         return out, dialog
 
@@ -472,11 +474,11 @@ class GateConsentTests(unittest.TestCase):
         dialog.assert_not_called()
 
     def test_password_dialog_shows_the_whole_command(self):
-        command = self.read_cmd + " # " + "y" * 300 + " end\nnext\tline"
+        command = self.read_cmd + " # " + "y" * 30 + " end\nnext\tline"
         out, dialog = self.password_gate(command)
         self.assertIsNone(out)
         self.assertEqual(dialog.call_args.kwargs["shown"], command)  # never altered
-        self.assertNotIn("y" * 50, dialog.call_args.args[0])
+        self.assertNotIn("y" * 30, dialog.call_args.args[0])
         self.assertIn("(the command below: 2 lines, %d characters)" % len(command), dialog.call_args.args[0])
         self.assertLessEqual(len(dialog.call_args.args[0]), 290)
 
@@ -488,43 +490,81 @@ class GateConsentTests(unittest.TestCase):
         out, dialog = self.password_gate(self.read_cmd + " " * 8 + "# x")
         self.assertIsNone(out)
         dialog.assert_called_once()
-        self.assert_not_plain(*self.password_gate(self.read_cmd + "\n\t \n\t \n  # x"))
 
-    def test_control_and_format_characters_are_denied_not_stripped(self):
-        for ch in ("\r", "\x1b", "\x00", "\x7f", "\u202e", "\u200b", "\u2028"):
+    def test_only_plain_characters_are_shown(self):
+        for ch in ("\r", "\x1b", "\x00", "\x7f", "\u202e", "\u200b", "\u2028", "\u2800", "\u3164", "\u115f", "\uffa0",
+                   "\ufe0f", "\u00a0", "\u00d7"):
             with self.subTest(ch=repr(ch)):
                 self.assert_not_plain(*self.password_gate(self.read_cmd + f" #{ch}x"))
+        self.assert_not_plain(*self.password_gate(self.read_cmd + " #e\u0301"))  # a combining mark after a letter
+
+    def test_latin_diacritics_are_shown(self):
+        command = self.read_cmd + " # zażółć gęślą jaźń"
+        out, dialog = self.password_gate(command)
+        self.assertIsNone(out)
+        self.assertEqual(dialog.call_args.kwargs["shown"], command)
 
     def test_line_and_length_limits(self):
-        lines25 = "\n".join([self.read_cmd] + ["#"] * 24)
-        out, dialog = self.password_gate(lines25)
-        self.assertIsNone(out)
-        dialog.assert_called_once()
-        self.assertIn("25 lines", dialog.call_args.args[0])
-        self.assert_not_plain(*self.password_gate("\n".join([self.read_cmd] + ["#"] * 25)))
-        exact = self.read_cmd + " #" + "a" * (1500 - len(self.read_cmd) - 2)
-        self.assertEqual(len(exact), 1500)
-        out, dialog = self.password_gate(exact)
-        self.assertIsNone(out)
-        dialog.assert_called_once()
-        self.assert_not_plain(*self.password_gate(exact + "a"))
+        def fits(command):
+            out, dialog = self.password_gate(command)
+            return out is None and dialog.called
 
-    def test_edit_and_write_show_what_the_grant_covers(self):
-        path = str(self.root / "sens" / "people.csv")
-        out, dialog = self.password_gate(tool="Edit", tool_input={"file_path": path, "old_string": "OLDTEXT", "new_string": "NEWTEXT"})
+        # the old gate denies a multi-line command with a sensitive source (ordinary label), so lines come from a path read
+        lines15 = "\n".join([self.read_cmd] + ["#"] * 14)
+        self.assertTrue(fits(lines15))
+        out, dialog = self.password_gate(lines15)
+        self.assertIn("15 lines", dialog.call_args.args[0])
+        self.assert_not_plain(*self.password_gate("\n".join([self.read_cmd] + ["#"] * 15)))
+        exact = self.read_cmd + " #" + "a" * (200 - len(self.read_cmd) - 2)  # one line of exactly 200
+        self.assertEqual(len(exact), 200)
+        self.assertTrue(fits(exact))
+        self.assert_not_plain(*self.password_gate(exact + "a"))
+        rest = 800 - len(self.read_cmd) - 1
+        rows = [("#" * 100)] * (rest // 101) + ["#" * (rest % 101 - 1)] if rest % 101 > 1 else [("#" * 100)] * (rest // 101)
+        total800 = "\n".join([self.read_cmd, *rows])
+        total800 += "#" * (800 - len(total800))
+        self.assertEqual(len(total800), 800)
+        self.assertTrue(fits(total800))
+        self.assert_not_plain(*self.password_gate(total800 + "#"))
+
+    def test_every_input_key_is_shown_except_description_and_timeout(self):
+        out, dialog = self.password_gate(
+            self.read_cmd, run_in_background=True, dangerouslyDisableSandbox=False, description="DESCRX", timeout=1234
+        )
         self.assertIsNone(out)
         shown = dialog.call_args.kwargs["shown"]
-        for needle in (path, "OLDTEXT", "NEWTEXT", "old text", "new text"):
-            self.assertIn(needle, shown)
-        out, dialog = self.password_gate(tool="Edit", tool_input={"file_path": path, "old_string": "a" * 1500, "new_string": "b"})
-        self.assert_not_plain(out, dialog)
+        self.assertTrue(shown.startswith(self.read_cmd))
+        self.assertIn("run_in_background: True", shown)
+        self.assertIn("dangerouslyDisableSandbox: False", shown)
+        self.assertNotIn("DESCRX", shown)
+        self.assertNotIn("1234", shown)
+        self.assertLess(shown.index("dangerouslyDisableSandbox"), shown.index("run_in_background"))  # sorted
 
-    def test_write_shows_its_content(self):
-        # Write of a sensitive path is not denied by the gate (#23), so exercise the helper directly
-        shown = hook_module._shown("Write", {"file_path": "/p/x", "content": "CONTENTX"})
-        self.assertIn("CONTENTX", shown)
-        self.assertIn("content to write", shown)
-        self.assertIn("new cell source", hook_module._shown("NotebookEdit", {"notebook_path": "/p/n", "new_source": "SRC"}))
+    def test_edit_and_notebook_fields_are_shown(self):
+        path = str(self.root / "sens" / "people.csv")
+        out, dialog = self.password_gate(
+            tool="Edit", tool_input={"file_path": path, "old_string": "OLDTEXT", "new_string": "NEWTEXT", "replace_all": True}
+        )
+        self.assertIsNone(out)
+        shown = dialog.call_args.kwargs["shown"]
+        self.assertTrue(shown.startswith(f"Edit {path}"))
+        for needle in ("old_string: OLDTEXT", "new_string: NEWTEXT", "replace_all: True"):
+            self.assertIn(needle, shown)
+        shown = hook_module._shown("NotebookEdit", {"notebook_path": "/p/n", "new_source": "SRC", "edit_mode": "delete", "cell_id": "c1"})
+        for needle in ("NotebookEdit /p/n", "new_source: SRC", "edit_mode: delete", "cell_id: c1"):
+            self.assertIn(needle, shown)
+        shown = hook_module._shown("Write", {"file_path": "/p/x", "content": "line1\nline2"})
+        self.assertIn("content:\nline1\nline2", shown)
+
+    def test_non_scalar_field_is_denied(self):
+        for value in ({"a": 1}, ["x"]):
+            with self.subTest(value=value):
+                self.assert_not_plain(*self.password_gate(self.read_cmd, extra=value))
+        self.assertIsNone(hook_module._shown("Bash", {"command": "x", "k": [1]}))
+
+    def test_description_counts(self):
+        out, dialog = self.password_gate(self.read_cmd)
+        self.assertIn("(the command below: 1 lines, %d characters)" % len(self.read_cmd), dialog.call_args.args[0])
 
     def test_ask_text_has_no_control_characters_and_is_short(self):
         command = self.read_cmd + " \x00\x1b[31m" + "x" * 400

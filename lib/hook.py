@@ -121,10 +121,11 @@ DIALOG_NOTE = "Only what returns to Claude is filtered; what the command sends e
 SNIPPET_MAX = 150
 NOT_PLAIN = (
     "Consent: the command cannot be shown plainly in the consent window (too long, too many lines, long blank runs or "
-    "control characters) — split or simplify it."
+    "unusual characters) — split or simplify it."
 )
-SHOWN_MAX = 1500
-SHOWN_LINES = 25
+SHOWN_MAX = 800
+SHOWN_LINES = 15
+SHOWN_LINE = 200
 SHOWN_RUN = 8
 
 
@@ -134,33 +135,48 @@ def _plain(text: str, limit: int) -> str:
     return " ".join(text.split())[:limit]
 
 
-def _field(tool_input: dict, key: str) -> str:
-    value = tool_input.get(key)
-    return value if isinstance(value, str) else ""
+_GRANT_IGNORED = ("description", "timeout")  # the same two keys `consent.command_key` leaves out of the grant
+_PATH_KEYS = ("file_path", "notebook_path", "path")
 
 
-def _shown(tool: str, tool_input: dict) -> str:
-    """What the password window displays, and what the grant covers: the whole command, or the path with the content an
-    edit would write. Never altered (the grant hashes the original input); `_plainly_shown` refuses what cannot be shown."""
-    if _field(tool_input, "command"):
-        return tool_input["command"]
-    path = next((_field(tool_input, k) for k in ("file_path", "notebook_path", "path") if _field(tool_input, k)), "")
-    parts = [f"{tool} {path}".strip()]
-    for key, label in (
-        ("old_string", "old text"), ("new_string", "new text"), ("content", "content to write"), ("new_source", "new cell source"),
-        ("pattern", "pattern"), ("glob", "glob"),
-    ):
-        if _field(tool_input, key):
-            parts.append(f"--- {label} ---\n{tool_input[key]}")
-    return "\n".join(parts)
+def _shown(tool: str, tool_input: dict) -> str | None:
+    """What the password window displays — everything the grant covers (`consent.command_key`: every key of the input
+    except `description` and `timeout`): the main field first (the Bash command, or the tool and its path), then every
+    other key, sorted, as `key: value` (long or multi-line text goes on its own lines after a `key:` header). Never
+    altered (the grant hashes the original input). None when a value is not a scalar: it cannot be shown plainly."""
+    command = tool_input.get("command")
+    if tool == "Bash" and isinstance(command, str) and command:
+        main_key, main = "command", command
+    else:
+        main_key = next((k for k in _PATH_KEYS if isinstance(tool_input.get(k), str) and tool_input[k]), None)
+        main = f"{tool} {tool_input[main_key]}" if main_key else tool
+    lines = [main]
+    for key in sorted(k for k in tool_input if k not in _GRANT_IGNORED and k != main_key):
+        value = tool_input[key]
+        if not (value is None or isinstance(value, str | int | float | bool)):
+            return None
+        text = str(value)
+        if isinstance(value, str) and ("\n" in text or len(text) > 80):
+            lines.append(f"{key}:\n{text}")
+        else:
+            lines.append(f"{key}: {text}")
+    return "\n".join(lines)
 
 
-def _plainly_shown(shown: str) -> bool:
-    """The password window is a small scrolled box: refuse text that could hide its tail (length, lines, blank runs) or
-    that differs on screen from what runs (control and format characters other than newline and tab)."""
-    if len(shown) > SHOWN_MAX or shown.count("\n") + 1 > SHOWN_LINES or re.search(r"\s{%d,}" % (SHOWN_RUN + 1), shown):
+def _allowed_char(c: str) -> bool:
+    """ASCII text, newline, tab and Latin letters with diacritics (U+00C0–U+024F); nothing that can render blank or hide text."""
+    if c in "\n\t" or "\x20" <= c <= "\x7e":
+        return True
+    return "\u00c0" <= c <= "\u024f" and unicodedata.category(c).startswith("L")
+
+
+def _plainly_shown(shown: str | None) -> bool:
+    """The password window is a small scrolled box: only text that can be read whole is shown — an allowlist of characters
+    and limits on length, lines, line length and runs of blanks (padding hides the tail below the fold)."""
+    if shown is None or len(shown) > SHOWN_MAX or not all(_allowed_char(c) for c in shown):
         return False
-    return not any(c not in "\n\t" and (unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")) for c in shown)
+    lines = shown.split("\n")
+    return len(lines) <= SHOWN_LINES and all(len(x) <= SHOWN_LINE for x in lines) and not re.search(r"[ \t]{%d,}" % (SHOWN_RUN + 1), shown)
 
 
 def _snippet(tool: str, tool_input: dict) -> str:
