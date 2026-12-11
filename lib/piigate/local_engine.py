@@ -18,6 +18,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from . import config
+
 MODELS = {
     "pl": {
         "name": "pl_core_news_lg",
@@ -65,8 +67,8 @@ class ModelError(Exception):
 
 def models_dir() -> Path:
     """<data dir>/models: PIIGATE_DATA_DIR (tests), else $XDG_DATA_HOME/piigate, else ~/.local/share/piigate."""
-    if os.environ.get("PIIGATE_DATA_DIR"):
-        base = Path(os.environ["PIIGATE_DATA_DIR"])
+    if config.env("PIIGATE_DATA_DIR"):
+        base = Path(config.env("PIIGATE_DATA_DIR"))
     else:
         base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "piigate"
     d = base / "models"
@@ -97,7 +99,7 @@ def model_path(lang: str, *, download: bool = True, log=None) -> Path:
         log(f"downloading {m['name']} {m['version']} ({m['license']}) from {url}")
     with tempfile.TemporaryDirectory(dir=models_dir()) as tmp:
         wheel = Path(tmp) / "model.whl"
-        local = Path(os.environ.get("PIIGATE_WHEEL_DIR", "/nonexistent")) / url.rsplit("/", 1)[1]
+        local = Path(config.env("PIIGATE_WHEEL_DIR") or "/nonexistent") / url.rsplit("/", 1)[1]
         try:
             if local.is_file():  # offline install: same file, still checked below
                 shutil.copyfile(local, wheel)

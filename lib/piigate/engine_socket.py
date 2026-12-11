@@ -20,6 +20,8 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
+from . import config
+
 MAX_REQUEST = 8 * 1024 * 1024
 
 
@@ -45,7 +47,7 @@ def runtime_dir() -> Path:
 
 
 def socket_path() -> Path:
-    return Path(os.environ.get("PIIGATE_SOCKET") or runtime_dir() / "engine.sock")
+    return Path(config.env("PIIGATE_SOCKET") or runtime_dir() / "engine.sock")
 
 
 def request(payload: dict, timeout_s: float, path: Path | None = None) -> object:

@@ -90,7 +90,7 @@ class LocalEngine:
 
     def __init__(self, cfg: dict):
         e = engines.engine_cfg(cfg)
-        if os.environ.get("PIIGATE_FAKE_ENGINE") == "1":
+        if config.env("PIIGATE_FAKE_ENGINE") == "1":
             log("PIIGATE_FAKE_ENGINE=1: test-only regex analyzer instead of Presidio")
             analyze, status = fake_analyze, lambda: "loaded (fake engine, test only)"
         else:

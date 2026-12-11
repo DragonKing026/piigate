@@ -10,14 +10,40 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]  # plugin directory
 DEFAULT_CONFIG = ROOT / "config.json"
 
+# System mode: root-owned settings in SYSTEM_DIR/config.json. The user's config file then only TIGHTENS them
+# (`tighten`), and the environment variables below are ignored — a model could set them for a hook or the engine.
+SYSTEM_DIR = Path("/etc/piigate")
+SYSTEM_IGNORED_ENV = frozenset(
+    {"PIIGATE_CONFIG_DIR", "PIIGATE_DATA_DIR", "PIIGATE_FAKE_ENGINE", "PIIGATE_SOCKET", "PIIGATE_WHEEL_DIR", "XDG_DOCUMENTS_DIR"}
+)
+
+
+def system_mode() -> bool:
+    """Does the system configuration exist? A dangling symlink, a directory or an unreadable entry count as existing —
+    system mode never falls back to the user's configuration just because the file is broken."""
+    try:
+        os.lstat(SYSTEM_DIR / "config.json")
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def env(name: str) -> str | None:
+    """Environment variable; None in system mode for the variables the user (or the model) must not steer."""
+    if name in SYSTEM_IGNORED_ENV and system_mode():
+        return None
+    return os.environ.get(name)
+
 
 def config_dir() -> Path:
     # PIIGATE_CONFIG_DIR is for tests only; the gate denies Bash commands that set PIIGATE_*.
-    return Path(os.environ.get("PIIGATE_CONFIG_DIR") or Path(home_dir()) / ".config" / "piigate")
+    return Path(env("PIIGATE_CONFIG_DIR") or Path(home_dir()) / ".config" / "piigate")
 
 
 def data_dir() -> Path:
-    return Path(os.environ.get("PIIGATE_DATA_DIR") or Path(home_dir()) / ".local" / "share" / "piigate")
+    return Path(env("PIIGATE_DATA_DIR") or Path(home_dir()) / ".local" / "share" / "piigate")
 
 
 def _merge(base: dict, changes: dict) -> dict:
@@ -30,13 +56,106 @@ def _merge(base: dict, changes: dict) -> dict:
     return result
 
 
+def _read_json_object(path: Path) -> dict:
+    """The JSON object in `path`; ValueError (also for OSError, bad UTF-8, a non-object) with a short reason."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"{path.name}: {type(e).__name__}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name}: a JSON object expected")
+    return data
+
+
+def _leaves(node: dict, prefix: str, schema, known: dict):
+    """(key, value) pairs of an overlay as the schema sees them; `_*` keys are comments. A dict that is not itself
+    a setting is walked; anything else is a leaf (unknown ones are reported by the caller)."""
+    for k, v in node.items():
+        if k.startswith("_"):
+            continue
+        key = f"{prefix}{k}"
+        if isinstance(v, dict) and not (key in known and known[key].kind == "dict"):
+            yield from _leaves(v, key + ".", schema, known)
+        else:
+            yield key, v
+
+
+def tighten(base: dict, overlay: dict) -> tuple[dict, list[str]]:
+    """`base` with the changes of `overlay` that do not weaken protection. Returns the merged config and the list of
+    ignored keys with the reason (`key: why`). Per schema key: `adds` lists are merged as a union (base items stay),
+    root-only and unknown keys, invalid values and anything `schema.is_loosening` says loosens are ignored."""
+    from . import schema
+
+    known = schema.by_key()
+    result, ignored = base, []
+    for key, value in _leaves(overlay, "", schema, known):
+        s = known.get(key)
+        if s is None:
+            ignored.append(f"{key}: unknown setting")
+        elif s.direction == "root_only":
+            ignored.append(f"{key}: only the system configuration may change it")
+        elif errors := schema.validate(schema.set_({}, key, value)):
+            ignored.append(errors[0])
+        else:
+            old = schema.get(result, key)
+            if s.direction == "adds":
+                if not isinstance(old, list) or not isinstance(value, list):
+                    ignored.append(f"{key}: a list expected")
+                    continue
+                merged = list(old) + [x for x in value if x not in old]
+                result = schema.set_(result, key, merged)
+            elif schema.is_loosening(key, old, value):
+                ignored.append(f"{key}: would weaken the system setting")
+            else:
+                result = schema.set_(result, key, value)
+    return result, ignored
+
+
+_report: dict = {"system": False, "ignored": [], "error": None}
+
+
+def load_report() -> dict:
+    """What the last `load()` did: `system` mode, overlay keys it `ignored` (with reasons) and the system `error`
+    (set when the system configuration is broken and the gate denies). For `status` and the settings window."""
+    return {"system": _report["system"], "ignored": list(_report["ignored"]), "error": _report["error"]}
+
+
+def _load_base() -> dict:
+    global _report
+    cfg = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    if not system_mode():
+        _report = {"system": False, "ignored": [], "error": None}
+        user_cfg = config_dir() / "config.json"
+        if user_cfg.is_file():
+            cfg = _merge(cfg, json.loads(user_cfg.read_text(encoding="utf-8")))
+        return cfg
+    from . import FilterError, schema
+
+    _report = {"system": True, "ignored": [], "error": None}
+    try:
+        system = _read_json_object(SYSTEM_DIR / "config.json")
+        if errors := schema.validate(system):
+            raise ValueError("; ".join(errors[:3]))
+    except ValueError as e:
+        _report["error"] = f"system configuration is broken ({e})"
+        raise FilterError(f"{_report['error']} — denying everything (deny by default); an administrator must fix it") from None
+    cfg = _merge(cfg, system)
+    user_cfg = config_dir() / "config.json"
+    if user_cfg.is_file():
+        try:
+            overlay = _read_json_object(user_cfg)
+        except ValueError as e:
+            _report["ignored"].append(f"user configuration ignored ({e})")
+        else:
+            cfg, ignored = tighten(cfg, overlay)
+            _report["ignored"] += ignored
+    return cfg
+
+
 def load(cwd: str | None = None) -> dict:
     """cwd — working directory (hook, piigate CLI, MCP server): adds the project filters from `.claude/piigate.json` of this
     directory and of the session directory (`CLAUDE_PROJECT_DIR`), plus the in-project data directories."""
-    cfg = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
-    user_cfg = config_dir() / "config.json"
-    if user_cfg.is_file():
-        cfg = _merge(cfg, json.loads(user_cfg.read_text(encoding="utf-8")))
+    cfg = _load_base()
     from . import project  # lazy import: project uses this module
 
     if cwd is None:
@@ -234,7 +353,7 @@ DEFAULT_ANONYMIZED = DOCUMENTS + "/piigate/Anonymized-data"
 def documents_dir() -> str:
     """XDG documents directory: `XDG_DOCUMENTS_DIR` from the environment or ~/.config/user-dirs.dirs, else ~/Documents.
     The gate denies Bash commands that mention XDG_DOCUMENTS_DIR (a prefix would move the sensitive directories for `piigate`)."""
-    value = os.environ.get("XDG_DOCUMENTS_DIR", "")
+    value = env("XDG_DOCUMENTS_DIR") or ""
     if not value:
         try:
             text = (Path(home_dir()) / ".config" / "user-dirs.dirs").read_text(encoding="utf-8")
@@ -286,6 +405,8 @@ def in_sensitive(cfg: dict, real_path: str) -> bool:
 def protected_dirs(cfg: dict) -> list[str]:
     result = [expand(k) for k in cfg["protected"]]
     result += [str(data_dir().resolve()), str(config_dir().resolve())]
+    if system_mode():
+        result.append(str(SYSTEM_DIR.resolve()))
     # the local engine's socket directory: a model that binds its own socket there could answer "nothing found"
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
