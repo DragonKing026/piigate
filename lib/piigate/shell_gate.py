@@ -127,6 +127,44 @@ DB_OPTIONS = {
               frozenset({"-h", "-P", "-u", "-D"}), frozenset({"--host", "--port", "--user", "--database"})),
 }
 DB_OPTIONS["mariadb"] = DB_OPTIONS["mysql"]
+# a file read by a database client that LOADS it (`pg_restore -d db < dump`, `psql -d db < dump.sql`, also through
+# `docker compose exec -T svc …` / `docker exec -i c …` and `sh -c '<client …>'`): what the client prints is its own status and the
+# results of the statements, which go through the output filter — the file's text is not the output. Only a client with options that
+# are KNOWN not to print or write its input (no echo, no verbose, no `-f` / `-l` / `-e` / `-c`, no output file) and, for `pg_restore`, a
+# target database (without one it writes the SQL of the archive to stdout). The path of the file is still judged as any path
+# (sensitive directories, symlinks); only the check of its CONTENT (data extension, size) is waived (#51).
+DB_LOAD = {
+    "pg_restore": {
+        "short": frozenset("ceO1xsavw") | {"C"}, "vshort": frozenset("UdhpnNtF"),
+        "long": frozenset({"--clean", "--create", "--if-exists", "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges", "--no-acl",
+                           "--no-comments", "--no-publications", "--no-subscriptions", "--no-security-labels", "--no-tablespaces",
+                           "--no-table-access-method", "--no-data-for-failed-tables", "--disable-triggers", "--data-only", "--schema-only",
+                           "--verbose", "--no-password"}),
+        "vlong": frozenset({"--username", "--dbname", "--host", "--port", "--schema", "--exclude-schema", "--table", "--format"}),
+        "need": frozenset({"-d", "--dbname"}), "operands": 0, "checked": {},
+    },
+    "psql": {
+        "short": frozenset("qAtXw1"), "vshort": frozenset("hpUdv"),
+        "long": frozenset({"--quiet", "--no-psqlrc", "--single-transaction", "--no-password", "--no-align", "--tuples-only"}),
+        "vlong": frozenset({"--host", "--port", "--username", "--dbname", "--set", "--variable"}),
+        "need": frozenset(), "operands": 2,
+        "checked": {"-v": r"ON_ERROR_STOP=\w+", "--set": r"ON_ERROR_STOP=\w+", "--variable": r"ON_ERROR_STOP=\w+"},
+    },
+    "mysql": {
+        "short": frozenset("sBNqfCo"), "vshort": frozenset("hPuDS"),
+        "long": frozenset({"--batch", "--silent", "--skip-column-names", "--no-defaults", "--force", "--binary-mode", "--compress"}),
+        "vlong": frozenset({"--host", "--port", "--user", "--database", "--default-character-set", "--socket"}),
+        "need": frozenset(), "operands": 1, "checked": {}, "password": True,
+    },
+    "sqlite3": {
+        "short": frozenset(), "vshort": frozenset(), "long": frozenset(), "vlong": frozenset(), "need": frozenset(), "operands": 1, "checked": {},
+        "singles": frozenset({"-bail", "-batch", "-noheader", "-header"}), "min_operands": 1,
+    },
+}
+DB_LOAD["mariadb"] = DB_LOAD["mysql"]
+CONTAINER_FLAGS = frozenset({"-T", "-i", "-t", "-it", "-ti", "-iT", "-Ti", "--no-TTY", "--interactive", "--tty"})
+CONTAINER_VALUES = frozenset({"-u", "--user", "-w", "--workdir"})
+COMPOSE_VALUES = frozenset({"-f", "--file", "-p", "--project-name", "--project-directory", "--profile"})
 PYTHON_PLAIN_FLAGS = {"-u", "-B", "-O", "-OO", "-q", "-I", "-s", "-S", "-E"}  # python options that do not run or load code
 # a prefix assignment that is harmless to a program that reads its input as data (`LC_ALL=C sort`); any other (`LESSOPEN=… less`,
 # `PATH=. sort`, `GIT_EDITOR=sh git commit -e`, `LD_PRELOAD=… cat`) lets the environment decide what the program runs: no exception
@@ -205,6 +243,7 @@ class AstGate(gate.Gate):
         self._model: shell.VarModel | None = None
         self._named_dirs: dict[str, str] = {}
         self._current: _Parsed | None = None
+        self._db_loads: set[str] = set()  # real paths of the files a database client of the line loads (`db-load`, see `_db_load_files`)
         self._stage_log: list[tuple[list[str], set[int], list, bool]] = []  # per stage judged by the last `_touches` (see `_creates_only`)
 
     # ------------------------------------------------------------------------------------------------ building
@@ -638,6 +677,7 @@ class AstGate(gate.Gate):
     def _bash_in(self, command: str, files: bool = True) -> str | None:
         self.parse_error = self.parse_kind = self.internal_error = ""
         self._current = None
+        self._db_loads = set()
         if "\x00" in command:
             return super().bash(command, files)
         try:
@@ -645,6 +685,7 @@ class AstGate(gate.Gate):
                 # the names the line defines (variables, functions) are resolved first: the line is judged as the shell will read it
                 command = shell.expand_line(command, self.dialect) or command
                 self._current = self._store(command)
+                self._db_loads = self._db_load_files(self._current)
             except shell.ParseError as e:
                 self.parse_error = str(e)
                 self.parse_kind = e.kind
@@ -690,6 +731,176 @@ class AstGate(gate.Gate):
         except Exception as e:  # whatever the adapter did not foresee: deny, and say so
             self.internal_error = f"{type(e).__name__}: {e}"[:200]
             return Reason(f"piigate: command denied — the shadow gate failed ({type(e).__name__}). {gate.HINT}", "internal-error")
+
+    # ------------------------------------------------------------------------------------------------ a file loaded into a database (#51)
+
+    def path_kind(self, s: str, *, ancestor: bool = False, content: bool = True, searching: bool = False, protected: bool = True):
+        """A file that a database client of the line only LOADS (`_db_load_files`) is judged as a path — sensitive directories, symlinks —
+        but its content is not read into a verdict: a dump of 30 MB cannot be checked, and nothing of it comes back as the output."""
+        if content and self._db_loads and gate._path(s, self.cwd) in self._db_loads:
+            content = False
+        return super().path_kind(s, ancestor=ancestor, content=content, searching=searching, protected=protected)
+
+    @staticmethod
+    def _db_args_ok(spec: dict, args: list[shell.Word]) -> bool:
+        """Every option of `args` is one of `spec`: known not to print or write what it reads. An option that takes a value takes the
+        next word, whatever it is (`-U "$POSTGRES_USER"`); everything else is a literal word. The operands are at most `spec["operands"]`."""
+        seen: set[str] = set()
+        operands = 0
+        i = 0
+        rest_are_operands = False
+        while i < len(args):
+            w = args[i]
+            i += 1
+            if not w.static:
+                return False
+            t = w.text
+            if rest_are_operands or not t.startswith("-") or t == "-":
+                if t == "-" or t.startswith("-") and not rest_are_operands:
+                    return False
+                operands += 1
+                continue
+            if t == "--":
+                rest_are_operands = True
+                continue
+            name, eq, value = t.partition("=")
+            key = ""
+            if t.startswith("--"):
+                if t in spec["long"]:
+                    continue
+                if name not in spec["vlong"]:
+                    return False
+                key = name
+                if not eq:
+                    if i >= len(args):
+                        return False
+                    value_word, i = args[i], i + 1
+                    value = value_word.text if value_word.static else None
+            elif t in spec.get("singles", ()):
+                continue
+            elif spec.get("password") and t.startswith("-p"):
+                continue  # mysql `-p` / `-psecret`: the password, no option follows in the same word
+            elif len(t) >= 2 and t[1] in spec["vshort"]:
+                key = "-" + t[1]
+                if len(t) > 2:
+                    value = t[2:]
+                else:
+                    if i >= len(args):
+                        return False
+                    value_word, i = args[i], i + 1
+                    value = value_word.text if value_word.static else None
+            elif all(ch in spec["short"] for ch in t[1:]):
+                continue
+            else:
+                return False
+            seen.add(key)
+            if key in spec["checked"] and (value is None or not re.fullmatch(spec["checked"][key], value)):
+                return False
+        if operands > spec["operands"] or operands < spec.get("min_operands", 0):
+            return False
+        return not spec["need"] or bool(spec["need"] & seen)
+
+    def _db_client_inside(self, words: list[shell.Word]) -> bool:
+        """`words` is a database client of DB_LOAD with options of its spec, or `sh -c 'such a client'` (one simple command)."""
+        if not words or not words[0].static:
+            return False
+        name = words[0].text
+        if name in DB_LOAD:
+            return self._db_args_ok(DB_LOAD[name], words[1:])
+        if name in ("sh", "bash", "ash", "dash") and len(words) == 3 and words[1].static and words[1].text == "-c" and words[2].static:
+            try:
+                tree = shell.ast(words[2].text, "bash")
+            except shell.ParseError:
+                return False
+            stmts = tree.get("Stmts") or []
+            if len(stmts) != 1 or any(stmts[0].get(k) for k in ("Redirs", "Background", "Negated", "Coprocess")):
+                return False
+            cmd = stmts[0].get("Cmd") or {}
+            if cmd.get("Type") != "CallExpr" or cmd.get("Assigns") or not cmd.get("Args"):
+                return False
+            try:
+                inner = [shell._word(a) for a in cmd["Args"]]
+            except shell.ParseError:
+                return False
+            return bool(inner[0].static) and inner[0].text in DB_LOAD and self._db_args_ok(DB_LOAD[inner[0].text], inner[1:])
+        return False
+
+    def _db_loader(self, c: shell.Call, p: _Parsed, rebound: bool) -> bool:
+        """Does `c` run a database client of DB_LOAD — itself or inside `docker [compose] exec` / `podman exec` — with options that only
+        load? The same conditions as for a data receiver (`_stdin_file_receiver`): no function, alias or prefix assignment, a program of
+        a system directory, an environment nobody changed."""
+        words = shell._effective(c.argv)
+        if (
+            rebound or not words or not words[0].static or self._prefix_assignment(c) or not self._known_location(words[0].text)
+            or self._receiver_environment_changed(p) or c.piped_in
+        ):
+            return False
+        if len(words) != len(c.argv) and not {
+            os.path.basename(w.text) for w in c.argv[: len(c.argv) - len(words)] if w.static
+        } <= {"command", "builtin", "noglob", "nocorrect", "time", "nice"}:
+            return False
+        name = os.path.basename(words[0].text)
+        if name in p.functions:
+            return False
+        if name in DB_LOAD:
+            return self._db_args_ok(DB_LOAD[name], words[1:])
+        if name not in ("docker", "podman", "docker-compose"):
+            return False
+        i = 1
+        if name == "docker-compose" or (len(words) > 1 and words[1].static and words[1].text == "compose" and name == "docker"):
+            i = 1 if name == "docker-compose" else 2
+            while i < len(words) and words[i].static and words[i].text.startswith("-"):  # `-f file`, `-p project`
+                if words[i].text not in COMPOSE_VALUES or i + 1 >= len(words) or not words[i + 1].static:
+                    return False
+                i += 2
+        if i >= len(words) or not words[i].static or words[i].text != "exec":
+            return False
+        i += 1
+        while i < len(words) and words[i].static and words[i].text.startswith("-"):
+            if words[i].text in CONTAINER_FLAGS:
+                i += 1
+            elif words[i].text in CONTAINER_VALUES and i + 1 < len(words) and words[i + 1].static:
+                i += 2
+            else:
+                return False  # `-e VAR=…` / `--env-file` (the environment of the client), `-d`, `--privileged`, … 
+        if i >= len(words) or not words[i].static:
+            return False
+        return self._db_client_inside(words[i + 1 :])  # (words[i] is the service or container)
+
+    def _db_load_files(self, p: _Parsed) -> set[str]:
+        """The real paths of the files that a database client of the line loads by `< file` (#51): the target is a literal, the call
+        has no other input, and nothing else on the line names that file or a directory above it — a `cat` of it would put its text in
+        the output. Empty when anything is uncertain."""
+        rebound = shell.may_define_code(p.calls)
+        found: dict[int, tuple[shell.Call, list[str]]] = {}
+        for c in p.calls:
+            ins = [r for r in c.redirects if r.op in ("<", "<<", "<<<", "<>", "<&", "<<-")]
+            if len(ins) != 1 or ins[0].op != "<" or ins[0].fd not in (None, "0") or ins[0].target is None or not ins[0].target.static:
+                continue
+            if not c.cwd_known or not c.cwds or not self._db_loader(c, p, rebound):
+                continue
+            found[id(c)] = (c, sorted({gate._path(ins[0].target.text, d) for d in c.cwds} | {gate._path(ins[0].target.text, self.cwd)}))
+        if not found:
+            return set()
+        mine: set[int] = set(found)
+        stack = [c for c, _ in found.values()]
+        while stack:  # what the line's `sh -c '…'` operand made of the client is the same call
+            for sub in stack.pop().substitutions:
+                mine.add(id(sub))
+                stack.append(sub)
+        paths = {x for _, ps in found.values() for x in ps}
+        for c in p.calls:
+            if id(c) in mine:
+                continue
+            for w in [*c.argv, *(r.target for r in c.redirects if r.target is not None)]:
+                if not w.static:
+                    return set()
+                for d in [*c.cwds, self.cwd]:
+                    here = gate._path(w.text, d) if w.text else ""
+                    if any(here == q or q.startswith(here.rstrip("/") + "/") for q in paths):
+                        return set()
+        return paths
+
 
     # ------------------------------------------------------------------------------------------------ operands from a command
 

@@ -1243,6 +1243,48 @@ class TestIssueRegressions(Base):
         big = "f () { cat " + "$@ " * 40 + "; } ; f " + "a" * 40 + " ; f " + "b" * 40
         self.assertIsNone(shell.expand_line(big, "zsh"))  # the expanded line would be more than 4 times the line
 
+    def test_380_names_the_shell_sets_by_itself_are_never_resolved(self):
+        """`REPLY=x ; read < f ; cat "$REPLY"`: the value the use sees is not the one assigned (commit-sentry). Implicit setters: `read`
+        and `select` (REPLY), zsh `[[ =~ ]]` (MATCH, match, MBEGIN…), bash `[[ =~ ]]` (BASH_REMATCH), `cd` (PWD, OLDPWD), `getopts` (OPTARG,
+        OPTIND), `coproc` (COPROC), `mapfile` (MAPFILE), `$_` — none of those names is resolved."""
+        s = "../Sensitive-data/people.csv"
+        (self.work / "p.txt").write_text(f"{s}\n", encoding="utf-8")
+        lines = (
+            'REPLY=x ; read < p.txt ; cat "$REPLY"',
+            'REPLY=x ; read < p.txt ; cat $REPLY',
+            'MATCH=x ; [[ $(<p.txt) =~ .* ]] ; cat "$MATCH"',
+            'match=x ; [[ $(<p.txt) =~ .* ]] ; cat "$match"',
+            'BASH_REMATCH=x ; [[ $(<p.txt) =~ .* ]] ; cat "$BASH_REMATCH"',
+            'OLDPWD=x ; cd .. ; cat "$OLDPWD"/work',
+            'PWD=x ; cd ln ; cat "$PWD/people.csv"',
+            'OPTARG=x ; getopts a: o -a ../Sensitive-data ; cat "$OPTARG"/people.csv',
+            'OPTIND=x ; cat "$OPTIND"',
+            'COPROC=x ; coproc cat ; cat "$COPROC"',
+            'MAPFILE=x ; mapfile < p.txt ; cat "${MAPFILE[0]}"',
+            'MBEGIN=x ; cat "$MBEGIN"',
+            'path=x ; cat "$path"',
+            'argv=x ; cat "$argv"',
+            'HOME=../Sensitive-data ; cat "$HOME/people.csv"',
+            'PATH=../Sensitive-data ; cat "$PATH/people.csv"',
+            'x=y ; echo $_ ; cat "$_"',
+        )
+        for command in lines:
+            with self.subTest(command):
+                for d in ("bash", "zsh"):
+                    self.assertIsNone(shell.expand_line(command, d), (d, command))
+        # nor does the walk's own model of values take them for the assigned value (the use stays the text it is, as for any unknown)
+        for command, name in (
+            (lines[0], "REPLY"), (lines[2], "MATCH"), (lines[3], "match"), (lines[4], "BASH_REMATCH"), (lines[5], "OLDPWD"), (lines[6], "PWD"),
+            (lines[7], "OPTARG"), (lines[9], "COPROC"), (lines[10], "MAPFILE"),
+        ):
+            with self.subTest(command):
+                for d in ("bash", "zsh"):
+                    try:
+                        calls = shell.parse(command, cwd=str(self.work), dialect=d)
+                    except shell.ParseError:
+                        continue
+                    self.assertEqual(calls.model.value(name, 99), ("unknown", None), (d, command))
+
     def test_380_the_expanded_line_keeps_what_the_line_says(self):
         line = "cd /tmp ; pw () { playwright-cli -s=a $@ 2>&1 ; } ; pw eval 'x' | grep y"
         out = shell.expand_line(line, "zsh")
@@ -1987,6 +2029,105 @@ class TestIssueRegressions(Base):
         ):
             with self.subTest(command):
                 self.allow(command)
+
+    def db_files(self) -> None:
+        """A dump and a script the content check cannot judge (limit 0 MB: any file is 'too large'), and a link to a sensitive file."""
+        self.cfg["sources"]["content_check"] = {"limit_mb": 0}
+        (self.work / ".kopie" / "x").mkdir(parents=True)
+        (self.work / ".kopie" / "x" / "db.dump").write_text("PGDMP\n", encoding="utf-8")
+        (self.work / "dump.sql").write_text("select 1;\n", encoding="utf-8")
+        (self.work / "lk.sql").symlink_to("../Sensitive-data/people.csv")
+
+    def test_51_a_file_loaded_into_a_database_client_is_not_read_for_its_content(self):
+        """#51: `pg_restore … < dump` brings nothing of the dump back as output: only the client's status does. The path is judged as
+        any path; the content check (size, data extension) is waived — for options known not to print or write the input."""
+        self.db_files()
+        issue = (
+            "docker compose exec -T postgres sh -c 'pg_restore -U \"$POSTGRES_USER\" -d db --clean --if-exists --single-transaction'"
+            " < .kopie/x/db.dump"
+        )
+        self.assertIsNotNone(self.ast("zsh").bash("cat dump.sql"))  # (the check is on: any other reader of the file is refused)
+        for command in (
+            issue,
+            "docker compose exec -T postgres pg_restore -U u -d db --no-owner < .kopie/x/db.dump",
+            "docker compose -f dc.yml exec -T postgres pg_restore -d db < .kopie/x/db.dump",
+            "docker-compose exec -T postgres pg_restore -d db < .kopie/x/db.dump",
+            "docker exec -i c pg_restore -U u -d db < .kopie/x/db.dump",
+            "docker exec -i c sh -c 'psql -U u -d db' < dump.sql",
+            "docker compose exec -T -u postgres db psql -d db -v ON_ERROR_STOP=1 < dump.sql",
+            "pg_restore -h localhost -U u -d db -1 < .kopie/x/db.dump",
+            "psql -h localhost -d db < dump.sql",
+            "psql -q -X -d db --single-transaction < dump.sql",
+            "psql db < dump.sql",
+            "mysql -u r db < dump.sql",
+            "mariadb -h h -u r -D db < dump.sql",
+            "sqlite3 app.db < dump.sql",
+            "sqlite3 -bail app.db < dump.sql",
+        ):
+            with self.subTest(command):
+                self.allow(command)
+        for command in (
+            # an option that prints, echoes or writes the input (or a program that is not a client with a target)
+            "psql -a -d db < dump.sql",
+            "psql -e -d db < dump.sql",
+            "psql --echo-all -d db < dump.sql",
+            "psql --echo-queries -d db < dump.sql",
+            "psql -b -d db < dump.sql",
+            "psql -E -d db < dump.sql",
+            "psql -L log.txt -d db < dump.sql",
+            "psql -o out.txt -d db < dump.sql",
+            "psql -f dump.sql -d db < dump.sql",
+            "psql -c 'select 1' -d db < dump.sql",
+            "psql -v ECHO=all -d db < dump.sql",
+            "pg_restore -f - -d db < .kopie/x/db.dump",
+            "pg_restore -d db -f - < .kopie/x/db.dump",
+            "pg_restore -l < .kopie/x/db.dump",
+            "pg_restore < .kopie/x/db.dump",
+            "pg_restore --clean < .kopie/x/db.dump",
+            "pg_restore -d db other.dump < .kopie/x/db.dump",
+            "mysql -v -u r db < dump.sql",
+            "mysql --verbose -u r db < dump.sql",
+            "mysql --tee=out.txt -u r db < dump.sql",
+            "mysql -e 'select 1' db < dump.sql",
+            "mysql --init-command='x' db < dump.sql",
+            "sqlite3 -echo app.db < dump.sql",
+            "sqlite3 -cmd .shell app.db < dump.sql",
+            "sqlite3 app.db .dump < dump.sql",
+            "sqlite3 < dump.sql",
+            "cat < dump.sql",
+            "tee out.txt < dump.sql",
+            "docker compose exec -T postgres sh -c 'pg_restore -f -' < .kopie/x/db.dump",
+            "docker compose exec -T postgres bash -c 'psql -a' < dump.sql",
+            "docker compose exec -T postgres sh -c 'pg_restore -d db; cat /x' < .kopie/x/db.dump",
+            "docker compose exec -T postgres sh -c 'pg_restore -d db | cat' < .kopie/x/db.dump",
+            "docker compose exec -T postgres sh -c 'pg_restore -d db' extra < .kopie/x/db.dump",
+            "docker compose exec -T -e LD_PRELOAD=x postgres pg_restore -d db < .kopie/x/db.dump",
+            "docker compose exec -T --env-file e postgres pg_restore -d db < .kopie/x/db.dump",
+            "docker compose exec -d postgres pg_restore -d db < .kopie/x/db.dump",
+            "docker run -i img pg_restore -d db < .kopie/x/db.dump",
+            "PGOPTIONS=x psql -d db < dump.sql",
+            "/tmp/psql -d db < dump.sql",
+            # the file is a sensitive one (named, through a link, in a sensitive directory) or something else on the line reads it
+            "psql -d db < ../Sensitive-data/people.csv",
+            "psql -d db < ln/people.csv",
+            "psql -d db < lk.sql",
+            "docker compose exec -T postgres psql -U u < ../Sensitive-data/people.csv",
+            "psql -d db < dump.sql ; cat dump.sql",
+            "psql -d db < dump.sql ; cat .kopie/x/db.dump",
+            "psql -d db < dump.sql ; cat .kopie/x/*",
+            "psql -d db < .kopie/x/db.dump ; cat .kopie",
+            "psql -d db < dump.sql ; rg x .",
+            'psql -d db < dump.sql ; cat "$f"',
+            "cat dump.sql | psql -d db",
+            "psql -d db < dump.sql < other.sql",
+            "psql -d db <<< 'select 1' < dump.sql",
+            "alias psql=cat ; psql -d db < dump.sql",
+        ):
+            with self.subTest(command):
+                self.deny(command)
+        # a client in a function of the line is the function; after a `cd` the file is named from another directory (not followed)
+        self.deny("psql () { cat ; } ; psql -d db < dump.sql")
+        self.deny("cd .kopie/x && pg_restore -d db < db.dump")
 
     def test_43_stdin_from_a_file_still_runs_as_code_when_the_receiver_takes_its_program_from_it(self):
         (self.work / "script.py").write_text("x\n", encoding="utf-8")

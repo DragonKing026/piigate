@@ -731,6 +731,13 @@ CODE_ARRAYS = {"functions", "aliases", "galiases", "saliases"}  # zsh: assigning
 ASSIGNING = {"read", "mapfile", "readarray", "getopts", "unset", "coproc"}
 
 
+# names that `read`, `select`, `[[ =~ ]]`, `getopts`, `cd`, `coproc`, `mapfile`, `$_` set without naming them: an assignment on the line says nothing
+# about the value a later use sees
+IMPLICITLY_SET = frozenset(
+    "_ REPLY MATCH MBEGIN MEND match mbegin mend reply BASH_REMATCH OPTARG OPTIND OLDPWD PWD COPROC MAPFILE".split()
+)
+
+
 class _Plain(str):
     """An element whose glob characters were QUOTED where it was written (`a=('../S*')`): a name, until bash expands it
     unquoted; an element written with an unquoted glob (`a=(../S*)`) is the pattern (the shell searched the disk)."""
@@ -784,6 +791,8 @@ class VarModel:
         if name == "#":
             return ("static", str(len(positional))) if positional is not None else ("unknown", None)
         found = self.sites.get(name)
+        if found and name in IMPLICITLY_SET:
+            return "unknown", None  # `REPLY=x ; read < f ; cat "$REPLY"`: the shell changes it without an assignment on the line
         if found and any(payload and payload[1] for _, _, payload in found):
             # an ARRAY (or a `for` variable): every element ever put into it is a possible value of ANY use of the name —
             # whatever the order, whatever else is dynamic or unknown about it (`declare a; a+=(…)`, `unset a; …`, in a
@@ -1866,12 +1875,32 @@ _PARAM_GLOB = re.compile(r"[*?\[]")
 _EXPAND_BLOCKERS = frozenset(
     {"eval", "source", ".", "trap", "alias", "unalias", "enable", "disable", "hash", "unhash", "functions", "autoload", "emulate",
      "setopt", "unsetopt", "set", "shopt", "typeset", "declare", "local", "readonly", "export", "read", "unset", "mapfile",
-     "readarray", "getopts", "printf", "let", "coproc", "integer", "float", "compdef", "zmodload"}
+     "readarray", "getopts", "printf", "let", "coproc", "integer", "float", "compdef", "zmodload", "vared", "zparseopts", "zstyle", "zle", "select"}
 )
 # ... of those, the ones that only name variables: allowed when none of the names is a name the expansion relied on
 _EXPAND_NAMING = frozenset({"typeset", "declare", "local", "readonly", "export", "read", "unset", "mapfile", "readarray", "getopts", "printf", "let", "integer", "float"})
 _BODY_FORBIDDEN = frozenset({"return", "shift", "set", "getopts", "local", "declare", "typeset", "read", "unset", "export", "readonly", "exec", "break", "continue", "wait", "trap"})
 _POSITIONAL = frozenset("123456789@*")
+
+
+# names the shell sets or reads on its own: never resolved. A value assigned to one of them is not the value a later use sees (`REPLY=x ;
+# read < f ; cat "$REPLY"`, zsh `MATCH=x ; [[ … =~ … ]]`, `cd` sets PWD / OLDPWD, `getopts` OPTARG / OPTIND, `select` REPLY, `coproc` COPROC,
+# `$_`). Implicit setters only ever set these, so an ordinary name is only changed by a statement that names it (the textual scan of
+# `_stray`); the heads that set names of their own accord are refused besides (`_EXPAND_BLOCKERS`).
+_SPECIAL_NAMES = frozenset(
+    """_ REPLY MATCH MBEGIN MEND match mbegin mend reply BASH_REMATCH OLDPWD PWD OPTARG OPTIND OPTERR RANDOM SRANDOM SECONDS LINENO HOME IFS PATH
+    SHELL SHLVL UID EUID PPID HOSTNAME HOSTTYPE OSTYPE MACHTYPE GROUPS FUNCNAME DIRSTACK PIPESTATUS COPROC MAPFILE TMOUT TIMEFORMAT CDPATH ENV
+    MAILPATH MAILCHECK MAIL GLOBIGNORE FIGNORE LANG LANGUAGE TERM USER USERNAME LOGNAME TMPDIR TTY KEYS BUFFER CURSOR LBUFFER RBUFFER WIDGET
+    PREBUFFER NUMERIC HISTCMD ERRNO CPUTYPE VENDOR ARGV0 WORDCHARS TRY_BLOCK_ERROR COLUMNS LINES EDITOR VISUAL PAGER
+    path fpath cdpath manpath module_path mailpath argv status pipestatus histchars signals options commands aliases functions dirstack jobtexts
+    parameters psvar prompt precmd_functions preexec_functions chpwd_functions zsh_eval_context funcstack funcfiletrace funcsourcetrace
+    watch fignore termcap terminfo galiases saliases builtins dis_aliases dis_builtins nameddirs userdirs historywords history""".split()
+)
+_SPECIAL_PREFIXES = ("BASH", "ZSH", "LC_", "COMP", "HIST", "EPOCH", "PS", "XDG_", "SSH_", "LD_", "PYTHON", "NODE", "GIT_", "PG", "MYSQL")
+
+
+def _special_name(name: str) -> bool:
+    return name in _SPECIAL_NAMES or name.startswith(_SPECIAL_PREFIXES) or name.isdigit() or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
 
 
 class _Refused(Exception):
@@ -2148,7 +2177,7 @@ def _expansion_round(text: str, dialect: str, what: str, resolved: set[str]) -> 
                     plain = not (a.get("Append") or a.get("Array") or a.get("Index") is not None) and a.get("Value")
                     defs.setdefault(name, []).append((a, _assign_value(a["Value"]) if plain else None, _off(s, "End")))
         for name, sites in defs.items():
-            if len(sites) != 1 or sites[0][1] is None or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name in found["funcs"]:
+            if len(sites) != 1 or sites[0][1] is None or _special_name(name) or name in found["funcs"]:
                 continue
             node, value, after = sites[0]
             reads = [u for u in uses if (r := _read_use(u, src)) and r[0] == name]
