@@ -39,8 +39,8 @@ OPAQUE = frozenset(
 )
 ASK_MODES = {"default", "acceptEdits", "plan", None}  # the human can be asked in the permission dialog
 PASSWORD_MODES = {"auto", "bypassPermissions"}  # no permission dialog: ask for the password in a window
-PENDING_TTL_S = 15 * 60
 FILE_TTL_S = 24 * 3600
+PENDING_TTL_S = FILE_TTL_S  # safe that long: a pending entry is bound to the tool_use_id of the asked call
 SUDO = "/usr/bin/sudo"
 DIALOG_TIMEOUT_S = 120
 REASON_MAX = 290
@@ -61,11 +61,12 @@ def is_opaque(reason: str) -> bool:
     return label in OPAQUE or label not in shadow.REASON_LABELS
 
 
-def command_key(session_id: str, tool: str, tool_input: dict) -> str:
-    """The identity of one command in one session; `description` and `timeout` do not change it, any other byte does."""
+def command_key(session_id: str, tool: str, tool_input: dict, cwd: str) -> str:
+    """The identity of one command in one session and one working directory (`cat people.csv` allowed in a test repo is
+    not allowed in a PHI project); `description` and `timeout` do not change it, any other byte does."""
     rest = {k: v for k, v in tool_input.items() if k not in _IGNORED_INPUT}
-    payload = json.dumps(rest, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256("\0".join((session_id, tool, payload)).encode("utf-8", "surrogatepass")).hexdigest()
+    payload = json.dumps([session_id, cwd, tool, rest], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def enabled(cfg: dict) -> bool:
@@ -184,8 +185,17 @@ class Store:
         pending = data.get("pending")
         return {
             "granted": [k for k in granted if isinstance(k, str)] if isinstance(granted, list) else [],
+            # tool_use_id → [command key, time asked]
             "pending": (
-                {k: v for k, v in pending.items() if isinstance(k, str) and isinstance(v, int | float)}
+                {
+                    i: [v[0], v[1]]
+                    for i, v in pending.items()
+                    if isinstance(i, str)
+                    and isinstance(v, list)
+                    and len(v) == 2
+                    and isinstance(v[0], str)
+                    and isinstance(v[1], int | float)
+                }
                 if isinstance(pending, dict)
                 else {}
             ),
@@ -206,17 +216,27 @@ class Store:
             if key not in state["granted"]:
                 state["granted"].append(key)
 
-    def add_pending(self, key: str) -> None:
+    def add_pending(self, key: str, tool_use_id: str) -> None:
+        """The gate asked the human about this one call (`tool_use_id`): only the PostToolUse of that same call may
+        turn it into a grant — a refused call never runs, so its id never comes back."""
+        if not (isinstance(tool_use_id, str) and tool_use_id):
+            raise ValueError("a pending consent needs the tool_use_id of the call")
         with self._locked() as state:
             now = time.time()
-            state["pending"] = {k: t for k, t in state["pending"].items() if now - t <= PENDING_TTL_S}
-            state["pending"][key] = now
+            state["pending"] = {i: v for i, v in state["pending"].items() if now - v[1] <= PENDING_TTL_S}
+            state["pending"][tool_use_id] = [key, now]
 
-    def promote_pending(self, key: str) -> bool:
-        """Pending (and not expired) → granted; True when it was pending."""
+    def promote_pending(self, key: str, tool_use_id) -> bool:
+        """The call `tool_use_id` was pending for this very key (and not expired) → granted; True when it was. Another
+        call with the same input (another id), or the same id with another input, promotes nothing."""
+        if not (isinstance(tool_use_id, str) and tool_use_id):
+            return False
         with self._locked() as state:
-            started = state["pending"].pop(key, None)
-            if started is None or time.time() - started > PENDING_TTL_S:
+            entry = state["pending"].get(tool_use_id)
+            if entry is None or entry[0] != key:
+                return False
+            del state["pending"][tool_use_id]
+            if time.time() - entry[1] > PENDING_TTL_S:
                 return False
             if key not in state["granted"]:
                 state["granted"].append(key)

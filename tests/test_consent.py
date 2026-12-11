@@ -1,6 +1,7 @@
 """piigate consent core tests — hard labels, command key and the per-session consent store (synthetic data only)."""
 
 import hashlib
+import itertools
 import json
 import os
 import shutil
@@ -48,35 +49,52 @@ class ConsentTests(unittest.TestCase):
         self.assertEqual(consent.PASSWORD_MODES, {"auto", "bypassPermissions"})
 
     def test_key_ignores_description_and_timeout(self):
-        a = consent.command_key("s", "Bash", {"command": "cat x.csv", "description": "a", "timeout": 5})
-        b = consent.command_key("s", "Bash", {"command": "cat x.csv", "description": "b"})
+        a = consent.command_key("s", "Bash", {"command": "cat x.csv", "description": "a", "timeout": 5}, "/w")
+        b = consent.command_key("s", "Bash", {"command": "cat x.csv", "description": "b"}, "/w")
         self.assertEqual(a, b)
 
-    def test_key_differs_for_other_command_or_session(self):
-        base = consent.command_key("s", "Bash", {"command": "cat x.csv"})
-        self.assertNotEqual(base, consent.command_key("s", "Bash", {"command": "cat x.csv "}))
-        self.assertNotEqual(base, consent.command_key("t", "Bash", {"command": "cat x.csv"}))
-        self.assertNotEqual(base, consent.command_key("s", "Read", {"command": "cat x.csv"}))
+    def test_key_differs_for_other_command_session_or_cwd(self):
+        base = consent.command_key("s", "Bash", {"command": "cat x.csv"}, "/w")
+        self.assertNotEqual(base, consent.command_key("s", "Bash", {"command": "cat x.csv "}, "/w"))
+        self.assertNotEqual(base, consent.command_key("t", "Bash", {"command": "cat x.csv"}, "/w"))
+        self.assertNotEqual(base, consent.command_key("s", "Read", {"command": "cat x.csv"}, "/w"))
+        self.assertNotEqual(base, consent.command_key("s", "Bash", {"command": "cat x.csv"}, "/w2"))
+        self.assertNotEqual(base, consent.command_key("s", "Bash", {"command": "cat x.csv"}, ""))
 
     def test_store_grant_and_pending(self):
         store = consent.Store("sess-1")
-        key = consent.command_key("sess-1", "Bash", {"command": "cat x.csv"})
-        store.add_pending(key)
+        key = consent.command_key("sess-1", "Bash", {"command": "cat x.csv"}, "/w")
+        store.add_pending(key, "toolu_a")
         self.assertFalse(store.is_granted(key))
-        self.assertTrue(store.promote_pending(key))
+        self.assertTrue(store.promote_pending(key, "toolu_a"))
         self.assertTrue(store.is_granted(key))
-        self.assertFalse(store.promote_pending(key))
+        self.assertFalse(store.promote_pending(key, "toolu_a"))
         self.assertFalse(consent.Store("sess-2").is_granted(key))
         store.grant("other")
         self.assertTrue(consent.Store("sess-1").is_granted("other"))
 
-    def test_pending_expires(self):
+    def test_pending_is_bound_to_the_tool_use_id(self):
+        store = consent.Store("sess-id")
+        store.add_pending("k", "toolu_a")
+        self.assertFalse(store.promote_pending("k", "toolu_b"))  # another call with the same input
+        self.assertFalse(store.promote_pending("other", "toolu_a"))  # the same id with another input
+        self.assertFalse(store.is_granted("k"))
+        self.assertTrue(store.promote_pending("k", "toolu_a"))
+        for bad in (None, "", 5):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                store.add_pending("k2", bad)
+            self.assertFalse(store.promote_pending("k2", bad))
+
+    def test_pending_expires_with_the_file(self):
         store = consent.Store("sess-exp")
         with unittest.mock.patch("time.time", return_value=1_000_000.0):
-            store.add_pending("k")
-        with unittest.mock.patch("time.time", return_value=1_000_000.0 + 16 * 60):
-            self.assertFalse(store.promote_pending("k"))
-            self.assertFalse(store.is_granted("k"))
+            store.add_pending("k", "toolu_a")
+            store.add_pending("k", "toolu_b")
+        with unittest.mock.patch("time.time", return_value=1_000_000.0 + 23 * 3600):
+            self.assertTrue(store.promote_pending("k", "toolu_a"))
+        with unittest.mock.patch("time.time", return_value=1_000_000.0 + 25 * 3600):
+            self.assertFalse(store.promote_pending("k", "toolu_b"))
+        self.assertEqual(consent.PENDING_TTL_S, consent.FILE_TTL_S)
 
     def test_store_file_mode_0600_and_old_files_purged(self):
         store = consent.Store("sess-mode")
@@ -266,6 +284,9 @@ class PasswordDialogTests(unittest.TestCase):
                 self.assertEqual(consent.confirm_password("x", need_display=False), "granted")
 
 
+_IDS = itertools.count(1)
+
+
 def _line(**kw):
     return unittest.mock.patch.object(consent, "confirm_password", **kw)
 
@@ -292,17 +313,24 @@ class ConsentWorld(unittest.TestCase):
         cfg = {"sources": {"directories": [str(self.root / "sens")], "only_phi_projects": False}, **extra}
         self.user_config.write_text(json.dumps(cfg), encoding="utf-8")
 
-    def data(self, command=None, mode="default", session="s-1", tool="Bash", tool_input=None, **extra):
+    def data(self, command=None, mode="default", session="s-1", tool="Bash", tool_input=None, cwd=None, **extra):
+        """One call as the hook sees it; every call gets its own `tool_use_id` (pass `tool_use_id=None` to drop it)."""
         d = {
             "tool_name": tool,
             "tool_input": tool_input if tool_input is not None else {"command": command},
-            "cwd": str(self.root / "work"),
+            "cwd": str(cwd or self.root / "work"),
             "permission_mode": mode,
+            "tool_use_id": f"toolu_{next(_IDS)}",
             **extra,
         }
+        if d["tool_use_id"] is None:
+            del d["tool_use_id"]
         if session is not None:
             d["session_id"] = session
         return d
+
+    def key(self, session: str, tool: str, tool_input: dict, cwd=None) -> str:
+        return consent.command_key(session, tool, tool_input, str(cwd or self.root / "work"))
 
     @property
     def read_cmd(self) -> str:
@@ -337,8 +365,39 @@ class GateConsentTests(ConsentWorld):
         self.assertEqual(self.decision(hook_module.gate(data)), "ask")
         # the human refused: no PostToolUse promotion; an identical retry must ask again, never pass
         self.assertEqual(self.decision(hook_module.gate(data)), "ask")
-        key = consent.command_key("s-1", "Bash", {"command": self.read_cmd})
+        key = self.key("s-1", "Bash", {"command": self.read_cmd})
         self.assertFalse(consent.Store("s-1").is_granted(key))
+
+    def test_refusal_then_retry_with_a_new_id_asks_again(self):
+        first = self.data(self.read_cmd, session="s-retry")
+        self.assertEqual(self.decision(hook_module.gate(first)), "ask")
+        retry = self.data(self.read_cmd, session="s-retry")
+        self.assertNotEqual(first["tool_use_id"], retry["tool_use_id"])
+        self.assertEqual(self.decision(hook_module.gate(retry)), "ask")
+        self.assertFalse(consent.Store("s-retry").is_granted(self.key("s-retry", "Bash", {"command": self.read_cmd})))
+
+    def test_ask_without_tool_use_id_denies(self):
+        for mode in ("default", "acceptEdits", "plan"):
+            with self.subTest(mode=mode), _line() as dialog:
+                out = hook_module.gate(self.data(self.read_cmd, mode=mode, session="s-noid", tool_use_id=None))
+                self.assertEqual(self.decision(out), "deny")
+                dialog.assert_not_called()
+        self.assertEqual(consent.Store("s-noid")._read()["pending"], {})
+
+    def test_other_cwd_asks_again(self):
+        other = self.root / "other"
+        other.mkdir()
+        with _line(return_value="granted") as dialog:
+            self.assertIsNone(hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-cwd")))
+            self.assertIsNone(hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-cwd")))
+            self.assertEqual(dialog.call_count, 1)
+            self.assertIsNone(hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-cwd", cwd=other)))
+            self.assertEqual(dialog.call_count, 2)
+        self.assertEqual(self.decision(hook_module.gate(self.data(self.read_cmd, session="s-cwd2"))), "ask")
+        key = self.key("s-cwd2", "Bash", {"command": self.read_cmd})
+        consent.Store("s-cwd2").grant(key)
+        self.assertIsNone(hook_module.gate(self.data(self.read_cmd, session="s-cwd2")))
+        self.assertEqual(self.decision(hook_module.gate(self.data(self.read_cmd, session="s-cwd2", cwd=other))), "ask")
 
     def test_password_in_auto_and_bypass(self):
         for mode in ("auto", "bypassPermissions"):
@@ -385,7 +444,7 @@ class GateConsentTests(ConsentWorld):
             self.assertEqual(dialog.call_count, 2)
 
     def test_granted_is_valid_in_ask_modes_too(self):
-        key = consent.command_key("s-g", "Bash", {"command": self.read_cmd})
+        key = self.key("s-g", "Bash", {"command": self.read_cmd})
         consent.Store("s-g").grant(key)
         self.assertIsNone(hook_module.gate(self.data(self.read_cmd, session="s-g")))
 
@@ -824,7 +883,7 @@ class OutputConsentTests(ConsentWorld):
             self.skipTest("Presidio is not running")
         data = self.data(session="s-out-4", tool="Grep", tool_input={"pattern": "x", "path": str(self.root / "sens")})
         store = consent.Store("s-out-4")
-        store.grant(consent.command_key("s-out-4", "Grep", data["tool_input"]))
+        store.grant(self.key("s-out-4", "Grep", data["tool_input"]))
         out = self.post(data, {"mode": "content", "content": self.record, "numLines": 1})
         updated = out["hookSpecificOutput"]["updatedToolOutput"]
         self.assertEqual(leaks(updated["content"]), [])
@@ -853,7 +912,7 @@ class OutputConsentTests(ConsentWorld):
     def test_consented_read_of_unknown_shapes_is_hidden(self):
         path = str(self.root / "sens" / "people.csv")
         data = self.data(session="s-out-11", tool="Read", tool_input={"file_path": path})
-        consent.Store("s-out-11").grant(consent.command_key("s-out-11", "Read", data["tool_input"]))
+        consent.Store("s-out-11").grant(self.key("s-out-11", "Read", data["tool_input"]))
         for response in (
             {"type": "notebook", "file": {"filePath": path, "cells": [{"source": self.record}]}},
             {"type": "image", "file": {"base64": "QUJD" * 20, "type": "image/png"}},
@@ -870,7 +929,7 @@ class OutputConsentTests(ConsentWorld):
         p = self.PATIENT
         name = f"{p['first_name']}-{p['surname']}.csv"
         data = self.data(session="s-out-12", tool="Grep", tool_input={"pattern": "x", "path": str(self.root / "sens")})
-        consent.Store("s-out-12").grant(consent.command_key("s-out-12", "Grep", data["tool_input"]))
+        consent.Store("s-out-12").grant(self.key("s-out-12", "Grep", data["tool_input"]))
         response = {"mode": "files_with_matches", "filenames": [f"/d/{name}"], "numFiles": 1}
         self.write_user(ENGINE_DOWN)
         text = self.shown(self.post(data, response))
@@ -890,7 +949,7 @@ class OutputConsentTests(ConsentWorld):
             self.skipTest("Presidio is not running")
         blob = base64.b64encode(self.record.encode()).decode()
         data = self.data(self.read_cmd, session="s-out-13")
-        consent.Store("s-out-13").grant(consent.command_key("s-out-13", "Bash", data["tool_input"]))
+        consent.Store("s-out-13").grant(self.key("s-out-13", "Bash", data["tool_input"]))
         text = self.shown(self.post(data, self.bash_response(f"data: {blob}")))
         self.assertNotIn(blob, text)
         self.assertEqual(leaks(text), [])
@@ -898,7 +957,7 @@ class OutputConsentTests(ConsentWorld):
 
     def test_hidden_message_does_not_quote_other_exceptions(self):
         data = self.data(self.read_cmd, session="s-out-14")
-        consent.Store("s-out-14").grant(consent.command_key("s-out-14", "Bash", data["tool_input"]))
+        consent.Store("s-out-14").grant(self.key("s-out-14", "Bash", data["tool_input"]))
         with unittest.mock.patch("piigate.text.filter_text", side_effect=ValueError(self.record)):
             text = self.shown(self.post(data, self.bash_response()))
         self.assertIn("Output hidden", text)
@@ -915,14 +974,38 @@ class OutputConsentTests(ConsentWorld):
         baseline = self.post(self.data(self.read_cmd + " ", session="s-out-6b"), self.bash_response())
         out = self.post(other, self.bash_response())
         self.assertEqual(out, baseline)
-        self.assertFalse(consent.Store("s-out-6").is_granted(consent.command_key("s-out-6", "Bash", other["tool_input"])))
+        self.assertFalse(consent.Store("s-out-6").is_granted(self.key("s-out-6", "Bash", other["tool_input"])))
         # the pending entry of the asked command is still there (only its own PostToolUse promotes it)
-        self.assertTrue(consent.Store("s-out-6").promote_pending(consent.command_key("s-out-6", "Bash", data["tool_input"])))
+        key = self.key("s-out-6", "Bash", data["tool_input"])
+        self.assertTrue(consent.Store("s-out-6").promote_pending(key, data["tool_use_id"]))
+
+    def test_refused_ask_is_not_laundered_by_an_allowed_call(self):
+        # F1: `cat people.csv` asked in sens/ and refused; the same text in work/ (a harmless file) is allowed. Its
+        # PostToolUse must not promote the refused call's pending entry: back in sens/ the gate asks again.
+        (self.root / "work" / "people.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        sens, work = self.root / "sens", self.root / "work"
+        self.ask(self.data("cat people.csv", cwd=sens, session="s-launder"))
+        allowed = self.data("cat people.csv", cwd=work, session="s-launder")
+        self.assertIsNone(hook_module.gate(allowed))
+        self.post(allowed, self.bash_response("a,b\n1,2"))
+        self.ask(self.data("cat people.csv", cwd=sens, session="s-launder"))
+        self.assertFalse(consent.Store("s-launder").is_granted(self.key("s-launder", "Bash", {"command": "cat people.csv"}, sens)))
+
+    def test_post_with_another_tool_use_id_does_not_promote(self):
+        data = self.data(self.read_cmd, session="s-out-id")
+        self.ask(data)
+        baseline = self.post(self.data(self.read_cmd, session=None), self.bash_response())
+        self.assertEqual(self.post({**data, "tool_use_id": "toolu_other"}, self.bash_response()), baseline)
+        missing = {k: v for k, v in data.items() if k != "tool_use_id"}
+        self.assertEqual(self.post(missing, self.bash_response()), baseline)
+        key = self.key("s-out-id", "Bash", data["tool_input"])
+        self.assertFalse(consent.Store("s-out-id").is_granted(key))
+        self.assertTrue(consent.Store("s-out-id").promote_pending(key, data["tool_use_id"]))  # still pending for its own id
 
     def test_grant_in_another_session_is_not_consented(self):
         data = self.data(self.read_cmd, session="s-out-7")
-        consent.Store("s-out-7-other").grant(consent.command_key("s-out-7-other", "Bash", data["tool_input"]))
-        consent.Store("s-out-7-other").grant(consent.command_key("s-out-7", "Bash", data["tool_input"]) + "x")
+        consent.Store("s-out-7-other").grant(self.key("s-out-7-other", "Bash", data["tool_input"]))
+        consent.Store("s-out-7-other").grant(self.key("s-out-7", "Bash", data["tool_input"]) + "x")
         baseline = self.post(self.data(self.read_cmd, session=None), self.bash_response())
         self.assertEqual(self.post(data, self.bash_response()), baseline)
 
@@ -935,7 +1018,7 @@ class OutputConsentTests(ConsentWorld):
     def test_invalid_project_file_keeps_priority(self):
         (self.root / "work" / ".claude" / "piigate.json").write_text("{not json", encoding="utf-8")
         data = self.data(self.read_cmd, session="s-out-9")
-        consent.Store("s-out-9").grant(consent.command_key("s-out-9", "Bash", data["tool_input"]))
+        consent.Store("s-out-9").grant(self.key("s-out-9", "Bash", data["tool_input"]))
         text = self.shown(self.post(data, self.bash_response()))
         self.assertIn("Output hidden", text)
         self.assertEqual(leaks(text), [])
@@ -943,7 +1026,7 @@ class OutputConsentTests(ConsentWorld):
     def test_consent_filtered_is_logged_without_content(self):
         self.write_user(ENGINE_DOWN)
         data = self.data(self.read_cmd, session="s-out-10")
-        consent.Store("s-out-10").grant(consent.command_key("s-out-10", "Bash", data["tool_input"]))
+        consent.Store("s-out-10").grant(self.key("s-out-10", "Bash", data["tool_input"]))
         log = config.data_dir() / "decisions.log"
         before = log.read_text(encoding="utf-8") if log.exists() else ""
         self.post(data, self.bash_response())

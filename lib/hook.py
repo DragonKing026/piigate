@@ -240,7 +240,7 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
             _log(denial)
             return _deny(reason)
         tool_input = data.get("tool_input") or {}
-        key = consent.command_key(session_id, tool, tool_input)
+        key = _consent_key(data, session_id, tool)
         store = consent.Store(session_id)
         if store.is_granted(key):
             _log({"hook": "gate", "tool": tool, "decision": "consent-reused", "label": label})
@@ -249,7 +249,12 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
         text = _plain(str(reason), 4000)
         warning = OPAQUE_WARNING if consent.is_opaque(reason) else ""
         if mode in consent.ASK_MODES:
-            store.add_pending(key)
+            tool_use_id = data.get("tool_use_id")
+            if not (isinstance(tool_use_id, str) and tool_use_id):
+                # the pending entry is bound to this call's id; without it a later allowed call could promote it
+                _log({**denial, "consent": "no-tool-use-id"})
+                return _deny(reason)
+            store.add_pending(key, tool_use_id)
             _log({"hook": "gate", "tool": tool, "decision": "consent-asked", "label": label})
             return {
                 "hookSpecificOutput": {
@@ -452,19 +457,28 @@ def consent_tool(cfg: dict, tool: str) -> bool:
         return False
 
 
+def _consent_key(data: dict, session_id: str, tool: str) -> str:
+    """`consent.command_key` of the call: the session, the working directory, the tool and its input."""
+    from piigate import consent
+
+    cwd = data.get("cwd")
+    return consent.command_key(session_id, tool, data.get("tool_input") or {}, cwd if isinstance(cwd, str) else "")
+
+
 def _consented(cfg: dict, data: dict, tool: str) -> bool:
-    """True when this very call went through on human consent: the gate left it pending and a PostToolUse for the
-    identical input now proves it ran (`promote_pending`), or the key was granted earlier in this session. Any
-    failure — no session, a Store error — means "not consented": the output is handled as it was before."""
+    """True when this very call went through on human consent: the gate left this call (its `tool_use_id`) pending
+    and its PostToolUse now proves it ran (`promote_pending`), or the key was granted earlier in this session. Another
+    call with the same text — allowed by the gate for another reason — promotes nothing. Any failure — no session, a
+    Store error — means "not consented": the output is handled as it was before."""
     session_id = data.get("session_id")
     if not isinstance(session_id, str) or not session_id or not consent_tool(cfg, tool):
         return False
     try:
         from piigate import consent
 
-        key = consent.command_key(session_id, tool, data.get("tool_input") or {})
+        key = _consent_key(data, session_id, tool)
         store = consent.Store(session_id)
-        return bool(store.promote_pending(key) or store.is_granted(key))
+        return bool(store.promote_pending(key, data.get("tool_use_id")) or store.is_granted(key))
     except Exception:  # noqa: BLE001 — fail closed: the usual (stricter) handling applies
         return False
 
