@@ -45,8 +45,8 @@ class ConsentTests(unittest.TestCase):
         self.assertIn("human-only-precise", shadow.FEATURES)
 
     def test_modes(self):
-        self.assertEqual(consent.ASK_MODES, {"default", "acceptEdits", "plan", None})
-        self.assertEqual(consent.PASSWORD_MODES, {"auto", "bypassPermissions"})
+        self.assertEqual(consent.ASK_MODES, {"default", "acceptEdits", "plan"})
+        self.assertEqual(consent.PASSWORD_MODES, {"auto", "bypassPermissions", None})  # F7: no mode → no prompt assumed
 
     def test_key_ignores_description_and_timeout(self):
         a = consent.command_key("s", "Bash", {"command": "cat x.csv", "description": "a", "timeout": 5}, "/w")
@@ -116,6 +116,9 @@ class ConsentTests(unittest.TestCase):
         self.assertTrue(consent.enabled({}))
         self.assertTrue(consent.enabled({"consent": True}))
         self.assertFalse(consent.enabled({"consent": False}))
+        for value in ("yes", "true", 1, 0, None, [], {}):  # F6: anything but exactly true is off
+            with self.subTest(value=value):
+                self.assertFalse(consent.enabled({"consent": value}))
 
     def test_purge_removes_stale_lock_and_tmp_files(self):
         d = config.data_dir() / "consents"
@@ -401,12 +404,9 @@ class GateConsentTests(ConsentWorld):
         self.assertEqual(self.decision(out), "deny")
 
     def test_ask_in_default_modes(self):
-        for mode in ("default", "acceptEdits", "plan", None):
+        for mode in ("default", "acceptEdits", "plan"):
             with self.subTest(mode=mode), _line() as dialog:
-                data = self.data(self.read_cmd, mode=mode, session=f"s-ask-{mode}")
-                if mode is None:
-                    del data["permission_mode"]
-                out = hook_module.gate(data)
+                out = hook_module.gate(self.data(self.read_cmd, mode=mode, session=f"s-ask-{mode}"))
                 self.assertEqual(self.decision(out), "ask")
                 reason = out["hookSpecificOutput"]["permissionDecisionReason"]
                 self.assertIn("piigate", reason)
@@ -868,6 +868,22 @@ class GateConsentTests(ConsentWorld):
                 out = hook_module.gate(self.data(self.read_cmd, mode=mode, session="s-proj2"))
                 self.assertEqual(self.decision(out), "deny")
             dialog.assert_not_called()
+
+    def test_missing_mode_takes_the_password_path(self):
+        data = self.data(self.read_cmd, session="s-nomode")
+        del data["permission_mode"]
+        with _line(return_value="refused") as dialog:
+            out = hook_module.gate(data)
+        self.assertEqual(self.decision(out), "deny")
+        dialog.assert_called_once()
+
+    def test_user_config_consent_not_exactly_true_is_off(self):
+        for value in ("yes", 1):
+            with self.subTest(value=value), _line() as dialog:
+                self.write_user({"consent": value})
+                self.assertEqual(self.decision(hook_module.gate(self.data(self.read_cmd, session="s-cfg"))), "deny")
+                self.assertEqual(self.decision(hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-cfg"))), "deny")
+                dialog.assert_not_called()
 
     def test_user_config_disables_consent(self):
         self.write_user({"consent": False})

@@ -37,8 +37,9 @@ OPAQUE = frozenset(
         "pager-command", "filter-program", "unfiltered-opaque", "names-passed-on",
     }
 )
-ASK_MODES = {"default", "acceptEdits", "plan", None}  # the human can be asked in the permission dialog
-PASSWORD_MODES = {"auto", "bypassPermissions"}  # no permission dialog: ask for the password in a window
+ASK_MODES = {"default", "acceptEdits", "plan"}  # the human can be asked in the permission dialog
+# no permission dialog: ask for the password in a window; no mode at all is not proof that a dialog exists
+PASSWORD_MODES = {"auto", "bypassPermissions", None}
 FILE_TTL_S = 24 * 3600
 PENDING_TTL_S = FILE_TTL_S  # safe that long: a pending entry is bound to the tool_use_id of the asked call
 SUDO = "/usr/bin/sudo"
@@ -83,7 +84,8 @@ def command_key(session_id: str, tool: str, tool_input: dict, cwd: str) -> str:
 
 
 def enabled(cfg: dict) -> bool:
-    return cfg.get("consent", True) is not False
+    """On when the key is missing or exactly `true`; any other value (a string, a number, null) means off."""
+    return cfg.get("consent", True) is True
 
 
 class Outcome(str):
