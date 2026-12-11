@@ -1,13 +1,31 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # piigate hook: gate (PreToolUse) | filter (PostToolUse). Deny by default also when Python fails to start, crashes
 # or times out — a PostToolUse hook without output would show the model the original (see the hooks documentation).
+# `-p` (privileged mode): bash ignores BASH_ENV/ENV, SHELLOPTS and functions imported from the environment, and the
+# shebang names bash by absolute path, so nothing the agent put in the environment runs before this script does.
 set -uo pipefail
+unset CDPATH
 mode="${1:-}"
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+src="${BASH_SOURCE[0]}"
+[[ $src == */* ]] || src="./$src"
+root="$(cd -P -- "${src%/*}/.." && pwd -P)"
+# System mode: /etc/piigate/config.json exists. PIIGATE_TEST_ETC (tests only) replaces /etc/piigate and is honoured only
+# for a copy outside /opt/piigate, so it cannot move the check of an installed system copy.
+etc=/etc/piigate
+[[ $root != /opt/piigate/* && -n ${PIIGATE_TEST_ETC:-} ]] && etc="$PIIGATE_TEST_ETC"
+python=python3
+timeout_bin=timeout
+if [[ -f $etc/config.json ]]; then
+    # Only system tools: the agent controls PATH. A missing /usr/bin/python3 is not searched for — the call is denied.
+    PATH=/usr/bin:/bin
+    export PATH
+    python=/usr/bin/python3
+    timeout_bin=/usr/bin/timeout
+fi
 input="$(cat)"
 limit=170
 [[ $mode == gate ]] && limit=140  # > the consent password window (120 s), < the PreToolUse timeout (150 s)
-if output="$(printf '%s' "$input" | timeout "$limit" python3 -I "$root/lib/hook.py" "$mode")"; then
+if output="$(printf '%s' "$input" | "$timeout_bin" "$limit" "$python" -I "$root/lib/hook.py" "$mode")"; then
     [[ -n $output ]] && printf '%s\n' "$output"
     exit 0
 fi

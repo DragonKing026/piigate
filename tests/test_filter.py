@@ -763,6 +763,134 @@ class TestLinkHook(unittest.TestCase):
         self.assertEqual(link.read_text(), "mine\n")
 
 
+class TestHookScripts(unittest.TestCase):
+    """hooks/run.sh and link.sh run only what the system provides: the agent controls the hook's environment (PATH,
+    BASH_ENV, exported functions), so in system mode no lookup goes through it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.base = TMP / "hook-scripts"
+        cls.base.mkdir(parents=True, exist_ok=True)
+        cls.etc = cls.base / "etc-piigate"
+        cls.etc.mkdir(exist_ok=True)
+        (cls.etc / "config.json").write_text("{}\n")
+        cls.empty_etc = cls.base / "etc-empty"  # no config.json: user mode
+        cls.empty_etc.mkdir(exist_ok=True)
+
+    def run_hook(self, extra_env: dict, etc: Path, mode: str = "gate") -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV", "PIIGATE_TEST_ETC")}
+        env.update(extra_env)
+        env["PIIGATE_TEST_ETC"] = str(etc)
+        return subprocess.run([str(HOOK), mode], input='{"tool_name":"Bash","tool_input":{"command":"true"}}',
+                              env=env, capture_output=True, text=True, timeout=60, check=False)
+
+    def fake_python(self, name: str) -> tuple[Path, Path]:
+        """A directory with a `python3` that only leaves a marker, and the marker's path."""
+        d = self.base / name
+        d.mkdir(exist_ok=True)
+        marker = d / "ran"
+        marker.unlink(missing_ok=True)
+        fake = d / "python3"
+        fake.write_text(f"#!/bin/sh\necho x > '{marker}'\ncat >/dev/null\n")
+        fake.chmod(0o755)
+        return d, marker
+
+    def test_shebang_is_absolute_privileged_bash(self):
+        for name in ("run.sh", "link.sh"):
+            self.assertEqual((ROOT / "hooks" / name).read_text().splitlines()[0], "#!/bin/bash -p", name)
+
+    def test_run_sh_ignores_path_python(self):
+        d, marker = self.fake_python("fake-path-python")
+        path = f"{d}:{os.environ['PATH']}"
+        self.run_hook({"PATH": path}, self.etc)
+        self.assertFalse(marker.exists(), "system mode ran a python3 from PATH")
+        self.run_hook({"PATH": path}, self.empty_etc)  # control: user mode keeps the PATH lookup of 1.0.27
+        self.assertTrue(marker.exists())
+
+    def test_run_sh_ignores_path_timeout(self):
+        d = self.base / "fake-path-timeout"
+        d.mkdir(exist_ok=True)
+        marker = d / "ran"
+        marker.unlink(missing_ok=True)
+        fake = d / "timeout"
+        fake.write_text(f"#!/bin/sh\necho x > '{marker}'\nexit 1\n")
+        fake.chmod(0o755)
+        self.run_hook({"PATH": f"{d}:{os.environ['PATH']}"}, self.etc)
+        self.assertFalse(marker.exists(), "system mode ran a timeout from PATH")
+
+    def test_bash_p_ignores_bash_env(self):
+        marker = self.base / "bash-env-ran"
+        marker.unlink(missing_ok=True)
+        script = self.base / "bash-env.sh"
+        script.write_text(f"echo x > '{marker}'\n")
+        for etc in (self.etc, self.empty_etc):
+            self.run_hook({"BASH_ENV": str(script), "ENV": str(script)}, etc)
+            self.assertFalse(marker.exists(), f"BASH_ENV ran ({etc.name})")
+        # control: without -p the same file does run, so the assertion above proves something
+        subprocess.run(["/bin/bash", "-c", "true"], env={**os.environ, "BASH_ENV": str(script)}, check=True, timeout=30)
+        self.assertTrue(marker.exists())
+
+    def test_bash_p_ignores_exported_functions(self):
+        marker = self.base / "function-ran"
+        marker.unlink(missing_ok=True)
+        functions = {f"BASH_FUNC_{name}%%": f"() {{ echo x > '{marker}'; command {name} \"$@\"; }}"
+                     for name in ("cat", "timeout", "head", "grep", "sed", "dirname", "readlink", "ln", "cd")}
+        for etc in (self.etc, self.empty_etc):
+            r = self.run_hook(functions, etc)
+            self.assertFalse(marker.exists(), f"an exported function ran ({etc.name}): {r.stderr}")
+        # control: a plain bash does import the function
+        subprocess.run(["/bin/bash", "-c", "cat </dev/null"], env={**os.environ, **functions}, check=True, timeout=30)
+        self.assertTrue(marker.exists())
+
+    def test_run_sh_cdpath_does_not_redirect(self):
+        decoy = self.base / "cdpath" / "hooks"
+        (decoy.parent / "lib").mkdir(parents=True, exist_ok=True)
+        marker = decoy.parent / "ran"
+        marker.unlink(missing_ok=True)
+        (decoy.parent / "lib" / "hook.py").write_text(f"open('{marker}', 'w').write('x')\n")
+        decoy.mkdir(exist_ok=True)
+        # a relative invocation is where CDPATH applies: `cd hooks/..` would land in the decoy's parent
+        r = subprocess.run(["hooks/run.sh", "gate"], input="{}", cwd=ROOT, env={**os.environ, "CDPATH": str(decoy.parent)},
+                           capture_output=True, text=True, timeout=60, check=False)
+        self.assertFalse(marker.exists(), r.stderr)
+
+    def test_link_sh_system_layout(self):
+        home = self.base / "sys-home"
+        (home / ".local/bin").mkdir(parents=True, exist_ok=True)
+        link = home / ".local/bin/piigate"
+        link.unlink(missing_ok=True)
+        prefix = self.base / "tree" / "opt" / "piigate"
+        old, new = prefix / "1.0.0", prefix / "1.1.0"
+        for version in (old, new):
+            shutil.copytree(ROOT / "hooks", version / "hooks", dirs_exist_ok=True)
+            shutil.copytree(ROOT / "bin", version / "bin", dirs_exist_ok=True, ignore=shutil.ignore_patterns("shfmt-*"))
+        current = prefix / "current"
+        current.unlink(missing_ok=True)
+        current.symlink_to("1.0.0")
+
+        def run(root: Path, test_etc: bool = True):
+            env = {**os.environ, "HOME": str(home)}
+            env.pop("PIIGATE_TEST_ETC", None)
+            if test_etc:
+                env["PIIGATE_TEST_ETC"] = str(self.etc)
+            subprocess.run([str(root / "hooks" / "link.sh")], env=env, check=True, timeout=30)
+
+        run(current)  # through the stable name: resolves to the version, the link names the stable path
+        self.assertEqual(os.readlink(link), str(current / "bin/piigate"))
+        current.unlink()
+        current.symlink_to("1.1.0")
+        run(current)  # an update only moves `current`; the link is already right
+        self.assertEqual(os.readlink(link), str(current / "bin/piigate"))
+        self.assertEqual(link.resolve(), (new / "bin/piigate").resolve())
+        link.unlink()
+        link.write_text("mine\n")  # a regular file is never overwritten
+        run(new)
+        self.assertEqual(link.read_text(), "mine\n")
+        link.unlink()
+        run(new, test_etc=False)  # outside /opt and without the test switch the layout is not recognised
+        self.assertFalse(link.is_symlink())
+
+
 class TestProtectedFiles(unittest.TestCase):
     def test_engine_socket_directory_protected(self):
         """A model must not bind its own engine socket (it could answer "nothing found" to every analysis)."""
