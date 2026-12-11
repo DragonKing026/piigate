@@ -1637,6 +1637,24 @@ class AstGate(gate.Gate):
         expanded = {w for b in texts if not b.quoted for w in self._body_words(b.text)}
         return p.view, inner - rest, inner - rest - expanded, body
 
+    # shells that have no glob qualifiers and no `${(e)…}` flags: text they run cannot hold the zsh syntax that runs code (#34)
+    NON_ZSH_SHELLS = frozenset({"sh", "bash", "dash", "ash", "ksh"})
+    # a word that may name another interpreter inside the quoted text (`sh -c 'zsh -c …'`, `eval`, a variable as the command)
+    MAYBE_ZSH_TEXT = re.compile(r"\b(?:zsh|eval|source|fish)\b|[$`][^\s]*\s+-[a-z]*c\b")
+
+    def _zsh_syntax(self, command: str) -> str | None:
+        """The zsh qualifier / flag check of the raw line: text given to a shell by its static name `sh` / `bash` / `dash` /
+        `ash` / `ksh` (`docker exec c sh -c '…'`, `sh <<EOF`) is not zsh code, so its quotes and heredoc bodies are data for
+        that check (every other check still reads them — the tree parses the script in its own dialect). Fail closed: zsh
+        itself, `eval`, `source`, `.`, a shell named by a variable, a launcher that runs text (`watch`, `su`…), and any such
+        word inside the quoted text keep the check on the whole raw line (#34)."""
+        tokens = gate.Gate._tokens(self._without_text_bodies(self._raw))
+        if tokens is not None and not self.MAYBE_ZSH_TEXT.search(self._raw):
+            kept = [t for t in tokens if Path(str(t)).name not in self.NON_ZSH_SHELLS]
+            if len(kept) < len(tokens) and not self._runs_text(kept):
+                return self._zsh_code(self._heredoc_text(command)[0]) or self._zsh_code(self._without_text_bodies(command), flags=False)
+        return super()._zsh_syntax(command)
+
     def _runs_text(self, tokens: list[str] | None) -> bool:
         """Can the line run text as shell code? The old test looks for `eval` as a word ANYWHERE; here an `eval` that the tree
         shows as an ARGUMENT of a plain program (`playwright-cli eval "document.querySelectorAll('.x')"`, the parser counts

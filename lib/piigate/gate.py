@@ -2013,6 +2013,13 @@ class Gate:
                 return "a zsh glob qualifier that runs code (`(e:…:)`, `(+func)`, `(#q…)`)"
         return None
 
+    def _zsh_syntax(self, command: str) -> str | None:
+        """The zsh syntax that runs code, looked for where it can matter: in the whole raw line when something can run text as
+        shell code (a body is run only by a shell outside it), else in the text outside quotes and heredoc bodies."""
+        if self._runs_text(Gate._tokens(self._without_text_bodies(self._raw))):
+            return self._zsh_code_raw(self._raw)
+        return self._zsh_code(self._heredoc_text(command)[0]) or self._zsh_code(self._without_text_bodies(command), flags=False)
+
     def _cd_matches(self, stage: list[str], bases: list[str], variables: dict | None = None) -> list[str]:
         """The directories a `cd`/`pushd` with a pattern (`cd ../Sens*`, `cd ../Sens[i]tive-data`, `cd ../{a,b}`,
         `cd ~+/..`) or with a variable of known value (`x=..; cd $x/Sens*`) may reach from each base directory: the pattern
@@ -3372,10 +3379,7 @@ class Gate:
                         return reason
         # Where nothing can run text as shell code, quotes and heredoc bodies are data (parameters are still expanded in an
         # unquoted body, globs never); where something can, the whole raw line is looked at.
-        if self._runs_text(Gate._tokens(self._without_text_bodies(self._raw))):  # a body is run only by a shell outside it
-            found = self._zsh_code_raw(self._raw)
-        else:
-            found = self._zsh_code(self._heredoc_text(command)[0]) or self._zsh_code(self._without_text_bodies(command), flags=False)
+        found = self._zsh_syntax(command)
         if found:
             return Reason(f"piigate: command denied — {found}; the gate cannot see what it would read. {HINT}", "zsh-syntax")
         if tokens is not None:

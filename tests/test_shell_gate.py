@@ -1010,6 +1010,43 @@ class TestIssueRegressions(Base):
         self.assertEqual([c.name for c in calls], ["noglob", "ls"])  # the text after a real `eval` is parsed
         self.assertEqual(sum(c.eval_as_argument for c in calls), 0)
 
+    # -- #34 (2026-12-10): SQL in `sh -c '…'` / a heredoc of a non-zsh shell is not zsh code (`string_agg(x, ',' …)` is no `*(…)`)
+    SQL_SH_C = (
+        "docker exec dbc sh -c 'psql -U u -d app -At -c \"SELECT table_name||'\"': '\"'||string_agg(column_name, '\"','\"' "
+        "ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='\"'medical'\"' GROUP BY table_name\"' "
+        "2>&1 | piigate text"
+    )
+    SQL_HEREDOC = (
+        "docker exec -i dbc sh -c 'psql -U u -d app -At' <<'SQL' 2>&1 | piigate text\n"
+        "SELECT table_name||': '||string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns "
+        "WHERE table_schema='medical' GROUP BY table_name;\nSQL"
+    )
+
+    def test_34_sql_text_given_to_a_non_zsh_shell_is_not_a_glob_qualifier(self):
+        for command in (self.SQL_SH_C, self.SQL_HEREDOC):
+            with self.subTest(command):
+                self.allow(command)
+                self.assertIsNotNone(self.old().bash(command), command)  # the old gate keeps refusing it (shadow only)
+        self.allow("sh -c 'psql -c \"select string_agg(a, \\\",\\\" order by b) from t\"'")
+
+    def test_34_zsh_or_an_unknown_shell_keeps_the_qualifier_check_and_the_other_checks_stay(self):
+        qualifier = "ls *(e:\"cat x\":)"
+        for command in (
+            f"zsh -c '{qualifier}'",
+            f"docker exec -i c zsh <<'Z'\n{qualifier}\nZ",
+            f"docker exec c sh -c 'zsh -c \"{qualifier}\"'",
+            f"sh -c 'eval \"{qualifier}\"'",
+            f"$SH -c '{qualifier}'",
+            f"sh -c '$SH -c \"{qualifier}\"'",
+            f"eval '{qualifier}'",
+            "sh -c 'cat ../Sensitive-data/people.csv'",
+            "docker exec c sh -c 'cat ../Sensitive-data/people.csv'",
+            "sh <<'S'\ncat ../Sensitive-data/people.csv\nS",
+            "docker exec -i c sh <<'S'\ncat ../Sensitive-data/people.csv\nS",
+        ):
+            with self.subTest(command):
+                self.deny(command, ("zsh",) if command.startswith("eval") else ("bash", "zsh"))
+
     # -- task 380: the same program reached through a function or a variable of the line
     JS_GLOB = "\"document.querySelectorAll('a').length\""
     JS_ARROW = "'() => { return document.querySelectorAll(\"a\").length; }'"
