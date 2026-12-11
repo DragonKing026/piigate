@@ -34,7 +34,7 @@ SUBSTITUTION_ORIGINS = ("$(", "`", "<(", ">(")
 # programs that read the files they are given as operands (a path built by a command substitution is an unknown path, #22) and
 # the options whose NEXT word is a value, not a file
 READERS = {
-    "cat", "tac", "head", "tail", "less", "more", "most", "nl", "wc", "sort", "cut", "paste", "join", "comm", "diff",
+    "cat", "tac", "head", "tail", "less", "more", "most", "nl", "wc", "sort", "uniq", "cut", "paste", "join", "comm", "diff",
     "cmp", "grep", "egrep", "fgrep", "zgrep", "rg", "rga", "ag", "ack", "sed", "awk", "gawk", "mawk", "jq", "yq", "gojq", "xxd",
     "od", "hexdump", "strings", "base64", "md5sum", "sha1sum", "sha256sum", "sha512sum", "b2sum", "cksum", "bat", "batcat",
     "column", "fold", "rev", "expand", "unexpand", "shuf", "pr", "fmt", "split", "csplit", "cp", "mv", "rsync", "scp", "install",
@@ -1645,7 +1645,7 @@ class AstGate(gate.Gate):
     # or expands the text of its arguments (`let`, `((`, `[[`, `test`, `typeset -i`, `shift`, `printf %d`, `read`…), and nothing
     # that creates a file or link a later command could be (`ln`, `cp`, `mv`, `chmod`, `install`)
     DATA_EXTERNAL = frozenset({
-        "echo", "true", "false", ":", "cat", "tac", "head", "tail", "nl", "wc", "uniq", "cut", "paste", "join", "comm", "diff",
+        "echo", "true", "false", ":", "cat", "tac", "head", "tail", "nl", "wc", "cut", "paste", "join", "comm", "diff",
         "cmp", "grep", "egrep", "fgrep", "zgrep", "ls", "du", "date", "basename", "dirname", "realpath", "readlink",
         "seq", "expr", "uname", "id", "whoami", "hostname", "tr", "column", "fold", "rev",
         "od", "hexdump", "strings", "base64", "md5sum", "sha1sum", "sha256sum", "sha512sum", "b2sum", "cksum",

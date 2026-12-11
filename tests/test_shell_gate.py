@@ -2049,6 +2049,8 @@ class TestIssueRegressions(Base):
             f"grep foo $(echo {s})",
             f'grep -e foo "$(echo {s})"',
             f'sed -n 1p "$(echo {s})"',
+            f'uniq "$(echo {s})"',
+            f'echo {s} | xargs uniq',
             f'cat < "$(echo {s})"',
             f'cp "$(echo {s})" .',
             f'echo a | xargs -I{{}} cat "$(echo {s})"',
