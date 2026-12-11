@@ -45,9 +45,20 @@ and does not give you:
   own window and receive the password you type. It cannot make `sudo` succeed without the right password (consent rests
   on `sudo`'s exit code, `/usr/bin/sudo` by absolute path), but it can steal the password. Keep `PATH` free of
   directories an agent can write to, or install rootwhy in a system path.
-- **`NOPASSWD` in sudoers defeats the password.** With a rule that lets your user run `sudo` without a password,
-  `sudo -A true` succeeds without any prompt: consent is then granted without a human. In that setup set
-  `"consent": false`.
+- **The password check needs a password.** Before the window piigate runs `sudo -k -n /usr/bin/true`; if that succeeds
+  (`NOPASSWD` in sudoers, or a sudo policy that needs no authentication) consent is denied — a password window would
+  prove nothing. A user without sudo rights cannot pass the check either, so in `auto` and `bypassPermissions` such a user
+  always gets the denial. The only program run as root is `/usr/bin/true`, which does nothing; `sudo` writes it, with the
+  shown command as its argument, to the system journal / auth log.
+- **A refusal cannot be laundered.** A question in the permission prompt is remembered as pending for that one call's
+  `tool_use_id`; only the PostToolUse of the same call grants it. The same command text allowed by the gate in another
+  directory does not promote it, and the remembered key includes the working directory. Without a `tool_use_id` in the
+  hook input the plain denial stands.
+- **Bash is asked about only in the wrapper form** `(\n<command>\n) 2>&1; echo "[exit $?]"`, verified with the shell
+  parser (the command cannot leave the subshell). Without it a failed command's raw output would reach Claude through
+  PostToolUseFailure, which a hook cannot replace. Background commands and any other extra Bash input are never asked.
+  **Known gap:** a wrapped command killed by Claude Code's Bash time limit fails before the `echo`; what it printed so far
+  reaches Claude unfiltered.
 - **Only some tools can be consented.** Edit, Write, NotebookEdit and the other tools whose output the filter does not
   see are always denied, never asked.
 - **Only the result is filtered.** Consent filters what returns to Claude. It does not limit what the allowed command does

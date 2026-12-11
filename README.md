@@ -301,25 +301,50 @@ Instead of denying an ordinary case outright, the gate can ask you. The agent ge
 exact command. It applies to Bash, Read, Grep and the MCP tools listed in `unfiltered_tools` — tools whose output the
 filter sees. Edit, Write, NotebookEdit and other tools keep the plain denial.
 
+**Upgrading:** consent is on by default, so denials that used to stop the agent outright now become questions to you.
+To keep the old behaviour set `"consent": false` in your config. Only a missing key or exactly `true` turns it on; any
+other value (`"yes"`, `1`, `null`) means off.
+
 | Permission mode | What happens |
 | --- | --- |
 | `default`, `acceptEdits`, `plan` | Claude Code's own permission prompt (the hook answers `ask`) with the gate's reason and the command |
-| `auto`, `bypassPermissions` | no prompt exists, so piigate opens the [rootwhy](https://github.com/DragonKing026/rootwhy) password window (`sudo` checks your password; nothing is run as root). The window shows the whole command |
+| `auto`, `bypassPermissions`, or no mode in the hook input | no prompt can be relied on, so piigate opens the [rootwhy](https://github.com/DragonKing026/rootwhy) password window: `sudo` checks your password by running `/usr/bin/true`, which does nothing — the only thing run as root. The window shows the whole command |
 | `dontAsk`, any other mode | denied, as before |
 
+- **Bash: only in a fixed form.** A Bash command is asked about only when it is exactly
+  `(` newline, the command, newline, `) 2>&1; echo "[exit $?]"` — and the shell parser proves the command cannot leave
+  that subshell. A failing command then still ends successfully, so its output (errors included) passes the filter;
+  without the wrapper Claude Code would show a failed command's raw output. An ordinary denial of an unwrapped
+  command tells the agent the exact wrapped form to re-issue. Background commands (`run_in_background`) and any other
+  extra Bash input (`dangerouslyDisableSandbox`…) are never asked: a background result comes back later, past the filter.
+  **Gap:** a consented command that Claude Code kills at its Bash time limit never reaches the `echo`; the call fails and
+  the output printed so far reaches Claude unfiltered (a hook cannot replace a failed call's result). Keep consented
+  commands short, or pass a `timeout` long enough.
 - **Never asked** (always denied): the denials that protect piigate itself or that a human cannot judge — its own files
   (map, key, config, the consent store), `piigate` subcommands meant for humans, the piigate MCP server, internal errors.
+  Wrapping such a command changes nothing: the gate judges the whole wrapped command.
 - **Opaque commands** (the gate could not tell what the code reads — it may reach the pseudonym map) are asked with a warning.
-- **Remembered per session:** the exact same command (every byte; `description` and `timeout` do not count) is not asked
-  again. Another session asks again. The consent store lives in the piigate data directory (0600, kept 24 h).
+- **Remembered per session and directory:** the key is the exact command text (every byte; `description` and `timeout`
+  do not count) together with the working directory and the session. The same command in another directory or another
+  session asks again. The consent store lives in the piigate data directory (0600, kept 24 h).
+- **A refusal stays a refusal.** A question in the permission prompt is bound to that one tool call (its
+  `tool_use_id`): only the result of that very call turns it into a remembered consent. The same command allowed later
+  for another reason (say, in a directory without personal data) does not; a retry asks again. A hook input without a
+  `tool_use_id` gets the plain denial.
 - **The result is filtered.** Everything that returns to Claude passes the full text filter, the sensors and the
   encoded-data guard; `Read` only for plain text (PDFs, images, notebooks are hidden); if the engine is down the output
   is hidden, never raw. What the command itself does elsewhere (writes, network) is not filtered.
-- **Password window limits:** a command that cannot be shown plainly — over 800 characters or 15 lines, a line over 200,
-  a run of more than 8 blanks, two blank lines in a row, characters outside ASCII and Latin letters — is denied, not asked.
-- **No screen, no rootwhy, cancelled, wrong password or 120 s without an answer:** denied, with the reason in the message.
-- `decisions.log` records `consent-asked`, `-granted`, `-refused`, `-reused`, `-unavailable`, `-filtered` with the label,
-  never the command.
+- **Password window limits:** a command that cannot be shown plainly — over 800 characters or 15 lines (the wrapper
+  included), a line over 200, a run of more than 8 blanks, two blank lines in a row, characters outside ASCII and Latin
+  letters — is denied, not asked.
+- **Denied, with the reason in the message:** no screen, no rootwhy, cancelled, wrong password, 120 s without an answer,
+  a user without sudo rights (always denied in `auto`/`bypassPermissions`), and `sudo` that needs no password
+  (`NOPASSWD` — checked first with `sudo -k -n true`: the password would prove nothing). The gate hook itself is stopped
+  after 140 s (Claude Code's limit for it is 150 s).
+- **sudo logs the command.** `sudo` writes what it runs — `/usr/bin/true` with the shown command as its argument — to
+  the system journal / auth log, so allowed and refused commands are visible there.
+- `decisions.log` records `consent-asked`, `-granted`, `-refused`, `-cancelled`, `-reused`, `-unavailable`,
+  `-not-plain`, `-not-wrapped`, `-filtered` with the label, never the command.
 
 Turn it off with `"consent": false` in your config (or in a project's `.claude/piigate.json`). Limits: [SECURITY.md](SECURITY.md).
 
