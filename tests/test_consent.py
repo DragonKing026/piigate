@@ -113,6 +113,20 @@ class ConsentTests(unittest.TestCase):
                 store.add_pending("k2", bad)
             self.assertFalse(store.promote_pending("k2", bad))
 
+    def test_pending_mismatch(self):
+        store = consent.Store("sess-mm")
+        store.add_pending("k", "toolu_a")
+        self.assertTrue(store.pending_mismatch("other", "toolu_a"))
+        self.assertFalse(store.pending_mismatch("k", "toolu_a"))
+        self.assertFalse(store.pending_mismatch("other", "toolu_unknown"))
+        self.assertFalse(store.pending_mismatch("other", None))
+        self.assertTrue(store.promote_pending("k", "toolu_a"))  # unchanged by the check
+
+    def test_hard_labels_of_the_shell_gate_are_hard(self):
+        from piigate import shell_gate
+
+        self.assertLessEqual(shell_gate.HARD_LABELS, consent.HARD)
+
     def test_pending_expires_with_the_file(self):
         store = consent.Store("sess-exp")
         with unittest.mock.patch("time.time", return_value=1_000_000.0):
@@ -685,7 +699,7 @@ class GateConsentTests(ConsentWorld):
         readable = {
             "sensitive-dir", "unfiltered-tool", "unfiltered-option", "data-file", "written-data-file", "too-many-files",
             "ssh-query", "cd-too-many", "seeding-file", "too-many-values", "checksum-check", "glob-loop-writes",
-            "stdin-receiver",
+            "stdin-receiver", "db-load",
         }
         labels = set(shadow.REASON_LABELS)
         for group_a, group_b in ((consent.HARD, consent.OPAQUE), (consent.HARD, readable), (consent.OPAQUE, readable)):
@@ -1190,6 +1204,21 @@ class OutputConsentTests(ConsentWorld):
         # the pending entry of the asked command is still there (only its own PostToolUse promotes it)
         key = self.key("s-out-6", "Bash", data["tool_input"])
         self.assertTrue(consent.Store("s-out-6").promote_pending(key, data["tool_use_id"]))
+
+    def test_pending_id_with_another_key_hides_the_output(self):
+        data = self.data(self.read_cmd, session="s-mism")
+        self.ask(data)
+        for changed in (
+            {**data, "tool_input": {"command": consent.wrap(self.read_cmd + " ")}},
+            {**data, "cwd": str(self.root / "sens")},
+        ):
+            with self.subTest(changed=changed["cwd"]):
+                out = self.post(changed, self.bash_response())
+                self.assertIn("the call differs", self.shown(out))
+                self.assertNotIn(self.record, self.shown(out))
+        key = self.key("s-mism", "Bash", data["tool_input"])
+        self.assertFalse(consent.Store("s-mism").is_granted(key))
+        self.assertTrue(consent.Store("s-mism").promote_pending(key, data["tool_use_id"]))  # still pending, untouched
 
     def test_refused_ask_is_not_laundered_by_an_allowed_call(self):
         # F1: `cat people.csv` asked in sens/ and refused; the same text in work/ (a harmless file) is allowed. Its
