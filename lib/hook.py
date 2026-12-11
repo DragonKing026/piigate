@@ -9,6 +9,7 @@ import json
 import re
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -118,7 +119,13 @@ OPAQUE_WARNING = (
 OPAQUE_SHORT = "WARNING: piigate cannot tell what this code reads (maybe the pseudonym map); allow only if you understand it all. "
 DIALOG_NOTE = "Only what returns to Claude is filtered; what the command sends elsewhere is not. The command is shown below."
 SNIPPET_MAX = 150
-SHOWN_MAX = 4000
+NOT_PLAIN = (
+    "Consent: the command cannot be shown plainly in the consent window (too long, too many lines, long blank runs or "
+    "control characters) — split or simplify it."
+)
+SHOWN_MAX = 1500
+SHOWN_LINES = 25
+SHOWN_RUN = 8
 
 
 def _plain(text: str, limit: int) -> str:
@@ -127,16 +134,33 @@ def _plain(text: str, limit: int) -> str:
     return " ".join(text.split())[:limit]
 
 
+def _field(tool_input: dict, key: str) -> str:
+    value = tool_input.get(key)
+    return value if isinstance(value, str) else ""
+
+
 def _shown(tool: str, tool_input: dict) -> str:
-    """The whole command / path for the password window (not truncated): control characters other than newline and tab are dropped."""
-    if isinstance(tool_input.get("command"), str) and tool_input["command"]:
-        text = tool_input["command"]
-    elif path := next((tool_input[k] for k in ("file_path", "notebook_path", "path") if isinstance(tool_input.get(k), str) and tool_input[k]), ""):
-        extra = " ".join(str(tool_input[k]) for k in ("pattern", "glob") if isinstance(tool_input.get(k), str) and tool_input[k])
-        text = f"{path} {extra}".strip()
-    else:
-        text = " ".join(str(tool_input[k]) for k in ("pattern", "glob") if isinstance(tool_input.get(k), str)) or tool
-    return "".join(c for c in text if c in "\n\t" or c.isprintable())
+    """What the password window displays, and what the grant covers: the whole command, or the path with the content an
+    edit would write. Never altered (the grant hashes the original input); `_plainly_shown` refuses what cannot be shown."""
+    if _field(tool_input, "command"):
+        return tool_input["command"]
+    path = next((_field(tool_input, k) for k in ("file_path", "notebook_path", "path") if _field(tool_input, k)), "")
+    parts = [f"{tool} {path}".strip()]
+    for key, label in (
+        ("old_string", "old text"), ("new_string", "new text"), ("content", "content to write"), ("new_source", "new cell source"),
+        ("pattern", "pattern"), ("glob", "glob"),
+    ):
+        if _field(tool_input, key):
+            parts.append(f"--- {label} ---\n{tool_input[key]}")
+    return "\n".join(parts)
+
+
+def _plainly_shown(shown: str) -> bool:
+    """The password window is a small scrolled box: refuse text that could hide its tail (length, lines, blank runs) or
+    that differs on screen from what runs (control and format characters other than newline and tab)."""
+    if len(shown) > SHOWN_MAX or shown.count("\n") + 1 > SHOWN_LINES or re.search(r"\s{%d,}" % (SHOWN_RUN + 1), shown):
+        return False
+    return not any(c not in "\n\t" and (unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")) for c in shown)
 
 
 def _snippet(tool: str, tool_input: dict) -> str:
@@ -187,11 +211,12 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
                 }
             }
         shown = _shown(tool, tool_input)
-        if len(shown) > SHOWN_MAX:
-            _log({"hook": "gate", "tool": tool, "decision": "consent-too-long", "label": label})
-            return _deny(f"{text} Consent: the command is too long to show in the consent window — split it.")
+        if not _plainly_shown(shown):
+            _log({"hook": "gate", "tool": tool, "decision": "consent-not-plain", "label": label})
+            return _deny(f"{text} {NOT_PLAIN}")
         opaque = OPAQUE_SHORT if warning else ""
-        description = f"{opaque}piigate asks to allow this {tool}. {DIALOG_NOTE}"
+        size = f"(the command below: {shown.count(chr(10)) + 1} lines, {len(shown)} characters)"
+        description = f"{opaque}piigate asks to allow this {tool} {size}. {DIALOG_NOTE}"
         result = consent.confirm_password(description[: consent.REASON_MAX], shown=shown)
         if result == "granted":
             store.grant(key)
