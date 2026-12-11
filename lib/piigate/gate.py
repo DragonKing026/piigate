@@ -705,7 +705,7 @@ class Gate:
         if p in self._phi_under:
             return self._phi_under[p]
         result = False
-        for file in project.snapshot_dir().glob("*.json"):  # project file deleted, the approved snapshot remains
+        for file in project.snapshot_files():  # project file deleted, the approved snapshot remains
             try:
                 root = json.loads(file.read_text(encoding="utf-8")).get("path", "")
             except (OSError, ValueError, AttributeError):

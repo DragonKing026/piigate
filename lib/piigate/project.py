@@ -20,8 +20,8 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
-import time
 from pathlib import Path
 
 from . import FilterError, config
@@ -45,13 +45,22 @@ def _key(root: str) -> str:
 
 ADMIN = "/opt/piigate/current/bin/piigate-admin"
 PKEXEC = "/usr/bin/pkexec"
-ADD_TIMEOUT_S = 10
-ADD_RETRY_S = 600  # after a failed `project-add` the hook does not try again for this long (pkexec must not run per call)
+ADD_TIMEOUT_S = 3
+ADMIN_OWNER_UID = 0
+MAX_LIST_ENTRIES = 200  # shared with piigate-admin: a file the helper would refuse is invalid for the gate too
 
 
 def cache_dir() -> Path:
     """The user's cache of the filter (`verified.json`, markers); never holds approved snapshots in system mode."""
     return config.data_dir() / "projects"
+
+
+def snapshot_files() -> list[Path]:
+    """All approved snapshots: the ones in `snapshot_dir()`; in system mode also the user-mode (legacy) ones in the cache."""
+    files = list(snapshot_dir().glob("*.json"))
+    if config.system_mode():
+        files += [f for f in cache_dir().glob("*.json") if f.name != "verified.json"]
+    return files
 
 
 def snapshot_dir() -> Path:
@@ -62,7 +71,14 @@ def snapshot_dir() -> Path:
 
 
 def _snapshot_file(root: str) -> Path:
-    return snapshot_dir() / f"{_key(root)}.json"
+    """The approved snapshot of `root`. System mode: the root-owned one; while it does not exist, the user-mode (legacy)
+    one in the cache is the baseline. A legacy file can only ADD protection (the union with the current file applies and
+    what it has beyond the file stays pending), so trusting it from a user-writable directory cannot loosen anything.
+    Migrating legacy snapshots into /etc is a separate step."""
+    file = snapshot_dir() / f"{_key(root)}.json"
+    if config.system_mode() and not os.path.lexists(file):
+        return cache_dir() / f"{_key(root)}.json"
+    return file
 
 
 def find(cwd: str | None) -> str | None:
@@ -160,9 +176,20 @@ def _save(file: Path, data: dict) -> None:
     os.replace(tmp, file)
 
 
+def _admin_trusted() -> bool:
+    """`ADMIN` must be a regular file owned by root that others cannot write — else pkexec is not even tried."""
+    try:
+        st = os.lstat(ADMIN)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == ADMIN_OWNER_UID and not st.st_mode & 0o022
+
+
 def add_via_helper(root: str) -> bool:
     """System mode: `pkexec piigate-admin project-add <root>` (additions only; the helper re-reads the project file).
     True on exit 0. No stdin, minimal environment, short timeout — the hook must never hang on it."""
+    if not _admin_trusted():
+        return False
     try:
         done = subprocess.run(
             [PKEXEC, ADMIN, "project-add", root],
@@ -178,26 +205,14 @@ def add_via_helper(root: str) -> bool:
     return done.returncode == 0
 
 
-def _store_additions(root: str, current: dict) -> None:
-    """The current file (only additions vs the snapshot) becomes the snapshot. System mode: through the helper, and
-    not again for ADD_RETRY_S after a failure. A snapshot that lags behind never loosens anything: the union with the
-    current file still applies, and entries not yet snapshotted are simply not yet protected against removal."""
+def _store_additions(root: str, current: dict) -> bool:
+    """The current file (only additions vs the baseline) becomes the snapshot. User mode: written here. System mode:
+    through the helper; False when that failed — the caller must then block the project (no failure state is kept in
+    user-writable places, so the next call simply tries again)."""
     if not config.system_mode():
         _save(_snapshot_file(root), {"path": root, "approved": current})
-        return
-    marker = cache_dir() / f"add-failed-{_key(root)}"
-    try:
-        if time.time() - marker.stat().st_mtime < ADD_RETRY_S:
-            return
-    except OSError:
-        pass
-    if add_via_helper(root):
-        marker.unlink(missing_ok=True)
-        return
-    try:
-        _save(marker, {"failed": int(time.time())})
-    except OSError:
-        pass
+        return True
+    return add_via_helper(root)
 
 
 def _verified(digest: str, patterns: list[str]) -> str | None:
@@ -218,8 +233,48 @@ def _verified(digest: str, patterns: list[str]) -> str | None:
     return None
 
 
+def _read_strict(root: str) -> str | None:
+    """System mode: `<root>/.claude/piigate.json` as the helper reads it — no symlink in the last two components, a
+    regular file up to MAX_FILE_SIZE. None when it does not exist."""
+    file = Path(root) / FILE
+    try:
+        dfd = os.open(Path(root) / ".claude", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise FilterError(f"{file.parent}: not a plain directory ({e.strerror})") from None
+    try:
+        fd = os.open("piigate.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise FilterError(f"{file}: cannot be read ({e.strerror}); symlinks are not allowed") from None
+    finally:
+        os.close(dfd)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise FilterError(f"{file}: not a regular file")
+        raw = f.read(MAX_FILE_SIZE + 1)
+    if len(raw) > MAX_FILE_SIZE:
+        raise FilterError(f"{file}: larger than {MAX_FILE_SIZE // 1024} KiB")
+    return raw.decode("utf-8", "replace")
+
+
 def load_current(root: str) -> dict:
     file = Path(root) / FILE
+    if config.system_mode():
+        text = _read_strict(root)
+        if text is None:
+            return validate({}, str(file))
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            raise FilterError(f"{file}: unreadable JSON") from None
+        result = validate(data, str(file))
+        for field_name in LIST_FIELDS:
+            if len(result[field_name]) > MAX_LIST_ENTRIES:
+                raise FilterError(f"{file}: `{field_name}` has more than {MAX_LIST_ENTRIES} entries")
+        return result
     if not file.is_file():
         return validate({}, str(file))
     try:
@@ -260,9 +315,14 @@ def state(cwd: str | None) -> dict | None:
         if snapshot is None or not missing(current, snapshot):
             if snapshot != current:
                 try:
-                    _store_additions(root, current)
+                    stored = _store_additions(root, current)
                 except OSError:
-                    pass  # without the snapshot the union still applies in this call
+                    stored = True  # user mode: without the snapshot the union still applies in this call
+                if not stored:
+                    raise FilterError(
+                        "piigate could not record this project's new protections (piigate-admin project-add failed) — "
+                        "the project is blocked until they are recorded; check the polkit setup or run piigate project approve"
+                    )
             snapshot = current
         effective = total(current, snapshot)
         digest = _digest(effective)

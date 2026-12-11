@@ -228,6 +228,11 @@ def _project_approve_system(root: str, current: dict) -> int:
     snapshot = project.load_snapshot(root)
     if snapshot is None:
         raise FilterError("no approved snapshot for this project yet (the filter creates it on first use)")
+    if not os.path.lexists(project.snapshot_dir() / f"{project._key(root)}.json"):
+        raise FilterError(
+            "the approved snapshot of this project is still the user-mode one; it must be migrated into the system "
+            "configuration before piigate-admin can approve changes to it"
+        )
     expected = admin.snapshot_diff(snapshot, current)
     if not expected:
         print("nothing to approve: the project file equals the approved snapshot")

@@ -399,14 +399,109 @@ class TestSystemSnapshots(unittest.TestCase):
         self.assertEqual(st["directories"], ["/srv/a", "/srv/b"])  # the union still applies
         self.assertEqual(st["pending"], {"directories": ["/srv/b"]})
 
-    def test_failed_helper_is_fail_safe_and_not_retried_at_once(self):
+    def test_failed_helper_blocks_the_project_and_retries(self):
         self.write_project({"directories": ["/srv/a"]})
+        # a marker planted by the agent has no effect (no failure state is read from user-writable places)
+        planted = config.data_dir() / "projects" / f"add-failed-{project._key(str(self.proj))}"
+        planted.parent.mkdir(parents=True, exist_ok=True)
+        planted.write_text("{}")
+        os.utime(planted, (4102444800, 4102444800))  # year 2100
         with unittest.mock.patch.object(project, "add_via_helper", return_value=False) as helper:
             first = project.state(str(self.proj))
             second = project.state(str(self.proj))
-        self.assertEqual(helper.call_count, 1)  # pkexec is not run on every hook call
-        self.assertEqual(first["directories"], ["/srv/a"])  # the addition is still enforced (union with the file)
-        self.assertEqual(second["directories"], ["/srv/a"])
+        self.assertEqual(helper.call_count, 2)  # tried again, no backoff
+        for st in (first, second):
+            self.assertIn("could not record", st["error"])
+            self.assertNotIn("directories", st)
+        # a fresh marker does not suppress the call either
+        planted.touch()
+        with unittest.mock.patch.object(project, "add_via_helper", return_value=True) as helper:
+            st = project.state(str(self.proj))
+        helper.assert_called_once()
+        self.assertNotIn("error", st)
+        self.assertEqual(st["directories"], ["/srv/a"])
+
+    def test_untrusted_admin_skips_pkexec(self):
+        with (
+            unittest.mock.patch.object(project, "ADMIN", str(self.rootwhy)),
+            unittest.mock.patch.object(project, "ADMIN_OWNER_UID", os.getuid()),
+            unittest.mock.patch("subprocess.run") as sp,
+        ):
+            self.rootwhy.chmod(0o775)
+            self.assertFalse(project.add_via_helper("/p/x"))
+            sp.assert_not_called()
+            self.assertFalse(project._admin_trusted())
+            self.rootwhy.chmod(0o755)
+            sp.return_value = subprocess.CompletedProcess([], 0)
+            self.assertTrue(project.add_via_helper("/p/x"))
+        with unittest.mock.patch.object(project, "ADMIN_OWNER_UID", os.getuid() + 1), unittest.mock.patch.object(
+            project, "ADMIN", str(self.rootwhy)
+        ):
+            self.assertFalse(project._admin_trusted())  # not owned by root
+
+    def test_system_load_current_applies_helper_rules(self):
+        real = self.proj / "real.json"
+        real.write_text("{}")
+        (self.proj / ".claude" / "piigate.json").symlink_to(real)
+        self.assertIn("symlinks", project.state(str(self.proj))["error"])
+        (self.proj / ".claude" / "piigate.json").unlink()
+        self.write_project({"directories": [f"/d/{i}" for i in range(201)]})
+        self.assertIn("more than 200", project.state(str(self.proj))["error"])
+        (self.proj / ".claude" / "piigate.json").write_text(" " * (project.MAX_FILE_SIZE + 1))
+        self.assertIn("larger than", project.state(str(self.proj))["error"])
+        other = Path(tempfile.mkdtemp(dir=TMP, prefix="proj4b-")).resolve()
+        (other / "elsewhere").mkdir()
+        (other / "elsewhere" / "piigate.json").write_text("{}")
+        (other / ".claude").symlink_to(other / "elsewhere")
+        self.assertEqual(project.find(str(other)), str(other))
+        self.assertIn("not a plain directory", project.state(str(other))["error"])
+        self.assertEqual(admin.MAX_LIST_ENTRIES, project.MAX_LIST_ENTRIES)
+
+    # legacy (user-mode) snapshots
+
+    def write_legacy(self, approved, root=None):
+        root = str(root or self.proj)
+        directory = config.data_dir() / "projects"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{project._key(root)}.json").write_text(json.dumps({"path": root, "approved": approved}))
+
+    def test_legacy_snapshot_is_the_baseline_until_a_root_one_exists(self):
+        self.write_legacy(project.validate({"directories": ["/srv/a", "/srv/b"]}, "t"))
+        self.write_project({"directories": ["/srv/a"]})
+        with unittest.mock.patch.object(project, "add_via_helper") as helper:
+            st = project.state(str(self.proj))
+        helper.assert_not_called()  # a removal is pending, nothing is recorded implicitly
+        self.assertEqual(st["pending"], {"directories": ["/srv/b"]})
+        self.assertEqual(st["directories"], ["/srv/a", "/srv/b"])
+        # once a root snapshot exists the legacy one is ignored
+        self.write_snapshot(project.validate({"directories": ["/srv/a"]}, "t"))
+        with unittest.mock.patch.object(project, "add_via_helper") as helper:
+            st = project.state(str(self.proj))
+        self.assertEqual(st["pending"], {})
+        self.assertEqual(st["directories"], ["/srv/a"])
+
+    def test_legacy_only_project_is_found(self):
+        self.write_legacy(project.validate({"directories": ["/srv/a"]}, "t"))
+        self.assertFalse((self.proj / ".claude" / "piigate.json").exists())
+        self.assertEqual(project.find(str(self.proj)), str(self.proj))
+        self.assertEqual(project.state(str(self.proj))["directories"], ["/srv/a"])
+        self.assertTrue(any(f.name == f"{project._key(str(self.proj))}.json" for f in project.snapshot_files()))
+
+    def test_snapshot_files_skip_verified_cache(self):
+        with unittest.mock.patch.object(project, "_probe", return_value=None):
+            project._verified("abc", ["x+"])
+        self.assertEqual([f for f in project.snapshot_files() if f.name == "verified.json"], [])
+
+    def test_approve_of_a_legacy_baseline_waits_for_migration(self):
+        self.write_legacy(project.validate({"directories": ["/srv/a", "/srv/b"]}, "t"))
+        self.write_project({"directories": ["/srv/a"]})
+        with unittest.mock.patch.object(cli_module, "_agent", lambda: False), unittest.mock.patch(
+            "os.getcwd", return_value=str(self.proj)
+        ), unittest.mock.patch.object(consent, "run_privileged") as rp:
+            with self.assertRaises(FilterError) as cm:
+                cli_module.project_cmd(unittest.mock.Mock(file="approve"), {})
+        self.assertIn("migrated", str(cm.exception))
+        rp.assert_not_called()
 
     def test_add_via_helper_command(self):
         seen = {}
@@ -415,16 +510,17 @@ class TestSystemSnapshots(unittest.TestCase):
             seen.update(cmd=cmd, kw=kw)
             return subprocess.CompletedProcess(cmd, 0)
 
-        with unittest.mock.patch("subprocess.run", run):
+        with unittest.mock.patch("subprocess.run", run), unittest.mock.patch.object(project, "_admin_trusted", lambda: True):
             self.assertTrue(project.add_via_helper("/p/x"))
         self.assertEqual(seen["cmd"], ["/usr/bin/pkexec", "/opt/piigate/current/bin/piigate-admin", "project-add", "/p/x"])
         self.assertEqual(seen["kw"]["stdin"], subprocess.DEVNULL)
-        self.assertEqual(seen["kw"]["timeout"], 10)
+        self.assertEqual(seen["kw"]["timeout"], 3)
         self.assertEqual(set(seen["kw"]["env"]), {"PATH", "LANG"})
-        with unittest.mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("x", 10)):
-            self.assertFalse(project.add_via_helper("/p/x"))
-        with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)):
-            self.assertFalse(project.add_via_helper("/p/x"))
+        with unittest.mock.patch.object(project, "_admin_trusted", lambda: True):
+            with unittest.mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("x", 3)):
+                self.assertFalse(project.add_via_helper("/p/x"))
+            with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)):
+                self.assertFalse(project.add_via_helper("/p/x"))
 
     def test_user_mode_save_unchanged(self):
         (self.system / "config.json").unlink()
