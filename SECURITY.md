@@ -45,6 +45,14 @@ and does not give you:
   own window and receive the password you type. It cannot make `sudo` succeed without the right password (consent rests
   on `sudo`'s exit code, `/usr/bin/sudo` by absolute path), but it can steal the password. Keep `PATH` free of
   directories an agent can write to, or install rootwhy in a system path.
+- **The wrapper's inner command reads the rest of the script as stdin.** A command that reads stdin (for example
+  `read`) can turn later heredoc data lines into commands. Judge the whole inner text as commands.
+- **`errexit` in the environment.** An exported `SHELLOPTS=errexit` (or `set -e` via `BASH_ENV`) can stop the wrapper
+  before its `echo`; a failing command's output then goes unfiltered. This is an environment precondition: do not export
+  errexit.
+- **The outer `bash` is looked up in `PATH`.** A planted `bash` earlier in `PATH` could run instead. The `echo` still
+  runs and the output is filtered, but what runs may differ from what was consented. This is malicious-agent
+  territory, the same as the rootwhy note above.
 - **The password check needs a password.** Before the window piigate runs `sudo -k -n /usr/bin/true`; if that succeeds
   (`NOPASSWD` in sudoers, or a sudo policy that needs no authentication) consent is denied — a password window would
   prove nothing. A user without sudo rights cannot pass the check either, so in `auto` and `bypassPermissions` such a user

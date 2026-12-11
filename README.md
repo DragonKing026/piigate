@@ -333,6 +333,13 @@ other value (`"yes"`, `1`, `null`) means off.
   **Gap:** a consented command that Claude Code kills at its Bash time limit never reaches the `echo`; the call fails and
   the output printed so far reaches Claude unfiltered (a hook cannot replace a failed call's result). Keep consented
   commands short, or pass a `timeout` long enough.
+  **Gap:** the inner command of the heredoc wrapper reads its stdin from the rest of the script. A command that reads
+  stdin (for example `read`) can turn later heredoc data lines into commands: judge the whole inner text as commands.
+  **Gap:** an exported `SHELLOPTS=errexit` (or `set -e` via `BASH_ENV`) can stop the wrapper before its `echo`, so a
+  failing command's output goes unfiltered. This is an environment precondition: do not export errexit.
+  **Gap:** the outer `bash` is looked up in `PATH`. A planted `bash` earlier in `PATH` could run instead; the `echo` still
+  runs and the output is filtered, but what runs may differ from what you consented to (malicious-agent territory, as the
+  rootwhy note in [SECURITY.md](SECURITY.md)).
 - **Never asked** (always denied): the denials that protect piigate itself or that a human cannot judge — its own files
   (map, key, config, the consent store), `piigate` subcommands meant for humans, the piigate MCP server, internal errors.
   Wrapping such a command changes nothing: the gate also judges the inner command alone.
