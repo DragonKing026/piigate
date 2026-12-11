@@ -34,7 +34,7 @@ SUBSTITUTION_ORIGINS = ("$(", "`", "<(", ">(")
 # programs that read the files they are given as operands (a path built by a command substitution is an unknown path, #22) and
 # the options whose NEXT word is a value, not a file
 READERS = {
-    "cat", "tac", "head", "tail", "less", "more", "most", "nl", "wc", "sort", "uniq", "cut", "paste", "join", "comm", "diff",
+    "cat", "tac", "head", "tail", "less", "more", "most", "nl", "wc", "sort", "cut", "paste", "join", "comm", "diff",
     "cmp", "grep", "egrep", "fgrep", "zgrep", "rg", "rga", "ag", "ack", "sed", "awk", "gawk", "mawk", "jq", "yq", "gojq", "xxd",
     "od", "hexdump", "strings", "base64", "md5sum", "sha1sum", "sha256sum", "sha512sum", "b2sum", "cksum", "bat", "batcat",
     "column", "fold", "rev", "expand", "unexpand", "shuf", "pr", "fmt", "split", "csplit", "cp", "mv", "rsync", "scp", "install",
@@ -1646,9 +1646,9 @@ class AstGate(gate.Gate):
     # that creates a file or link a later command could be (`ln`, `cp`, `mv`, `chmod`, `install`)
     DATA_EXTERNAL = frozenset({
         "echo", "true", "false", ":", "cat", "tac", "head", "tail", "nl", "wc", "uniq", "cut", "paste", "join", "comm", "diff",
-        "cmp", "grep", "egrep", "fgrep", "zgrep", "ls", "file", "du", "date", "basename", "dirname", "realpath", "readlink",
-        "mkdir", "rmdir", "rm", "touch", "seq", "expr", "uname", "id", "whoami", "hostname", "tr", "column", "fold", "rev",
-        "od", "xxd", "hexdump", "strings", "base64", "md5sum", "sha1sum", "sha256sum", "sha512sum", "b2sum", "cksum",
+        "cmp", "grep", "egrep", "fgrep", "zgrep", "ls", "du", "date", "basename", "dirname", "realpath", "readlink",
+        "seq", "expr", "uname", "id", "whoami", "hostname", "tr", "column", "fold", "rev",
+        "od", "hexdump", "strings", "base64", "md5sum", "sha1sum", "sha256sum", "sha512sum", "b2sum", "cksum",
     })
     # an assignment that changes how a command name is looked up or what a shell reads at start
     LOOKUP_VARIABLES = frozenset({"PATH", "path", "ENV", "BASH_ENV", "ZDOTDIR", "SHELL", "FPATH", "fpath"})
@@ -1667,6 +1667,19 @@ class AstGate(gate.Gate):
             return w.text
         return m.group(1) if m else None
 
+    @staticmethod
+    def _reads_only(c: shell.Call) -> bool:
+        """The command writes no file: an output redirection only to /dev/null, a descriptor duplication only to a descriptor."""
+        for r in c.redirects:
+            t = r.target
+            if r.op in (">&", "<&"):
+                if t is None or not t.static or not re.fullmatch(r"\d+|-", t.text):
+                    return False
+            elif r.op in (">", ">>", ">|", "&>", "&>>", "<>"):
+                if t is None or not t.static or t.quoting != "none" or t.text != "/dev/null":
+                    return False
+        return True
+
     def _known_call(self, c: shell.Call) -> bool:
         """Is this command one that is KNOWN not to run its text as zsh code: a non-zsh shell, a data-only program
         (`DATA_EXTERNAL`, a database client, `piigate`), or `docker [compose] exec [options] container PROGRAM …` of such a
@@ -1675,6 +1688,8 @@ class AstGate(gate.Gate):
             return False
         if any(a.name in self.LOOKUP_VARIABLES or a.name.startswith("LD_") for a in c.assigns):
             return False  # `PATH=/tmp/x:$PATH sh -c …`, `path=(…)`: `sh` may be another program
+        if not self._reads_only(c):
+            return False
         if not c.argv:
             return bool(c.assigns)
         name = self._literal_name(c.argv[0])
@@ -1701,6 +1716,13 @@ class AstGate(gate.Gate):
                 return False  # the container, then the program
             name = self._literal_name(words[i + 1])
             if name is None:
+                return False
+            args = words[i + 2 :]
+        else:
+            args = c.argv[1:]
+        if name in self.NON_ZSH_SHELLS:  # only a script given by `-c` (the tree walks it); a file, stdin or `-s` is a script nobody read
+            flags = [w.text for w in args if w.static and w.text.startswith("-") and not w.text.startswith("--")]
+            if not any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", f) for f in flags) or any("s" in f[1:] for f in flags):
                 return False
         return name in self.NON_ZSH_SHELLS or name in self.DATA_PROGRAMS or name in self.DATA_EXTERNAL
 

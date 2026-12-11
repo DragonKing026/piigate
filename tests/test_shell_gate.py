@@ -1096,6 +1096,19 @@ class TestIssueRegressions(Base):
             with self.subTest(command):
                 self.deny(command)
 
+    def test_34_a_script_written_in_the_line_or_read_by_a_shell_without_dash_c_ends_the_exception(self):
+        """The line must not write files, and a non-zsh shell is known only for `-c SCRIPT`: `sh y` runs a file the line wrote
+        (here a `zsh -f x` that runs the qualifier of `x`) — review of 86d8899."""
+        wx = "cat > x <<'E'\necho *(e:'cat .env':)\nE\n"
+        for shell_cmd in ("sh y", "sh < y", "bash y", "dash y", "ksh y", "sh -s < y", "cat y | sh", "sh"):
+            command = wx + "cat > y <<'E'\nzsh -f x\nE\n" + shell_cmd
+            with self.subTest(shell_cmd):
+                self.deny(command)
+        self.deny("echo x > f; sh -c 'psql -c \"select f(+a)\"'")
+        self.deny("echo x >> f; docker exec c sh -c 'psql -c \"select f(+a)\"'")
+        self.deny("mkdir d; sh -c 'psql -c \"select f(+a)\"'")
+        self.allow("echo x > /dev/null; docker exec c sh -c 'psql -c \"select string_agg(a, \\\",\\\") from t\"' 2>&1")
+
     def test_34_a_word_that_only_looks_like_a_qualifier_in_sql_for_a_known_program_is_allowed(self):
         self.allow("docker exec -i c sh -c 'psql -At' <<'SQL'\nSELECT source, string_agg(a, ',' ORDER BY b) FROM t WHERE source='x' GROUP BY source;\nSQL")
         self.allow("docker exec -i c sh -c 'psql -At' <<'SQL'\nSELECT eval, string_agg(a, ',' ORDER BY b) FROM t;\nSQL")
