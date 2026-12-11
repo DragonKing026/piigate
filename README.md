@@ -260,7 +260,7 @@ Defaults: [config.json](config.json). Yours (merged; lists replace): `~/.config/
 | --- | --- |
 | `sources.directories` | sensitive directories (every file inside) |
 | `sources.extensions` | extensions whose content the gate checks |
-| `sources.exempt_directories` | directories where an extension does not trigger a check (false positives) |
+| `sources.exempt_directories` | directories where an extension does not trigger a check (false positives); a path or glob rooted in one is also not output-checked (#50), see the note below |
 | `sources.only_phi_projects` | `true`: content checked only in PHI projects and outside git repos |
 | `sources.commands` | regexes of Bash commands that return production data |
 | `engine.*` | `mode` (`local`/`container`), `languages`, `container_url`, `threshold`, `timeout_s` |
@@ -271,6 +271,12 @@ Defaults: [config.json](config.json). Yours (merged; lists replace): `~/.config/
 | `mail_mcp` | regexes of mail MCP tool names whose output is pseudonymized (a list in your config replaces the default — list every mail server) |
 | `anonymization.mail_mcp` | argv of the mail MCP server for `mail_query`, or a list of argvs (several mailboxes, searched in order) |
 | `sensors.*` | PESEL / account / card masking in every result |
+| `consent` | `true` (default): an ordinary denial becomes a question to the human, see [Consent instead of a denial](#consent-instead-of-a-denial); `false` turns it off |
+
+**Exempt directories and globs (#50).** A path or glob whose root lies in `sources.exempt_directories` is not
+output-checked either, so `ls fixtures/*.sql` or `cat fixtures/*.csv` is not denied for its output. Only when the token
+has no `..` segment and no brace expansion, and every current match resolves inside an exempt directory (outside the
+sensitive and protected ones). A recursive search (`grep -r`, `find` from a higher directory) is still denied.
 
 Example of a personal config (never commit it): [examples/user-config.json](examples/user-config.json).
 
@@ -280,11 +286,42 @@ Example of a personal config (never commit it): [examples/user-config.json](exam
 **tighten** protection. Removing an entry takes effect after a human runs `piigate project approve` (password). An invalid
 file (bad JSON, loosening field, costly regex) makes the gate deny everything in the project except fixing that file.
 
+**Project field `consent`** (bool) in `.claude/piigate.json`: `false` turns asking off in that project. `true` never
+loosens a user's (or another project's) `false`; turning a project's approved `false` back on needs `piigate project approve`.
+
 **Analysis agent contract** (`analysis.agent_command`): piigate runs `<command> --schema PATH --dir WORKDIR --timeout S`,
 writes the task to stdin (instructions, `User's question: …`, files as `=== FILE: name === … === END OF FILE ===`) and
 expects one JSON object on stdout: `sensitive_data[{category, where, count}]`, `columns_to_mask[{file, column}]`,
 `fragments_to_mask[{text, type}]`, `summary`, `answer`. The agent must be local (it reads originals). Its answer still goes
 through the full text filter.
+
+## Consent instead of a denial
+
+Instead of denying an ordinary case outright, the gate can ask you. The agent gets the call only after you allow that
+exact command. It applies to Bash, Read, Grep and the MCP tools listed in `unfiltered_tools` — tools whose output the
+filter sees. Edit, Write, NotebookEdit and other tools keep the plain denial.
+
+| Permission mode | What happens |
+| --- | --- |
+| `default`, `acceptEdits`, `plan` | Claude Code's own permission prompt (the hook answers `ask`) with the gate's reason and the command |
+| `auto`, `bypassPermissions` | no prompt exists, so piigate opens the [rootwhy](https://github.com/DragonKing026/rootwhy) password window (`sudo` checks your password; nothing is run as root). The window shows the whole command |
+| `dontAsk`, any other mode | denied, as before |
+
+- **Never asked** (always denied): the denials that protect piigate itself or that a human cannot judge — its own files
+  (map, key, config, the consent store), `piigate` subcommands meant for humans, the piigate MCP server, internal errors.
+- **Opaque commands** (the gate could not tell what the code reads — it may reach the pseudonym map) are asked with a warning.
+- **Remembered per session:** the exact same command (every byte; `description` and `timeout` do not count) is not asked
+  again. Another session asks again. The consent store lives in the piigate data directory (0600, kept 24 h).
+- **The result is filtered.** Everything that returns to Claude passes the full text filter, the sensors and the
+  encoded-data guard; `Read` only for plain text (PDFs, images, notebooks are hidden); if the engine is down the output
+  is hidden, never raw. What the command itself does elsewhere (writes, network) is not filtered.
+- **Password window limits:** a command that cannot be shown plainly — over 800 characters or 15 lines, a line over 200,
+  a run of more than 8 blanks, two blank lines in a row, characters outside ASCII and Latin letters — is denied, not asked.
+- **No screen, no rootwhy, cancelled, wrong password or 120 s without an answer:** denied, with the reason in the message.
+- `decisions.log` records `consent-asked`, `-granted`, `-refused`, `-reused`, `-unavailable`, `-filtered` with the label,
+  never the command.
+
+Turn it off with `"consent": false` in your config (or in a project's `.claude/piigate.json`). Limits: [SECURITY.md](SECURITY.md).
 
 ## Limitations
 

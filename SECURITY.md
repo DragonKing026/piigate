@@ -29,3 +29,26 @@ run time, deliberate obfuscation of a command (environment variables that steer 
 or `PATH`, transformed literals; the Bash gate stops accidental reads, and the output filter and the password on
 `reverse`/`project approve` cover the rest), a file created or replaced in the same line and read through a pattern, code the shell evaluates in places the text does not show as code (array subscripts, glob qualifiers, `trap` bodies), programs that load configuration, a pager or modules from the working directory, nicknames, names written in lower case, data inside images. Reports that show a cheap way to
 close one of them are still welcome as regular issues.
+
+## Consent instead of a denial
+
+Where the gate would deny an ordinary case it can ask the human (README, "Consent instead of a denial"). What this does
+and does not give you:
+
+- **Not a security boundary against a malicious agent.** An agent that deliberately works against you and can run shell
+  as your user is not stopped by consent. In `auto` and `bypassPermissions` the password is what keeps the agent from
+  consenting for itself; in the other modes the decision is Claude Code's permission prompt, which you answer. The consent
+  store lives in the piigate data directory, which the gate treats as protected (a hard denial, never offered for
+  consent), so the agent cannot write a grant through Bash, Read or Write; a process outside the gate can.
+- **rootwhy is found through `PATH`.** The hook runs the first `rootwhy` it finds and uses it as the `sudo` askpass
+  program. A user-writable directory early in `PATH` (e.g. `~/.local/bin`) holding a planted `rootwhy` would show its
+  own window and receive the password you type. It cannot make `sudo` succeed without the right password (consent rests
+  on `sudo`'s exit code, `/usr/bin/sudo` by absolute path), but it can steal the password. Keep `PATH` free of
+  directories an agent can write to, or install rootwhy in a system path.
+- **`NOPASSWD` in sudoers defeats the password.** With a rule that lets your user run `sudo` without a password,
+  `sudo -A true` succeeds without any prompt: consent is then granted without a human. In that setup set
+  `"consent": false`.
+- **Only some tools can be consented.** Edit, Write, NotebookEdit and the other tools whose output the filter does not
+  see are always denied, never asked.
+- **Only the result is filtered.** Consent filters what returns to Claude. It does not limit what the allowed command does
+  (files it writes, data it sends elsewhere) — read the command in the dialog.
