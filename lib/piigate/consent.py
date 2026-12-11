@@ -10,8 +10,12 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import stat
+import subprocess
+import tempfile
 import time
+from pathlib import Path
 
 from . import config
 
@@ -26,6 +30,9 @@ ASK_MODES = {"default", "acceptEdits", "plan", None}  # the human can be asked i
 PASSWORD_MODES = {"auto", "bypassPermissions"}  # no permission dialog: ask for the password in a window
 PENDING_TTL_S = 15 * 60
 FILE_TTL_S = 24 * 3600
+SUDO = "/usr/bin/sudo"
+DIALOG_TIMEOUT_S = 120
+REASON_MAX = 290
 _IGNORED_INPUT = ("description", "timeout")
 
 
@@ -44,6 +51,61 @@ def command_key(session_id: str, tool: str, tool_input: dict) -> str:
 
 def enabled(cfg: dict) -> bool:
     return cfg.get("consent", True) is not False
+
+
+def have_display() -> bool:
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def confirm_password(
+    description: str, timeout_s: float = DIALOG_TIMEOUT_S, *, sudo: str | None = None, need_display: bool = True
+) -> str:
+    """Human consent by the user's password: `sudo -k -A true` (changes nothing) with the rootwhy dialog as the askpass
+    program. The agent does not know the password. Consent is decided by sudo's exit code, not by the exit code of the
+    rootwhy found in PATH: a substituted program can at most supply a wrong password. The environment is stripped of
+    inherited ROOTWHY_*/JAKO_ROOT_*/SUDO_* variables. Returns "granted", "refused", "cancelled" or "unavailable" (no
+    rootwhy, no screen when `need_display`, time limit, failure to run)."""
+    if need_display and not have_display():
+        return "unavailable"
+    rootwhy = shutil.which("rootwhy")
+    if rootwhy is None:
+        return "unavailable"
+    if len(description) > REASON_MAX:
+        description = description[: REASON_MAX - 1] + "…"
+    try:
+        fd, state = tempfile.mkstemp(prefix="piigate-consent.", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
+    except OSError:
+        return "unavailable"
+    os.close(fd)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ROOTWHY_", "JAKO_ROOT_", "SUDO_"))}
+    env.update(
+        PATH="/usr/bin:/bin",
+        SUDO_ASKPASS=os.path.realpath(rootwhy),
+        ROOTWHY_MODE="askpass",
+        ROOTWHY_STATE=state,
+        ROOTWHY_REASON=description,
+        ROOTWHY_EXPLAIN=json.dumps({"/usr/bin/true": "password check only — changes nothing"}),
+    )
+    try:
+        try:
+            code = subprocess.run(
+                [sudo or SUDO, "-k", "-A", "--", "/usr/bin/true"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout_s,
+                check=False,
+            ).returncode
+        except (subprocess.TimeoutExpired, OSError):
+            return "unavailable"
+        try:
+            cancelled = Path(state).read_text().strip() == "cancelled"
+        except OSError:
+            cancelled = False
+    finally:
+        Path(state).unlink(missing_ok=True)
+    if code == 0:
+        return "granted"
+    return "cancelled" if cancelled else "refused"
 
 
 class Store:

@@ -3,6 +3,7 @@
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -132,6 +133,103 @@ class ConsentTests(unittest.TestCase):
             store.grant("k")
         self.assertEqual(target.read_text(encoding="utf-8"), "keep")
         link.unlink()
+
+
+class PasswordDialogTests(unittest.TestCase):
+    ENV = {"DISPLAY": ":0"}
+
+    def run_dialog(self, run=None, which="/usr/bin/rootwhy", env=None, **kw):
+        env = self.ENV if env is None else env
+        with (
+            unittest.mock.patch.dict(os.environ, env, clear=False),
+            unittest.mock.patch("shutil.which", return_value=which),
+            unittest.mock.patch("subprocess.run", run or unittest.mock.Mock()) as sp,
+        ):
+            return consent.confirm_password("why", **kw), sp
+
+    def test_no_display_is_unavailable(self):
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("DISPLAY", None)
+            os.environ.pop("WAYLAND_DISPLAY", None)
+            self.assertFalse(consent.have_display())
+            with unittest.mock.patch("subprocess.run") as sp:
+                self.assertEqual(consent.confirm_password("why"), "unavailable")
+                sp.assert_not_called()
+
+    def test_have_display(self):
+        with unittest.mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}):
+            self.assertTrue(consent.have_display())
+
+    def test_no_rootwhy_is_unavailable(self):
+        result, sp = self.run_dialog(which=None)
+        self.assertEqual(result, "unavailable")
+        sp.assert_not_called()
+
+    def test_sudo_exit_codes(self):
+        def make(code, state=None, exc=None):
+            def run(cmd, env=None, **kw):
+                if exc:
+                    raise exc
+                if state:
+                    Path(env["ROOTWHY_STATE"]).write_text(state)
+                return subprocess.CompletedProcess(cmd, code)
+
+            return run
+
+        self.assertEqual(self.run_dialog(make(0))[0], "granted")
+        self.assertEqual(self.run_dialog(make(1, "cancelled\n"))[0], "cancelled")
+        self.assertEqual(self.run_dialog(make(1))[0], "refused")
+        self.assertEqual(self.run_dialog(make(0, exc=subprocess.TimeoutExpired("sudo", 120)))[0], "unavailable")
+        self.assertEqual(self.run_dialog(make(0, exc=OSError("boom")))[0], "unavailable")
+
+    def test_sudo_invocation_and_environment(self):
+        seen = {}
+
+        def run(cmd, env=None, **kw):
+            seen.update(cmd=cmd, env=env, kw=kw)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with unittest.mock.patch.dict(os.environ, {"ROOTWHY_X": "1", "JAKO_ROOT_X": "1", "SUDO_X": "1", "KEEP": "1"}):
+            result, _ = self.run_dialog(run, timeout_s=7)
+        self.assertEqual(result, "granted")
+        self.assertEqual(seen["cmd"], ["/usr/bin/sudo", "-k", "-A", "--", "/usr/bin/true"])
+        env = seen["env"]
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+        self.assertEqual(env["SUDO_ASKPASS"], os.path.realpath("/usr/bin/rootwhy"))
+        self.assertEqual(env["ROOTWHY_MODE"], "askpass")
+        self.assertEqual(env["ROOTWHY_REASON"], "why")
+        self.assertNotIn("ROOTWHY_X", env)
+        self.assertNotIn("JAKO_ROOT_X", env)
+        self.assertNotIn("SUDO_X", env)
+        self.assertEqual(env["KEEP"], "1")
+        self.assertEqual(seen["kw"]["timeout"], 7)
+        self.assertFalse(Path(env["ROOTWHY_STATE"]).exists())
+
+    def test_description_truncated_to_290(self):
+        seen = {}
+
+        def run(cmd, env=None, **kw):
+            seen["reason"] = env["ROOTWHY_REASON"]
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            unittest.mock.patch.dict(os.environ, self.ENV),
+            unittest.mock.patch("shutil.which", return_value="/usr/bin/rootwhy"),
+            unittest.mock.patch("subprocess.run", run),
+        ):
+            consent.confirm_password("x" * 500)
+        self.assertEqual(len(seen["reason"]), 290)
+        self.assertTrue(seen["reason"].endswith("…"))
+
+    def test_need_display_false_skips_display_check(self):
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("DISPLAY", None)
+            os.environ.pop("WAYLAND_DISPLAY", None)
+            with (
+                unittest.mock.patch("shutil.which", return_value="/usr/bin/rootwhy"),
+                unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
+            ):
+                self.assertEqual(consent.confirm_password("x", need_display=False), "granted")
 
 
 def tearDownModule():

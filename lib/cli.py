@@ -7,14 +7,12 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from piigate import FilterError, analysis, anonymization, config, files, project, table, text, engines
+from piigate import FilterError, analysis, anonymization, config, consent, files, project, table, text, engines
 from piigate.pseudonym_map import PseudonymMap
 
 HELP = """\
@@ -106,44 +104,21 @@ SUDO = "/usr/bin/sudo"
 
 
 def _confirm(command: str, description: str) -> bool:
-    """Human consent: the user's password verified by sudo (`sudo -k -A true` — changes nothing), with the password
-    dialog from rootwhy in askpass mode. The agent does not know the password, whereas a "YES" typed on /dev/tty could
-    be typed by the agent itself from its own pseudo-terminal. Consent is decided by sudo, not by the exit code of the
-    rootwhy found in PATH: a substituted program can at most supply a wrong password. The environment is stripped of
-    inherited ROOTWHY_*/JAKO_ROOT_*/SUDO_* variables."""
-    rootwhy = shutil.which("rootwhy")
-    if rootwhy is None:
+    """Human consent: the user's password verified by sudo with the rootwhy dialog (`consent.confirm_password`)."""
+    if shutil.which("rootwhy") is None:
         print(
             f"piigate {command}: denied — rootwhy not found in PATH (https://github.com/DragonKing026/rootwhy).",
             file=sys.stderr,
         )
         return False
-    description = f"piigate {command}: {description}"
-    if len(description) > 290:
-        description = description[:289] + "…"
-    fd, state = tempfile.mkstemp(prefix="piigate-consent.", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
-    os.close(fd)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("ROOTWHY_", "JAKO_ROOT_", "SUDO_"))}
-    env.update(
-        PATH="/usr/bin:/bin",
-        SUDO_ASKPASS=os.path.realpath(rootwhy),
-        ROOTWHY_MODE="askpass",
-        ROOTWHY_STATE=state,
-        ROOTWHY_REASON=description,
-        ROOTWHY_EXPLAIN=json.dumps({"/usr/bin/true": "password check only — changes nothing"}),
-    )
-    try:
-        code = subprocess.run(
-            [SUDO, "-k", "-A", "--", "/usr/bin/true"], env=env, stdin=subprocess.DEVNULL, check=False
-        ).returncode
-        cancelled = Path(state).read_text().strip() == "cancelled"
-    finally:
-        Path(state).unlink(missing_ok=True)
-    if code and cancelled:
+    result = consent.confirm_password(f"piigate {command}: {description}", sudo=SUDO, need_display=False)
+    if result == "cancelled":
         print(f"piigate {command}: cancelled.", file=sys.stderr)
-    elif code:
-        print(f"piigate {command}: denied — the password was not confirmed (sudo, exit code {code}).", file=sys.stderr)
-    return code == 0
+    elif result == "unavailable":
+        print(f"piigate {command}: denied — the password dialog could not be run.", file=sys.stderr)
+    elif result == "refused":
+        print(f"piigate {command}: denied — the password was not confirmed (sudo).", file=sys.stderr)
+    return result == "granted"
 
 
 def reverse(arg, cfg: dict) -> int:
