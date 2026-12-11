@@ -49,39 +49,32 @@ class ConsentTests(unittest.TestCase):
         self.assertEqual(consent.PASSWORD_MODES, {"auto", "bypassPermissions", None})  # F7: no mode → no prompt assumed
 
     def test_wrapper_shape(self):
-        # F4: consent only for `(\n<inner>\n) 2>&1; echo "[exit $?]"` — a failed command still exits 0, so its output
-        # reaches PostToolUse (the filter) and never PostToolUseFailure (raw)
-        self.assertEqual(consent.wrap("cat x.csv"), '(\ncat x.csv\n) 2>&1; echo "[exit $?]"')
-        for inner in ("cat x.csv", "cat a\ncat b", "cat 'ż.csv' # )", "x=$(cat a)\necho \"$x\"", "exit 3", "cat a \\"):
+        # F4: consent only for the command as a quoted heredoc fed to bash, then `echo "[exit $?]"` — a failed command
+        # still exits 0, so its output reaches PostToolUse (the filter) and never PostToolUseFailure (raw)
+        self.assertEqual(consent.wrap("cat x.csv"), "bash 2>&1 <<'PIIGATE'\ncat x.csv\nPIIGATE\necho \"[exit $?]\"")
+        for inner in ("cat x.csv", "cat a\ncat b", "x=$(cat a)\necho \"$x\"", "exit 3", "echo PIIGATE", "cat a \\",
+                      "echo 'open", ") 2>&1; exit 3; (", "PIIGATEX"):
             with self.subTest(inner=inner):
-                self.assertTrue(consent.is_wrapped(consent.wrap(inner)))
+                self.assertEqual(consent.wrapped_inner(consent.wrap(inner)), inner)
         not_wrapped = [
             "cat x.csv",
             "",
+            None,
             consent.wrap(""),
-            consent.wrap("   "),
+            consent.wrap("  \n "),
             consent.wrap("cat x.csv") + " ",
+            consent.wrap("cat x.csv") + "\nexit 3",
             " " + consent.wrap("cat x.csv"),
-            '(\ncat x.csv\n) 2>&1; echo "[exit $?]"; exit 3',
-            '((\ncat x.csv\n) 2>&1; echo "[exit $?]"',
-            # breakouts: the inner closes the subshell and runs code at the top level
-            consent.wrap("true\n) 2>&1; exit 3; (\ntrue"),
-            consent.wrap("true\n); exit 3; (\ntrue"),
-            consent.wrap("true\n) && (\ncat x.csv"),
-            consent.wrap("true\n) | (\ncat x.csv"),
-            consent.wrap("true\n) 2>&1 & (\ncat x.csv"),
-            consent.wrap("echo '"),  # an open quote swallows the suffix
-            consent.wrap("cat <<EOF"),
-            consent.wrap("cat x.csv )"),
+            consent.wrap("cat x.csv").replace("'PIIGATE'", "PIIGATE"),  # an unquoted delimiter expands $(…)
+            # a line that ends the heredoc early: the rest would run in the outer shell
+            consent.wrap("true\nPIIGATE\ncat x.csv"),
+            consent.wrap("PIIGATE"),
+            consent.wrap("true\n  PIIGATE\t\ncat x.csv"),
         ]
         for command in not_wrapped:
             with self.subTest(command=command):
-                self.assertFalse(consent.is_wrapped(command))
-        self.assertFalse(consent.offerable("Bash", {"command": "cat x.csv"}))
-        self.assertTrue(consent.offerable("Bash", {"command": consent.wrap("cat x.csv"), "description": "d", "timeout": 5}))
-        self.assertFalse(consent.offerable("Bash", {"command": consent.wrap("cat x.csv"), "run_in_background": True}))
-        with unittest.mock.patch("piigate.shell.ast", side_effect=OSError("no shfmt")):
-            self.assertFalse(consent.is_wrapped(consent.wrap("cat x.csv")))  # unproven shape: not the wrapper
+                self.assertIsNone(consent.wrapped_inner(command))
+        self.assertNotIn("shell", sys.modules.get("piigate.consent").__dict__)  # no parser: the inner is data
 
     def test_key_ignores_description_and_timeout(self):
         a = consent.command_key("s", "Bash", {"command": "cat x.csv", "description": "a", "timeout": 5}, "/w")
@@ -496,7 +489,9 @@ class GateConsentTests(ConsentWorld):
                 out = hook_module.gate(self.data(self.read_cmd, mode=mode, session="s-nw", wrap=False))
                 self.assertEqual(self.decision(out), "deny")
                 reason = out["hookSpecificOutput"]["permissionDecisionReason"]
-                self.assertIn(consent.wrap(self.read_cmd), reason)
+                hint = reason.split(hook_module.WRAP_HINT, 1)[1]
+                self.assertEqual(hint, consent.wrap(self.read_cmd))  # the heredoc form, exactly
+                self.assertTrue(hint.startswith("bash 2>&1 <<'PIIGATE'\n"))
                 dialog.assert_not_called()
         self.assertEqual(consent.Store("s-nw")._read(), {"granted": [], "pending": {}})
 
@@ -508,37 +503,51 @@ class GateConsentTests(ConsentWorld):
             self.assertIsNone(hook_module.gate(self.data(wrapped, mode="auto", session="s-w2", wrap=False)))
             self.assertEqual(dialog.call_args.kwargs["shown"], wrapped.replace("\n", "\n  "))
 
-    def test_breakout_from_the_wrapper_gets_no_consent(self):
-        inner = f"true\n) 2>&1; {self.read_cmd}; exit 3; (\ntrue"
-        for mode in ("default", "auto"):
-            with self.subTest(mode=mode), _line(return_value="granted") as dialog:
-                out = hook_module.gate(self.data(consent.wrap(inner), mode=mode, session="s-brk", wrap=False))
-                self.assertEqual(self.decision(out), "deny")
-                reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+    def test_wrapped_harmless_inner_is_allowed(self):
+        for mode in ("default", "auto", "dontAsk"):
+            with self.subTest(mode=mode), _line() as dialog:
+                self.assertIsNone(hook_module.gate(self.data("echo hello; ls -la", mode=mode, session="s-ok")))
                 dialog.assert_not_called()
-                # the hint may only offer the whole text inside one more subshell — a sound wrapper again
-                hint = reason.split(hook_module.WRAP_HINT, 1)[1]
-                self.assertEqual(hint, consent.wrap(consent.wrap(inner)))
-                self.assertTrue(consent.is_wrapped(hint))
+
+    def test_delimiter_line_in_the_inner_is_not_the_wrapper(self):
+        # the heredoc would end at that line and the rest would run in the outer shell: no consent, no hint
+        for inner in (f"true\nPIIGATE\n{self.read_cmd}", f"{self.read_cmd}\n PIIGATE"):
+            for mode in ("default", "auto"):
+                with self.subTest(inner=inner, mode=mode), _line(return_value="granted") as dialog:
+                    out = hook_module.gate(self.data(inner, mode=mode, session="s-brk"))
+                    self.assertEqual(self.decision(out), "deny")
+                    self.assertNotIn(hook_module.WRAP_HINT, out["hookSpecificOutput"]["permissionDecisionReason"])
+                    dialog.assert_not_called()
         self.assertEqual(consent.Store("s-brk")._read(), {"granted": [], "pending": {}})
 
     def test_unwrapped_hint_only_when_plain(self):
         command = self.read_cmd + " #" + "y" * 900
         out = hook_module.gate(self.data(command, mode="auto", session="s-nwp", wrap=False))
         self.assertEqual(self.decision(out), "deny")
-        self.assertNotIn(consent.wrap(command), out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertNotIn(hook_module.WRAP_HINT, out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_hard_label_inside_the_wrapper_stays_hard(self):
         data_dir = config.data_dir()
-        for command in (f"cat {data_dir}/map.sqlite", f"cat {data_dir}/consents/x.json"):
+        for command in (f"cat {data_dir}/map.sqlite", f"cat {data_dir}/consents/x.json", "piigate reverse x"):
             for mode in ("default", "auto"):
                 with self.subTest(command=command, mode=mode), _line(return_value="granted") as dialog:
-                    out = hook_module.gate(self.data(consent.wrap(command), mode=mode, session="s-hw", wrap=False))
+                    out = hook_module.gate(self.data(command, mode=mode, session="s-hw"))
                     self.assertEqual(self.decision(out), "deny")
-                    self.assertNotIn("re-issue", out["hookSpecificOutput"]["permissionDecisionReason"])
+                    self.assertNotIn(hook_module.WRAP_HINT, out["hookSpecificOutput"]["permissionDecisionReason"])
                     dialog.assert_not_called()
         out = hook_module.gate(self.data(f"cat {data_dir}/map.sqlite", session="s-hw2", wrap=False))
-        self.assertNotIn("re-issue", out["hookSpecificOutput"]["permissionDecisionReason"])  # no hint for a hard label
+        self.assertNotIn(hook_module.WRAP_HINT, out["hookSpecificOutput"]["permissionDecisionReason"])  # hard: no hint
+
+    def test_the_inner_decision_counts(self):
+        # a full-line denial that is not hard gives way to the decision on the inner command alone
+        soft = gate.Reason("full line", "stdin-interpreter")
+        with unittest.mock.patch.object(gate.Gate, "decision", side_effect=[soft, None]) as decision:
+            self.assertIsNone(hook_module.gate(self.data("echo hi", session="s-in")))
+        self.assertEqual(decision.call_args_list[1].args, ("Bash", {"command": "echo hi"}))
+        hard = gate.Reason("full line", "filter-files")
+        with unittest.mock.patch.object(gate.Gate, "decision", side_effect=[hard, None]) as decision:
+            self.assertEqual(self.decision(hook_module.gate(self.data("echo hi", session="s-in"))), "deny")
+        self.assertEqual(decision.call_count, 1)  # a hard full-line denial stands: the inner is not even judged
 
     def test_bash_with_other_input_keys_gets_the_plain_denial(self):
         # F3: a background call returns its output later (BashOutput, the task file), past the filter; only a plain
@@ -725,7 +734,7 @@ class GateConsentTests(ConsentWorld):
         # the whole wrapped command; continuation lines indented, nothing else changed
         self.assertEqual(shown, consent.wrap(command).replace("\n", "\n  "))
         self.assertNotIn("y" * 30, dialog.call_args.args[0])
-        self.assertIn("(the command below: 4 lines, %d characters)" % len(shown), dialog.call_args.args[0])
+        self.assertIn("(the command below: 5 lines, %d characters)" % len(shown), dialog.call_args.args[0])
         self.assertLessEqual(len(dialog.call_args.args[0]), 290)
 
     def test_padding_with_newlines_is_denied(self):
@@ -736,16 +745,16 @@ class GateConsentTests(ConsentWorld):
             self.read_cmd + "\n\t \n\t \n  # x",  # two whitespace-only lines
             self.read_cmd + "\n" * 13 + "echo tail",  # within the line limit
             self.read_cmd + "\n\n\n# x",
+            "\n" + self.read_cmd,  # starts with a blank line
+            " \t\n" + self.read_cmd,
+            self.read_cmd + "\n",  # ends with a blank line
+            self.read_cmd + "\n \t",
         ):
             with self.subTest(command=command):
                 self.assert_not_plain(*self.password_gate(command))
         out, dialog = self.password_gate(self.read_cmd + "\n\n# x")  # one blank line between is fine
         self.assertIsNone(out)
         dialog.assert_called_once()
-        # a blank first or last line of the inner command is one blank line inside the wrapper: fine
-        for command in ("\n" + self.read_cmd, self.read_cmd + "\n \t"):
-            with self.subTest(command=command):
-                self.assertIsNone(self.password_gate(command)[0])
         self.assertFalse(hook_module._plainly_shown("a\n  \n\t\nb"))
         self.assertFalse(hook_module._plainly_shown("\na"))
         self.assertFalse(hook_module._plainly_shown("a\n "))
@@ -782,12 +791,12 @@ class GateConsentTests(ConsentWorld):
             out, dialog = self.password_gate(command)
             return out is None and dialog.called
 
-        # the wrapper takes two of the 15 lines and indents every line of the command by two
-        lines13 = "\n".join([self.read_cmd] + ["#"] * 12)
-        self.assertTrue(fits(lines13))
-        out, dialog = self.password_gate(lines13)
+        # the wrapper takes three of the 15 lines and indents every line of the command by two
+        lines12 = "\n".join([self.read_cmd] + ["#"] * 11)
+        self.assertTrue(fits(lines12))
+        out, dialog = self.password_gate(lines12)
         self.assertIn("15 lines", dialog.call_args.args[0])
-        self.assert_not_plain(*self.password_gate("\n".join([self.read_cmd] + ["#"] * 13)))
+        self.assert_not_plain(*self.password_gate("\n".join([self.read_cmd] + ["#"] * 12)))
         exact = self.read_cmd + " #" + "a" * (198 - len(self.read_cmd) - 2)  # one line of exactly 200 once indented
         self.assertEqual(len(exact), 198)
         self.assertTrue(fits(exact))
@@ -881,7 +890,7 @@ class GateConsentTests(ConsentWorld):
     def test_description_counts(self):
         out, dialog = self.password_gate(self.read_cmd)
         shown = dialog.call_args.kwargs["shown"]
-        self.assertIn("(the command below: 3 lines, %d characters)" % len(shown), dialog.call_args.args[0])
+        self.assertIn("(the command below: 4 lines, %d characters)" % len(shown), dialog.call_args.args[0])
 
     def test_ask_text_has_no_control_characters_and_is_short(self):
         command = self.read_cmd + " \x00\x1b[31m" + "x" * 400

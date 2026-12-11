@@ -100,12 +100,27 @@ def gate(data: dict) -> dict | None:
         return mail_input(data.get("tool_input") or {}, tool=tool, permission_mode=data.get("permission_mode"))
     if tool.startswith("mcp__") and not gate_mod.unfiltered_entry(gate_mod.unfiltered_tools(cfg), tool):
         return None  # the hook matches every MCP tool; only those in `unfiltered_tools` are checked
-    reason = gate_mod.Gate(cfg, data.get("cwd", "")).decision(tool, data.get("tool_input") or {})
+    tool_input = data.get("tool_input") or {}
+    reason = gate_mod.Gate(cfg, data.get("cwd", "")).decision(tool, tool_input)
     if tool == "Bash":
         _shadow(cfg, data, reason)
+    inner = _wrapped_inner(tool_input.get("command")) if tool == "Bash" else None
+    if inner is not None and not _is_hard(reason):
+        # the consent wrapper (`consent.wrap`): what counts is the gate's decision on the inner command alone — the
+        # wrapper only feeds it to bash as quoted text; a hard denial of the whole line stays hard (above)
+        reason = gate_mod.Gate(cfg, data.get("cwd", "")).decision("Bash", {**tool_input, "command": inner})
     if reason:
         return _consent_or_deny(cfg, data, tool, reason)
     return None
+
+
+def _is_hard(reason) -> bool:
+    """A denial that is never offered for consent (no denial at all is not hard)."""
+    if not reason:
+        return False
+    from piigate import consent
+
+    return consent.is_hard(reason)
 
 
 ASK_NOTE = (
@@ -224,13 +239,22 @@ WRAP_HINT = (
 )
 
 
+def _wrapped_inner(command) -> str | None:
+    """The inner command of the consent wrapper (`consent.wrapped_inner`) when it is also plain text by the password
+    window's rules (no CR, no control or look-alike characters, limits); otherwise None — not the wrapper."""
+    from piigate import consent
+
+    inner = consent.wrapped_inner(command)
+    return inner if inner is not None and _plainly_shown(inner) else None
+
+
 def _wrap_hint(text: str, command: str) -> str:
     """The denial text, and the wrapped command to retry with — only when that form is the wrapper and fits the
     password window's limits (otherwise the denial alone)."""
     from piigate import consent
 
     wrapped = consent.wrap(command)
-    if not (consent.is_wrapped(wrapped) and _plainly_shown(_shown("Bash", {"command": wrapped}))):
+    if _wrapped_inner(wrapped) is None or not _plainly_shown(_shown("Bash", {"command": wrapped})):
         return text
     return f"{text} {WRAP_HINT}{wrapped}"
 
@@ -258,10 +282,15 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
         ):
             _log(denial)
             return _deny(reason)
-        if not consent.offerable(tool, tool_input):
+        if tool == "Bash" and _wrapped_inner(tool_input["command"]) is None:
+            text = _plain(str(reason), 4000)
+            if consent.wrapped_inner(tool_input["command"]) is not None:
+                # the wrapper, but its command cannot be shown plainly (control or look-alike characters, limits)
+                _log({"hook": "gate", "tool": tool, "decision": "consent-not-plain", "label": label})
+                return _deny(f"{text} {NOT_PLAIN}")
             # Bash outside the wrapper: the plain denial, plus the exact form that can be asked about (when it is one)
             _log({"hook": "gate", "tool": tool, "decision": "consent-not-wrapped", "label": label})
-            return _deny(_wrap_hint(_plain(str(reason), 4000), tool_input["command"]))
+            return _deny(_wrap_hint(text, tool_input["command"]))
         key = _consent_key(data, session_id, tool)
         store = consent.Store(session_id)
         if store.is_granted(key):
