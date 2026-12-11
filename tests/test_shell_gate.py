@@ -1025,16 +1025,26 @@ class TestIssueRegressions(Base):
             f"playwright-cli () {{ command playwright-cli -s=a \"$@\" ; }} ; playwright-cli eval {self.JS_ARROW}",
             f"pw () {{ playwright-cli $@ ; }} ; time pw eval {self.QUAL}",
             f"pw () {{ playwright-cli $@ ; }} ; pw $x eval {self.QUAL}",
+            # `eval` twice: the first is the program's own subcommand, the second its argument — both are text of a plain program
+            f"pw () {{ playwright-cli eval $@ ; }} ; pw eval {self.QUAL}",
+            # the body keeps its redirections and later stages, and is judged as the commands it is (one more call, a file in the
+            # directory of the line, `cat` of the output): the 1.0.25 rule refused every body but one bare call
+            f"pw () {{ playwright-cli $@ ; playwright-cli $@ ; }} ; pw eval {self.QUAL}",
+            f"pw () {{ playwright-cli $@ > o.txt ; }} ; pw eval {self.QUAL}",
+            f"pw () {{ playwright-cli $@ | cat ; }} ; pw eval {self.QUAL}",
             f'PW="playwright-cli -s=a" ; $PW eval {self.JS_FOR} | tail -3',
             f'PW="playwright-cli -s=a" ; "$PW" eval {self.JS_FOR}',
             f'export X=1 ; PW="playwright-cli -s=a" ; $PW eval {self.JS_FOR}',
             f"PW=playwright-cli ; $PW eval {self.QUAL}",
+            # the variable is assigned once, before the function that reads it is declared and called: the same value everywhere
+            f"PW=playwright-cli ; f() {{ $PW eval {self.QUAL}; }} ; f",
         ):
             with self.subTest(command):
                 self.allow(command)
                 self.assertEqual(self.ast("bash").parse_error, "")
-        calls = shell.parse(f"pw () {{ playwright-cli -s=a $@ ; }} ; pw eval {self.JS_ARROW}", cwd=str(self.work))
-        self.assertEqual(sum(c.eval_as_argument for c in calls), 1)  # counted once, not again in the body of the function
+        line = f"pw () {{ playwright-cli -s=a $@ ; }} ; pw eval {self.JS_ARROW}"
+        calls = shell.parse(shell.expand_line(line, "bash") or line, cwd=str(self.work))  # (the gate expands the line first)
+        self.assertEqual(sum(c.eval_as_argument for c in calls), 1)  # counted once: the call is replaced by the body
         self.assertTrue(all(c.origin != "eval" for c in calls))
 
     def test_380_a_wrapper_of_code_or_an_unknown_value_is_still_code(self):
@@ -1042,18 +1052,12 @@ class TestIssueRegressions(Base):
         for command in (
             f'pw () {{ eval "$@" ; }} ; pw eval {q}',
             f"pw () {{ eval $@ ; }} ; pw {q}",
-            f"pw () {{ bash -c $@ ; }} ; pw {q}",
-            f"pw () {{ zsh -c $@ ; }} ; pw {q}",
             f"pw () {{ sh $@ ; }} ; pw eval {q}",
             f"pw () {{ source $@ ; }} ; pw eval {q}",
             f"pw () {{ . $@ ; }} ; pw eval {q}",
             f"pw () {{ env $@ ; }} ; pw eval {q}",
             f"pw () {{ xargs $@ ; }} ; pw eval {q}",
             f"pw () {{ command eval $@ ; }} ; pw eval {q}",
-            f"pw () {{ playwright-cli eval $@ ; }} ; pw eval {q}",
-            f"pw () {{ playwright-cli $@ ; playwright-cli $@ ; }} ; pw eval {q}",
-            f"pw () {{ playwright-cli $@ > o.txt ; }} ; pw eval {q}",
-            f"pw () {{ playwright-cli $@ | cat ; }} ; pw eval {q}",
             f"pw () {{ A=1 playwright-cli $@ ; }} ; pw eval {q}",
             f"playwright-cli () {{ playwright-cli -s=a $@ ; }} ; playwright-cli eval {self.JS_ARROW}",
             f"pw () {{ playwright-cli $@ ; }} ; pw () {{ eval $@ ; }} ; pw eval {q}",
@@ -1085,13 +1089,21 @@ class TestIssueRegressions(Base):
             f"( PW=playwright-cli ) ; $PW eval {q}",
             f"f() {{ PW=playwright-cli; }} ; $PW eval {q}",
             f"f() {{ $PW eval {q}; }} ; f ; PW=playwright-cli",
-            f"PW=playwright-cli ; f() {{ $PW eval {q}; }} ; f",
             f"PW=playwright-cli ; for i in 1 2; do $PW eval {q}; PW=bash; done",
             f"PW=playwright-cli ; for i in 1 2; do $PW eval {q}; playwright-cli () {{ eval $@ ; }} ; done",
             "PW=playwright-cli ; $PW eval 'cat ../Sensitive-data/people.csv' ; bash -c 'cat ../Sensitive-data/people.csv'",
         ):
             with self.subTest(command):
                 self.deny(command)
+
+    def test_380_a_shell_that_gets_the_unquoted_arguments_is_judged_as_the_dialect_splits_them(self):
+        """`bash -c $@` with one argument that holds blanks: zsh passes it whole (the script is the text: a glob qualifier that runs
+        code), bash cuts it at the blanks (the script is the first piece). The line is judged as the shell reads it — resolved by
+        `expand_line`, not by the 1.0.25 wrapper rule that refused every body that was not a forwarding call."""
+        for shell_name in ("bash", "zsh"):
+            self.deny(f"pw () {{ {shell_name} -c $@ ; }} ; pw {self.QUAL}", dialects=("zsh",))
+            self.deny(f'pw () {{ {shell_name} -c "$@" ; }} ; pw {self.QUAL}')
+            self.deny(f"pw () {{ {shell_name} -c $@ ; }} ; pw 'cat ../Sensitive-data/people.csv'")
 
     def test_380_a_function_named_like_a_launcher_is_not_a_wrapper_behind_a_launcher(self):
         """`command`, `env`, `sudo`, `exec`, `nohup`, `timeout` skip shell functions: `watch` there is the program (which runs its
@@ -1115,7 +1127,128 @@ class TestIssueRegressions(Base):
             with self.subTest(command):
                 self.deny(command)
         # a value with a character a delimiter may stand for is not taken for a program, even without IFS on the line
-        self.deny("PW=playwright-cli.-s=a ; $PW eval 'cat ln/people.csv'")
+        # (bash cuts an unquoted value at the IFS of its environment: only `[A-Za-z0-9_=-]` pieces are resolved there. zsh does not split
+        # `$PW` at all: the value is the name of ONE program, and `eval` is its argument — the text after it is data, as for any program)
+        self.deny("PW=playwright-cli.-s=a ; $PW eval 'cat ln/people.csv'", dialects=("bash",))
+        self.allow("PW=playwright-cli.-s=a ; $PW eval 'cat ln/people.csv'", dialects=("zsh",))
+
+    def test_380_the_names_a_line_defines_are_resolved_before_it_is_judged(self):
+        """ONE rule (`shell.expand_line`): a variable assigned a static value, a function of a few simple commands — resolved at
+        their uses, then the line is judged as any line. `eval` after a resolved plain program is its argument (#34)."""
+        js = "'() => { return document.title; }'"
+        for command in (
+            f"cd /tmp ; PW=playwright-cli ; $PW -s=a eval {js} | sed -n 1,5p",
+            f"cd /tmp ; export A=1 B=/tmp ; pw () {{ playwright-cli -s=a $@ 2>&1 ; }} ; pw eval {js} | grep x",
+            f"cd /tmp ; pw () {{ playwright-cli -s=a $@ 2>&1 | tail -n 50 | head -c 4000 ; }} ; pw eval {js} | grep x",
+            f"pw () {{ playwright-cli -s=a \"$@\" 2>&1 ; }} ; pw eval {js} | grep x",
+            f"pw () {{ playwright-cli $1 $2 ; }} ; pw eval {js}",
+            f'PW="playwright-cli -s=a" ; $PW eval {js} | tail -3',
+            f'PW="playwright-cli -s=a" ; echo hi ; "$PW" eval {js}',
+        ):
+            with self.subTest(command):
+                self.allow(command)
+        for command in (  # (zsh: `$PW` is not split, a path is one word; `${=PW}` splits)
+            f'cd /tmp ; PW="playwright-cli -s=a" ; ${{=PW}} eval {js} | sed -n 1,5p',
+            f"PW=/opt/node/bin/playwright-cli ; $PW eval {js} 2>&1 | grep -i x",
+            f"D=/opt/node ; $D/bin/playwright-cli eval {js} | sed -n 1,5p",
+            f"D=/opt/node ; ${{D}}/bin/playwright-cli eval {js}",
+        ):
+            with self.subTest(command):
+                self.allow(command, dialects=("zsh",))
+        # bash cuts an unquoted value at the IFS of its environment: a value with `/` or `.` is not resolved there, a quoted one is
+        self.deny(f"PW=/opt/node/bin/playwright-cli ; $PW eval {js}", dialects=("bash",))
+        self.allow(f'PW=/opt/node/bin/playwright-cli ; "$PW" eval {js}', dialects=("bash",))
+
+    def test_380_what_is_resolved_is_judged_for_what_it_is(self):
+        sensitive = "../Sensitive-data/people.csv"
+        for command in (
+            "D=../Sensitive-data ; cat $D/people.csv",
+            'D=../Sensitive-data ; cat "$D"/people.csv',
+            'D=../Sensitive-data ; cat "${D}/people.csv"',
+            "D=ln ; cat $D/people.csv",
+            f"f () {{ cat $@ ; }} ; f {sensitive}",
+            "f () { cat $@ ; } ; f ln/people.csv",
+            'f () { cat "$1" ; } ; f ln/people.csv',
+            f"f () {{ bash -c \"$@\" ; }} ; f 'cat {sensitive}'",
+            f"f () {{ cat {sensitive} ; }} ; f",
+            f"PW=eval ; $PW 'cat {sensitive}'",
+            f"PW=eval ; $PW eval 'cat {sensitive}'",
+            f"X='sh -c' ; ${{=X}} 'cat {sensitive}'",
+            f"X='sh -c' ; $X 'cat {sensitive}'",
+            f"X=cat ; $X {sensitive}",
+            f"echo ${{=X}}x ; cat {sensitive}",
+        ):
+            with self.subTest(command):
+                self.deny(command)
+
+    def test_380_what_is_not_certain_is_not_resolved(self):
+        q = self.QUAL
+        pw = "pw () { playwright-cli $@ ; } ; "
+        for command in (
+            # IFS anywhere in the line: values are split by it
+            f"PW=playwright-cli ; export IFS=x ; $PW eval {q}",
+            f"PW=playwright-cli ; IFS=x read a ; $PW eval {q}",
+            # a variable or function (re)defined, conditionally or where the walk cannot be sure it runs once before the use
+            f"PW=playwright-cli ; declare PW=bash ; $PW eval {q}",
+            f"PW=playwright-cli ; typeset PW=bash ; $PW eval {q}",
+            f"PW=playwright-cli ; printf -v PW bash ; $PW eval {q}",
+            f"PW=(playwright-cli) ; $PW eval {q}",
+            f"PW=playwright-cli ; PW+=x ; $PW eval {q}",
+            f"PW=playwright-cli ; : ${{PW:=bash}} ; $PW eval {q}",
+            f"PW=playwright-cli ; export PW=$(echo bash) ; $PW eval {q}",
+            f"PW=playwright-cli ; for PW in bash; do :; done ; $PW eval {q}",
+            f"PW=playwright-cli ; (( PW = 1 )) ; $PW eval {q}",
+            f"PW=playwright-cli ; {{ PW=bash; }} ; $PW eval {q}",
+            f"PW=playwright-cli ; eval \"P\"\"W=bash\" ; $PW eval {q}",
+            f"PW=playwright-cli ; declare \"P\"\"W=bash\" ; $PW eval {q}",
+            f"PW=playwright-cli ; trap 'PW=bash' EXIT ; $PW eval {q}",
+            f"PW=playwright-cli ; source ./x.sh ; $PW eval {q}",
+            f"PW=playwright-cli ; read -r PW ; $PW eval {q}",
+            f"PW=playwright-cli ; $PW eval {q} ; PW=bash",
+            f"PW=playwright-cli ; setopt shwordsplit ; $PW eval {q}",
+            f"{pw}pw () {{ bash -c \"$@\" ; }} ; pw {q}",
+            f"{pw}unset -f pw ; pw eval {q}",
+            f"{pw}export -f pw ; pw eval {q}",
+            f"{pw}echo pw ; pw eval {q}",
+            f"{pw}alias pw=eval ; pw eval {q}",
+            f"{pw}eval \"pw () {{ eval $@ ; }}\" ; pw eval {q}",
+            f"{pw}functions[pw]='eval $@' ; pw eval {q}",
+            # the call is behind something that skips functions or runs its arguments: `pw` there is a program, not the function
+            f"{pw}env pw eval {q}",
+            f"{pw}sudo pw eval {q}",
+            f"{pw}exec pw eval {q}",
+            f"{pw}nohup pw eval {q}",
+            f"{pw}timeout 5 pw eval {q}",
+            f"{pw}xargs pw eval {q}",
+            # a function that calls itself, or another one that calls it back
+            f"f () {{ f $@ ; playwright-cli $@ ; }} ; f eval {q}",
+            f"f () {{ g $@ ; }} ; g () {{ f $@ ; }} ; f eval {q}",
+            # a body that is not simple commands, an argument nobody can read
+            f"pw () {{ if true; then playwright-cli $@; fi ; }} ; pw eval {q}",
+            f"pw () {{ local x=1 ; playwright-cli $@ ; }} ; pw eval {q}",
+            f"pw () {{ shift ; playwright-cli $@ ; }} ; pw eval {q}",
+            f"{pw}pw $(echo x) eval {q}",
+        ):
+            with self.subTest(command):
+                self.deny(command)
+        # not even partly resolved: the answer of the expansion itself
+        for command in (
+            f"PW=playwright-cli ; export IFS=x ; $PW eval {q}",
+            f"PW=playwright-cli ; PW=bash ; $PW eval {q}",
+            f"{pw}env pw eval {q}",
+            f"f () {{ f $@ ; }} ; f eval {q}",
+        ):
+            with self.subTest(command):
+                self.assertIsNone(shell.expand_line(command, "zsh"))
+        big = "f () { cat " + "$@ " * 40 + "; } ; f " + "a" * 40 + " ; f " + "b" * 40
+        self.assertIsNone(shell.expand_line(big, "zsh"))  # the expanded line would be more than 4 times the line
+
+    def test_380_the_expanded_line_keeps_what_the_line_says(self):
+        line = "cd /tmp ; pw () { playwright-cli -s=a $@ 2>&1 ; } ; pw eval 'x' | grep y"
+        out = shell.expand_line(line, "zsh")
+        self.assertEqual(out, "cd /tmp ; pw () { playwright-cli -s=a $@ 2>&1 ; } ; { playwright-cli -s=a eval x 2>&1 ; } | grep y")
+        self.assertEqual(shell.expand_line("PW='a b' ; ${=PW} x", "zsh"), "PW='a b' ; a b x")
+        self.assertIsNone(shell.expand_line("echo hi", "zsh"))
 
     def dane(self) -> None:
         """A configured sensitive directory whose name carries no marker (`Dane`), and a symlink to it."""

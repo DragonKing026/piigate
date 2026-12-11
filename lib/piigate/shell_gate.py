@@ -642,6 +642,8 @@ class AstGate(gate.Gate):
             return super().bash(command, files)
         try:
             try:
+                # the names the line defines (variables, functions) are resolved first: the line is judged as the shell will read it
+                command = shell.expand_line(command, self.dialect) or command
                 self._current = self._store(command)
             except shell.ParseError as e:
                 self.parse_error = str(e)
@@ -1335,14 +1337,6 @@ class AstGate(gate.Gate):
             evals = [t for t in tokens if Path(str(t)).name == "eval"]
             if evals and len(evals) == sum(c.eval_as_argument for c in cur.calls):
                 tokens = [t for t in tokens if Path(str(t)).name != "eval"]
-            # `PW="playwright-cli -s=a" ; $PW eval "js"`: the command word `$PW` is the plain program the tree resolved it to
-            # (one assignment of the line, see `_Walker.indirect_plain_program`) — read as that, not as an unknown command that
-            # may be a shell. Only when every `$PW` token of the line is such a command word.
-            heads = [c.var_head for c in cur.calls if c.var_head]
-            for name in {h[0] for h in heads}:
-                forms = (f"${name}", f"${{{name}}}")
-                if sum(t in forms for t in tokens) == sum(h[0] == name for h in heads):
-                    tokens = [x for t in tokens for x in (dict(heads)[name].split(" ") if t in forms else [t])]
         return super()._runs_text(tokens)
 
     def _stage_dirs(self, command: str, tokens: list[str]) -> list[list[str]]:
