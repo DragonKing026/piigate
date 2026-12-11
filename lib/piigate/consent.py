@@ -65,14 +65,96 @@ def is_opaque(reason: str) -> bool:
     return label in OPAQUE or label not in shadow.REASON_LABELS
 
 
+# The only Bash command form consent is offered for: the inner command in a subshell, stderr joined to stdout, and the
+# exit code printed by an `echo` that itself succeeds. A failing command would otherwise end in PostToolUseFailure,
+# whose error text (the raw output) reaches Claude and cannot be replaced by a hook. The newline after `(` keeps `((`
+# arithmetic out.
+WRAP_PREFIX = "(\n"
+WRAP_SUFFIX = '\n) 2>&1; echo "[exit $?]"'
+_WRAP_TAIL = " 2>&1; "  # between the subshell's `)` and the echo
+
+
+def wrap(command: str) -> str:
+    return WRAP_PREFIX + command + WRAP_SUFFIX
+
+
+def _offset(node: dict, key: str) -> int | None:
+    pos = node.get(key)
+    return pos.get("Offset", 0) if isinstance(pos, dict) else None
+
+
+def _wrapper_tree(tree: dict, command: str) -> bool:
+    """The shfmt tree is exactly: one subshell whose `(` is the first byte and whose `)` is the one of WRAP_SUFFIX, with
+    the single redirection `2>&1`, then `echo` spanning exactly the rest of WRAP_SUFFIX. Unknown fields fail."""
+    stmts = tree.get("Stmts")
+    if not (isinstance(stmts, list) and len(stmts) == 2 and set(tree) <= {"Type", "Stmts", "Pos", "End"}):
+        return False
+    first, second = stmts
+    if set(first) - {"Pos", "End", "Position", "Semicolon", "Cmd", "Redirs"} or set(second) - {"Pos", "End", "Position", "Cmd"}:
+        return False  # Negated, Background, Coprocess, Disown, assignments…
+    close = len((command[: -len(WRAP_SUFFIX)] + "\n").encode("utf-8", "surrogateescape"))  # byte offset of the `)`
+    sub = first.get("Cmd") or {}
+    if sub.get("Type") != "Subshell" or _offset(sub, "Lparen") != 0 or _offset(sub, "Rparen") != close:
+        return False
+    redirs = first.get("Redirs")
+    if not (isinstance(redirs, list) and len(redirs) == 1):
+        return False
+    r = redirs[0]
+    parts = (r.get("Word") or {}).get("Parts") or []
+    if not (
+        r.get("Op") == ">&"
+        and (r.get("N") or {}).get("Value") == "2"
+        and len(parts) == 1
+        and parts[0].get("Type") == "Lit"
+        and parts[0].get("Value") == "1"
+        and set(r) <= {"Pos", "End", "OpPos", "Op", "N", "Word"}
+    ):
+        return False
+    echo = second.get("Cmd") or {}
+    args = echo.get("Args") or []
+    head = (args[0].get("Parts") or []) if args else []
+    return (
+        echo.get("Type") == "CallExpr"
+        and set(echo) <= {"Type", "Pos", "End", "Args"}
+        and len(args) == 2
+        and len(head) == 1
+        and head[0].get("Type") == "Lit"
+        and head[0].get("Value") == "echo"
+        and _offset(second, "Pos") == close + 1 + len(_WRAP_TAIL)
+        and _offset(second, "End") == len(command.encode("utf-8", "surrogateescape"))
+    )
+
+
+def is_wrapped(command) -> bool:
+    """`command` is exactly `wrap(inner)` with a non-blank inner, and the shell parser (in every grammar the gate
+    judges it in) proves the inner cannot leave the subshell. Anything unproven — a parse error, no shfmt — is not."""
+    if not (
+        isinstance(command, str)
+        and command.startswith(WRAP_PREFIX)
+        and command.endswith(WRAP_SUFFIX)
+        and command[len(WRAP_PREFIX) : -len(WRAP_SUFFIX)].strip()
+    ):
+        return False
+    try:
+        from . import shell, shell_gate
+
+        return all(_wrapper_tree(shell.ast(command, d), command) for d in shell_gate.AstGate.dialects_for_shell())
+    except Exception:  # noqa: BLE001 — fail closed: not the wrapper
+        return False
+
+
 def offerable(tool: str, tool_input: dict) -> bool:
     """Whether the shape of this call may be offered for consent at all (the label decides the rest, `is_hard`). Bash:
     only a plain foreground command — any other input key (`run_in_background`, `dangerouslyDisableSandbox`…) keeps
     the plain denial: a background call returns its output later, through BashOutput or the task output file, which
-    the filter never sees. Further checks on the command itself belong here."""
+    the filter never sees — and only in the wrapper form (`is_wrapped`)."""
     if tool == "Bash":
-        return isinstance(tool_input.get("command"), str) and set(tool_input) <= BASH_KEYS
+        return bash_keys_ok(tool_input) and is_wrapped(tool_input["command"])
     return True
+
+
+def bash_keys_ok(tool_input: dict) -> bool:
+    return isinstance(tool_input.get("command"), str) and set(tool_input) <= BASH_KEYS
 
 
 def command_key(session_id: str, tool: str, tool_input: dict, cwd: str) -> str:

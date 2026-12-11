@@ -218,6 +218,23 @@ def _snippet(tool: str, tool_input: dict) -> str:
     return ""
 
 
+WRAP_HINT = (
+    "Consent: piigate asks about a Bash command only in a form whose errors and exit code are part of the filtered "
+    "output — to ask the human, re-issue the command exactly as:\n"
+)
+
+
+def _wrap_hint(text: str, command: str) -> str:
+    """The denial text, and the wrapped command to retry with — only when that form is the wrapper and fits the
+    password window's limits (otherwise the denial alone)."""
+    from piigate import consent
+
+    wrapped = consent.wrap(command)
+    if not (consent.is_wrapped(wrapped) and _plainly_shown(_shown("Bash", {"command": wrapped}))):
+        return text
+    return f"{text} {WRAP_HINT}{wrapped}"
+
+
 def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
     """A denial with an ordinary label becomes a question to the human (permission dialog, or a password window where
     there is no permission dialog); everything else — hard labels, no label, no session, consent off, an unknown mode,
@@ -233,7 +250,7 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
         if (
             not consent.enabled(cfg)
             or not consent_tool(cfg, tool)
-            or not consent.offerable(tool, tool_input)
+            or (tool == "Bash" and not consent.bash_keys_ok(tool_input))
             or consent.is_hard(reason)
             or not isinstance(session_id, str)
             or not session_id
@@ -241,6 +258,10 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
         ):
             _log(denial)
             return _deny(reason)
+        if not consent.offerable(tool, tool_input):
+            # Bash outside the wrapper: the plain denial, plus the exact form that can be asked about (when it is one)
+            _log({"hook": "gate", "tool": tool, "decision": "consent-not-wrapped", "label": label})
+            return _deny(_wrap_hint(_plain(str(reason), 4000), tool_input["command"]))
         key = _consent_key(data, session_id, tool)
         store = consent.Store(session_id)
         if store.is_granted(key):
