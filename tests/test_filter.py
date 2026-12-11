@@ -2790,6 +2790,37 @@ class TestPhiPlacesOnly(unittest.TestCase):
         shutil.copy(self.sql, file)
         self.assertIsNotNone(self.gate(outside).decision("Read", {"file_path": str(file)}))
 
+    def test_glob_in_exempt_nested_repo_of_phi_project_not_hidden(self):
+        """#50: a nested repo listed in `sources.exempt_directories` of a PHI project does not hide a glob's output;
+        the same glob elsewhere in the project does; the sensors still mask personal data in that output."""
+        (self.repo / ".claude").mkdir()
+        (self.repo / ".claude" / "piigate.json").write_text("{}", encoding="utf-8")
+        nested = self.repo / "vendor" / "lib"
+        other = self.repo / "other"
+        for d in (nested, other):
+            d.mkdir(parents=True)
+            (d / "a.md").write_text("x\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        k = config.load(str(self.repo))
+        k["sources"]["non_public"] = []
+        k["sources"]["public_repo_min_age_h"] = 0
+        k["sources"]["exempt_directories"] = [str(nested)]
+        b = gate.Gate(k, str(self.repo))
+        self.assertFalse(b.touches_extension(f"grep -n x {nested}/*.md"))
+        self.assertTrue(b.touches_extension(f"grep -n x {other}/*.md"))
+        p = dt.PATIENTS[0]
+        result = hook(
+            "filter",
+            {
+                "hook_event_name": "PostToolUse",
+                "cwd": str(self.repo),
+                "tool_name": "Bash",
+                "tool_input": {"command": f"grep -n x {nested}/*.md"},
+                "tool_response": {"stdout": f"a.md:1: PESEL {p['pesel']}", "stderr": ""},
+            },
+        )
+        self.assertNotIn(p["pesel"], json.dumps(result, ensure_ascii=False))
+
     def test_listing_names(self):
         b = self.gate()
         data = os.environ["PIIGATE_DATA_DIR"]  # the filter's protected directory (map) lies under TMP

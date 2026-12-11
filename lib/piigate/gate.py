@@ -684,10 +684,14 @@ class Gate:
 
     def is_public_tree(self, s: str) -> bool:
         """Like `is_public`, and for a directory (search root, glob) also: there is no PHI project under it (a nested
-        repo or a subdirectory with `.claude/piigate.json`, an approved snapshot of project filters)."""
+        repo or a subdirectory with `.claude/piigate.json`, an approved snapshot of project filters). A path inside
+        `sources.exempt_directories` (a human's decision, #50) is public — unless it also lies in a sensitive or
+        protected directory."""
+        p = _path(s, self.cwd)
+        if _inside(p, self.exempt) and not _inside(p, self.sensitive + self.protected):
+            return True
         if not self.is_public(s):
             return False
-        p = _path(s, self.cwd)
         return not os.path.isdir(p) or not self._phi_project_under(p)
 
     def _phi_project_under(self, p: str) -> bool:
