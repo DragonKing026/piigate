@@ -1639,20 +1639,75 @@ class AstGate(gate.Gate):
 
     # shells that have no glob qualifiers and no `${(e)…}` flags: text they run cannot hold the zsh syntax that runs code (#34)
     NON_ZSH_SHELLS = frozenset({"sh", "bash", "dash", "ash", "ksh"})
-    # a word that may name another interpreter inside the quoted text (`sh -c 'zsh -c …'`, `eval`, a variable as the command)
-    MAYBE_ZSH_TEXT = re.compile(r"\b(?:zsh|eval|source|fish)\b|[$`][^\s]*\s+-[a-z]*c\b")
+    # programs that get their text as data (never run it) besides shell.DATA_ONLY: database clients and `piigate`
+    DATA_PROGRAMS = frozenset({"psql", "pg_dump", "pg_dumpall", "pg_restore", "mysql", "mysqldump", "mariadb", "piigate"})
+    _BARE_NAME = re.compile(r"(?:/bin/|/usr/bin/|/usr/local/bin/)?([A-Za-z0-9_+-]+)")
+    _EXEC_OPTIONS = frozenset({"-i", "-t", "-T", "-it", "-ti", "--interactive", "--tty", "--no-TTY", "-d", "--detach"})
+    _EXEC_VALUE_OPTIONS = frozenset({"-u", "--user", "-w", "--workdir", "-e", "--env"})
+
+    @classmethod
+    def _literal_name(cls, w: shell.Word) -> str | None:
+        """The name of a command word written out literally: no quotes, glob, brace, variable, only a bare name or a path in
+        /bin, /usr/bin, /usr/local/bin (`./sh`, `/tmp/x/sh`, `zs?`, `zs{h,}`, `z""sh` are not)."""
+        if not w.static or w.quoting != "none" or w.kinds:
+            return None
+        m = cls._BARE_NAME.fullmatch(w.text)
+        if m is None and w.text in shell.DATA_ONLY:  # `[`, `:`, `((`
+            return w.text
+        return m.group(1) if m else None
+
+    def _known_call(self, c: shell.Call) -> bool:
+        """Is this command one that is KNOWN not to run its text as zsh code: a non-zsh shell, a data-only program
+        (`shell.DATA_ONLY`, a database client, `piigate`), or `docker [compose] exec [options] container PROGRAM …` of such a
+        program? The command word must be written literally and stand first (no `sudo`, `env`, `exec -a`, `ssh`, `xterm -e`…)."""
+        if c.opaque_code or c.loop_var or c.declared:
+            return False
+        if not c.argv:
+            return bool(c.assigns)
+        name = self._literal_name(c.argv[0])
+        if name is None:
+            return False
+        if name == "docker":
+            words = c.argv[1:]
+            if words and words[0].static and words[0].text == "compose":
+                words = words[1:]
+            if not words or not words[0].static or words[0].text != "exec":
+                return False
+            i = 1
+            while i < len(words) and words[i].static and words[i].text.startswith("-"):
+                t = words[i].text
+                if t in self._EXEC_OPTIONS:
+                    i += 1
+                elif t in self._EXEC_VALUE_OPTIONS and i + 1 < len(words) and words[i + 1].static:
+                    i += 2
+                elif re.fullmatch(r"--(?:user|workdir|env)=.*", t):
+                    i += 1
+                else:
+                    return False
+            if i + 1 >= len(words) or not words[i].static:
+                return False  # the container, then the program
+            name = self._literal_name(words[i + 1])
+            if name is None:
+                return False
+        return name in self.NON_ZSH_SHELLS or name in self.DATA_PROGRAMS or name in shell.DATA_ONLY
 
     def _zsh_syntax(self, command: str) -> str | None:
-        """The zsh qualifier / flag check of the raw line: text given to a shell by its static name `sh` / `bash` / `dash` /
-        `ash` / `ksh` (`docker exec c sh -c '…'`, `sh <<EOF`) is not zsh code, so its quotes and heredoc bodies are data for
-        that check (every other check still reads them — the tree parses the script in its own dialect). Fail closed: zsh
-        itself, `eval`, `source`, `.`, a shell named by a variable, a launcher that runs text (`watch`, `su`…), and any such
-        word inside the quoted text keep the check on the whole raw line (#34)."""
-        tokens = gate.Gate._tokens(self._without_text_bodies(self._raw))
-        if tokens is not None and not self.MAYBE_ZSH_TEXT.search(self._raw):
-            kept = [t for t in tokens if Path(str(t)).name not in self.NON_ZSH_SHELLS]
-            if len(kept) < len(tokens) and not self._runs_text(kept):
-                return self._zsh_code(self._heredoc_text(command)[0]) or self._zsh_code(self._without_text_bodies(command), flags=False)
+        """The zsh qualifier / flag check of the raw line. Text that only a non-zsh shell (`sh`, `bash`, `dash`, `ash`, `ksh`)
+        or a program that takes it as data (`psql`, `echo`, `cat`…) gets — `docker exec c sh -c '…'`, `sh <<EOF`,
+        `psql <<SQL` — is not zsh code: its quotes and heredoc bodies are data for that check (the tree still parses the
+        scripts in its own dialect and every other check reads them). A closed list, fail closed: EVERY command of the line
+        (each one of the tree, also the ones of a `-c` script or a substitution) must be written literally and be known
+        (`_known_call`); a function, an alias, `eval`, `source`, `zsh` (also `zs?`, `/tmp/zsh`), `sudo`, `ssh`, `xterm -e`,
+        `exec -a`… anywhere keeps the check on the whole raw line (#34)."""
+        p = self._lookup(command)
+        if (
+            p is not None
+            and p.calls
+            and not p.functions
+            and not shell.may_define_code(p.calls)
+            and all(self._known_call(c) for c in p.calls)
+        ):
+            return self._zsh_code(self._heredoc_text(command)[0]) or self._zsh_code(self._without_text_bodies(command), flags=False)
         return super()._zsh_syntax(command)
 
     def _runs_text(self, tokens: list[str] | None) -> bool:

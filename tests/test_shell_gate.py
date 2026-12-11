@@ -1047,6 +1047,35 @@ class TestIssueRegressions(Base):
             with self.subTest(command):
                 self.deny(command, ("zsh",) if command.startswith("eval") else ("bash", "zsh"))
 
+    def test_34_the_exception_is_a_closed_list_of_literal_known_commands(self):
+        """Every command of the line must be written literally and be known (a non-zsh shell, a data-only program, a database
+        client, `docker exec` of one): any other — a glob or brace name, `exec -a`, `sudo -s`, `fc`, `ssh`, `xterm -e`,
+        `systemd-run`, `at` — keeps the qualifier check on the whole raw line, even next to an `sh` (review of 5cbcd2b)."""
+        q = "'cat *(e:\"a=Sens;REPLY=../$a$b/p\":)'"
+        for command in (
+            f"echo sh; /usr/bin/zs? -c {q}",
+            f"echo sh; /usr/bin/[z]sh -c {q}",
+            f"echo sh; /usr/bin/z* -c {q}",
+            f"echo sh; /usr/bin/zs{{h,}} -c {q}",
+            f"sh -c true; exec -a sh /bin/z* -c {q}",
+            f"sh -c true; rzsh -c {q}",
+            f"sh -c true; zsh5 -c {q}",
+            f"sh -c true; sudo -s {q}",
+            f"sh -c true; fc -e - {q}",
+            f"sh -c true; ssh localhost {q}",
+            f"sh -c true; xterm -e {q}",
+            f"sh -c true; systemd-run --user -P {q}",
+            f"sh -c true; at now <<<{q}",
+            f"sh -c true; /tmp/x/sh -c {q}",
+            f"sh -c true; ./sh -c {q}",
+        ):
+            with self.subTest(command):
+                self.deny(command)
+
+    def test_34_a_word_that_only_looks_like_a_qualifier_in_sql_for_a_known_program_is_allowed(self):
+        self.allow("docker exec -i c sh -c 'psql -At' <<'SQL'\nSELECT source, string_agg(a, ',' ORDER BY b) FROM t WHERE source='x' GROUP BY source;\nSQL")
+        self.allow("docker exec -i c sh -c 'psql -At' <<'SQL'\nSELECT eval, string_agg(a, ',' ORDER BY b) FROM t;\nSQL")
+
     # -- task 380: the same program reached through a function or a variable of the line
     JS_GLOB = "\"document.querySelectorAll('a').length\""
     JS_ARROW = "'() => { return document.querySelectorAll(\"a\").length; }'"
