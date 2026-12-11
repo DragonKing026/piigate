@@ -290,6 +290,15 @@ class Store:
             state["pending"] = {i: v for i, v in state["pending"].items() if now - v[1] <= PENDING_TTL_S}
             state["pending"][tool_use_id] = [key, now]
 
+    def pending_mismatch(self, key: str, tool_use_id) -> bool:
+        """True when the call `tool_use_id` is pending (not expired) for another key than `key`: the id the human was asked
+        about comes back with other input, directory, tool or session. Nothing is promoted or removed."""
+        if not (isinstance(tool_use_id, str) and tool_use_id):
+            return False
+        with self._locked() as state:
+            entry = state["pending"].get(tool_use_id)
+            return entry is not None and entry[0] != key and time.time() - entry[1] <= PENDING_TTL_S
+
     def promote_pending(self, key: str, tool_use_id) -> bool:
         """The call `tool_use_id` was pending for this very key (and not expired) → granted; True when it was. Another
         call with the same input (another id), or the same id with another input, promotes nothing."""

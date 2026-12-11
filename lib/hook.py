@@ -535,6 +535,20 @@ def _consented(cfg: dict, data: dict, tool: str) -> bool:
         return False
 
 
+def _consent_mismatch(cfg: dict, data: dict, tool: str) -> bool:
+    """True when this call's `tool_use_id` is pending for another key (what the human was asked about is not what
+    came back): the output is hidden, neither promoted nor handled as an ordinary call. A Store error counts as no."""
+    session_id = data.get("session_id")
+    if not isinstance(session_id, str) or not session_id or not consent_tool(cfg, tool):
+        return False
+    try:
+        from piigate import consent
+
+        return consent.Store(session_id).pending_mismatch(_consent_key(data, session_id, tool), data.get("tool_use_id"))
+    except Exception:  # noqa: BLE001 — as `_consented`
+        return False
+
+
 def _consented_output(tool: str, resp, cfg: dict) -> dict:
     """The result of a consented call: every string leaf passes the full pseudonym filter, the sensors and the
     encoded-run guard. An unknown shape or any failure (the engine down included) hides the output — never a raw one."""
@@ -625,6 +639,11 @@ def output_filter(data: dict):
             )
 
     # mail (e.g. Thunderbird MCP): every text block through the full text filter
+    if not mail and _consent_mismatch(cfg, data, tool):
+        _log({"hook": "filter", "tool": tool, "decision": "consent-mismatch", "hidden": True})
+        return _replacement(
+            error_result(tool, resp, ERROR_MESSAGE.format(error="output hidden — the call differs from the one you were asked about"))
+        )
     if not mail and _consented(cfg, data, tool):
         # a call the gate would deny went through on human consent: its output is never withheld, never raw — every
         # text field passes the full pseudonym filter (after the project-file check above: an invalid file wins)
