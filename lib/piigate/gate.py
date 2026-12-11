@@ -1405,23 +1405,27 @@ class Gate:
             return f"the file contains personal data (filter rules: {w.description})"
         return f"the file's content cannot be checked, so it may hold personal data: {w.description}"
 
-    def _path_reason(self, kind: str, s: str, tool: str) -> str:
+    def _path_reason(self, kind: str, s: str, tool: str) -> Reason:
         if kind == "protected":
-            return (
+            return Reason(
+                (
                 f"piigate: {s} is a filter file (pseudonym map, key or configuration) or a directory containing one — "
                 "off-limits to the model. Only a human changes the configuration; reversing pseudonyms: a human, "
                 "`piigate reverse` in their own terminal."
+                ),
+                "filter-files",
             )
         what = (
             "a sensitive data directory (or a directory containing one)"
             if kind == "sensitive"
             else self.describe_verdict(s)
         )
+        label = "sensitive-dir" if kind == "sensitive" else "data-file"
         if kind == "extension":  # a false positive: only a human exempts a single file (the model cannot edit the config)
             what += f"; if it is a false positive, a human can add the path {_path(s, self.cwd)} to `sources.exempt_directories`"
         if tool in ("Edit", "Write", "NotebookEdit"):
-            return f"piigate: {tool} on {s} denied — {what} (the edit result shows the file content). {HINT}"
-        return f"piigate: direct read of {s} denied — {what}. {HINT}"
+            return Reason(f"piigate: {tool} on {s} denied — {what} (the edit result shows the file content). {HINT}", label)
+        return Reason(f"piigate: direct read of {s} denied — {what}. {HINT}", label)
 
     # --- decision -------------------------------------------------------------------------------
 
@@ -1444,16 +1448,17 @@ class Gate:
                     return self._path_reason("protected", s, tool)
                 patterns = " ".join(str(tool_input.get(k) or "") for k in ("pattern", "glob", "type")).casefold()
                 if any(z.casefold() in patterns for z in self.protected_markers):
-                    return f"piigate: {tool} reaches into the filter's files (pattern). {HINT}"
+                    return Reason(f"piigate: {tool} reaches into the filter's files (pattern). {HINT}", "filter-files")
                 return None
             kind = self.path_kind(s, ancestor=True, searching=not tool_input.get("glob"))
             if kind in ("protected", "sensitive", "extension"):
                 return self._path_reason(kind, s, tool)
             patterns = " ".join(str(tool_input.get(k) or "") for k in ("glob", "type")).casefold()
             if any(z.casefold() in patterns for z in self.markers + self.protected_markers):
-                return f"piigate: {tool} reaches into a sensitive directory (pattern). {HINT}"
+                label = "filter-files" if any(z.casefold() in patterns for z in self.protected_markers) else "sensitive-dir"
+                return Reason(f"piigate: {tool} reaches into a sensitive directory (pattern). {HINT}", label)
             if any(e.lstrip(".") in patterns for e in self.extensions) and (reason := self._grep_by_files(s, tool_input)):
-                return f"piigate: Grep over {patterns.strip()} files denied — {reason}. {HINT}"
+                return Reason(f"piigate: Grep over {patterns.strip()} files denied — {reason}. {HINT}", "data-file")
             return None
         if tool == "Bash":
             return self.bash(tool_input.get("command") or "")

@@ -26,6 +26,17 @@ HARD = frozenset(
         "internal-error", "other",
     }
 )
+# Denials where the gate could not read what the command does: it may reach the pseudonym map or other protected files.
+# They still ask (the user's decision), but with a warning. A label unknown to `shadow.REASON_LABELS` counts as opaque too.
+OPAQUE = frozenset(
+    {
+        "zsh-syntax", "nul-byte", "quotes-unparsed", "built-script", "unexpanded-braces", "defined-code", "cannot-parse",
+        "code-the-tree-cannot-read", "autoload-fpath", "zsh-code", "expansion-runs-code", "dot-glob-shopt", "coproc",
+        "print-prompt", "substituted-operand", "text-to-shell", "stdin-interpreter", "xargs-program", "env-assign",
+        "receiver-env", "wrapper", "unknown-location", "unknown-receiver", "function", "rebound-names", "filter-options",
+        "pager-command", "filter-program", "unfiltered-opaque", "names-passed-on",
+    }
+)
 ASK_MODES = {"default", "acceptEdits", "plan", None}  # the human can be asked in the permission dialog
 PASSWORD_MODES = {"auto", "bypassPermissions"}  # no permission dialog: ask for the password in a window
 PENDING_TTL_S = 15 * 60
@@ -40,6 +51,14 @@ def is_hard(reason: str) -> bool:
     """True when the denial has no label or its label is in `HARD`. Read the label before any `str` operation (it is lost)."""
     label = getattr(reason, "label", None)
     return label is None or label in HARD
+
+
+def is_opaque(reason: str) -> bool:
+    """True when the gate could not read what the command does (labels in `OPAQUE`, or any label the shadow does not know)."""
+    from . import shadow  # lazily: it is only needed when asking
+
+    label = getattr(reason, "label", None)
+    return label in OPAQUE or label not in shadow.REASON_LABELS
 
 
 def command_key(session_id: str, tool: str, tool_input: dict) -> str:
@@ -58,13 +77,19 @@ def have_display() -> bool:
 
 
 def confirm_password(
-    description: str, timeout_s: float = DIALOG_TIMEOUT_S, *, sudo: str | None = None, need_display: bool = True
+    description: str,
+    timeout_s: float = DIALOG_TIMEOUT_S,
+    *,
+    sudo: str | None = None,
+    need_display: bool = True,
+    shown: str | None = None,
 ) -> str:
-    """Human consent by the user's password: `sudo -k -A true` (changes nothing) with the rootwhy dialog as the askpass
-    program. The agent does not know the password. Consent is decided by sudo's exit code, not by the exit code of the
-    rootwhy found in PATH: a substituted program can at most supply a wrong password. The environment is stripped of
-    inherited ROOTWHY_*/JAKO_ROOT_*/SUDO_* variables. Returns "granted", "refused", "cancelled" or "unavailable" (no
-    rootwhy, no screen when `need_display`, time limit, failure to run)."""
+    """Human consent by the user's password: `sudo -k -A true [shown]` (changes nothing) with the rootwhy dialog as the
+    askpass program. The agent does not know the password. `shown` is passed as the argument of `true`: rootwhy displays
+    the exact argv sudo runs, so the human sees the whole command, not text the agent claims. Consent is decided by sudo's
+    exit code, not by the exit code of the rootwhy found in PATH: a substituted program can at most supply a wrong
+    password. The environment is stripped of inherited ROOTWHY_*/JAKO_ROOT_*/SUDO_* variables. Returns "granted",
+    "refused", "cancelled" or "unavailable" (no rootwhy, no screen when `need_display`, time limit, failure to run)."""
     if need_display and not have_display():
         return "unavailable"
     rootwhy = shutil.which("rootwhy")
@@ -84,12 +109,17 @@ def confirm_password(
         ROOTWHY_MODE="askpass",
         ROOTWHY_STATE=state,
         ROOTWHY_REASON=description,
-        ROOTWHY_EXPLAIN=json.dumps({"/usr/bin/true": "password check only — changes nothing"}),
+        ROOTWHY_EXPLAIN=json.dumps(
+            {
+                "/usr/bin/true": "does nothing — only checks your password; its argument is the exact command piigate "
+                "asks you to allow"
+            }
+        ),
     )
     try:
         try:
             code = subprocess.run(
-                [sudo or SUDO, "-k", "-A", "--", "/usr/bin/true"],
+                [sudo or SUDO, "-k", "-A", "--", "/usr/bin/true", *([shown] if shown is not None else [])],
                 env=env,
                 stdin=subprocess.DEVNULL,
                 timeout=timeout_s,

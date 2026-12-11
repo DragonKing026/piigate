@@ -108,15 +108,35 @@ def gate(data: dict) -> dict | None:
 
 
 ASK_NOTE = (
-    " [piigate] If you allow this, the output still goes through the piigate filter (personal data become pseudonyms)."
+    " [piigate] If you allow this, only what comes back to Claude is filtered into pseudonyms; whatever the command "
+    "sends elsewhere (network, other files) is not."
 )
+OPAQUE_WARNING = (
+    "WARNING: piigate cannot tell what this code reads — it may reach the pseudonym map or other protected files; "
+    "allow only if you understand the whole command. "
+)
+OPAQUE_SHORT = "WARNING: piigate cannot tell what this code reads (maybe the pseudonym map); allow only if you understand it all. "
+DIALOG_NOTE = "Only what returns to Claude is filtered; what the command sends elsewhere is not. The command is shown below."
 SNIPPET_MAX = 150
+SHOWN_MAX = 4000
 
 
 def _plain(text: str, limit: int) -> str:
     """Text for a human prompt: whitespace runs become one space, NUL and other control characters are dropped."""
     text = "".join(" " if c.isspace() else c for c in text if c.isprintable() or c.isspace())
     return " ".join(text.split())[:limit]
+
+
+def _shown(tool: str, tool_input: dict) -> str:
+    """The whole command / path for the password window (not truncated): control characters other than newline and tab are dropped."""
+    if isinstance(tool_input.get("command"), str) and tool_input["command"]:
+        text = tool_input["command"]
+    elif path := next((tool_input[k] for k in ("file_path", "notebook_path", "path") if isinstance(tool_input.get(k), str) and tool_input[k]), ""):
+        extra = " ".join(str(tool_input[k]) for k in ("pattern", "glob") if isinstance(tool_input.get(k), str) and tool_input[k])
+        text = f"{path} {extra}".strip()
+    else:
+        text = " ".join(str(tool_input[k]) for k in ("pattern", "glob") if isinstance(tool_input.get(k), str)) or tool
+    return "".join(c for c in text if c in "\n\t" or c.isprintable())
 
 
 def _snippet(tool: str, tool_input: dict) -> str:
@@ -155,6 +175,7 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
             return None
         snippet = _snippet(tool, tool_input)
         text = _plain(str(reason), 4000)
+        warning = OPAQUE_WARNING if consent.is_opaque(reason) else ""
         if mode in consent.ASK_MODES:
             store.add_pending(key)
             _log({"hook": "gate", "tool": tool, "decision": "consent-asked", "label": label})
@@ -162,11 +183,16 @@ def _consent_or_deny(cfg: dict, data: dict, tool: str, reason) -> dict:
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "ask",
-                    "permissionDecisionReason": f"{text}{ASK_NOTE} {tool}: {snippet}"[:4000],
+                    "permissionDecisionReason": f"{warning}{text}{ASK_NOTE} {tool}: {snippet}"[:4000],
                 }
             }
-        description = f"piigate [{label}]: allow {tool} on protected data? {snippet} — output will be filtered."
-        result = consent.confirm_password(description[: consent.REASON_MAX])
+        shown = _shown(tool, tool_input)
+        if len(shown) > SHOWN_MAX:
+            _log({"hook": "gate", "tool": tool, "decision": "consent-too-long", "label": label})
+            return _deny(f"{text} Consent: the command is too long to show in the consent window — split it.")
+        opaque = OPAQUE_SHORT if warning else ""
+        description = f"{opaque}piigate asks to allow this {tool}. {DIALOG_NOTE}"
+        result = consent.confirm_password(description[: consent.REASON_MAX], shown=shown)
         if result == "granted":
             store.grant(key)
             _log({"hook": "gate", "tool": tool, "decision": "consent-granted", "label": label})

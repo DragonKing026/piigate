@@ -239,6 +239,20 @@ class PasswordDialogTests(unittest.TestCase):
         self.assertEqual(len(seen["reason"]), 290)
         self.assertTrue(seen["reason"].endswith("…"))
 
+    def test_shown_is_the_argument_of_true(self):
+        seen = {}
+
+        def run(cmd, env=None, **kw):
+            seen.update(cmd=cmd, env=env)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        result, _ = self.run_dialog(run, shown="cat a; cat b")
+        self.assertEqual(result, "granted")
+        self.assertEqual(seen["cmd"], ["/usr/bin/sudo", "-k", "-A", "--", "/usr/bin/true", "cat a; cat b"])
+        self.assertIn("exact command", seen["env"]["ROOTWHY_EXPLAIN"])
+        result, _ = self.run_dialog(run)
+        self.assertEqual(seen["cmd"], ["/usr/bin/sudo", "-k", "-A", "--", "/usr/bin/true"])
+
     def test_need_display_false_skips_display_check(self):
         with unittest.mock.patch.dict(os.environ):
             os.environ.pop("DISPLAY", None)
@@ -375,10 +389,95 @@ class GateConsentTests(unittest.TestCase):
             self.assertIsNone(hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-b")))
             self.assertEqual(dialog.call_count, 2)
 
-    def test_file_tools_without_label_stay_denied(self):
-        # the gate gives no label to a denial of Read/Grep/Glob/Edit/Write (gate.py, not this task) → counts as hard
-        out = hook_module.gate(self.data(tool="Read", tool_input={"file_path": str(self.root / "sens" / "people.csv")}))
+    def test_file_tools_ask_and_dialog(self):
+        path = str(self.root / "sens" / "people.csv")
+        for tool, tool_input in (
+            ("Read", {"file_path": path}),
+            ("Edit", {"file_path": path, "old_string": "a", "new_string": "b"}),
+        ):
+            with self.subTest(tool=tool):
+                with _line() as dialog:
+                    out = hook_module.gate(self.data(tool=tool, tool_input=tool_input, session=f"s-ft-{tool}"))
+                    self.assertEqual(self.decision(out), "ask")
+                    dialog.assert_not_called()
+                with _line(return_value="granted") as dialog:
+                    out = hook_module.gate(self.data(tool=tool, tool_input=tool_input, mode="auto", session=f"s-ft2-{tool}"))
+                    self.assertIsNone(out)
+                    dialog.assert_called_once()
+
+    def test_filter_files_stay_hard_for_file_tools(self):
+        data_dir = str(config.data_dir())
+        cases = [
+            ("Read", {"file_path": f"{data_dir}/map.sqlite"}),
+            ("Read", {"file_path": data_dir}),
+            ("Grep", {"pattern": "x", "path": data_dir}),
+            ("Glob", {"pattern": "**/piigate/map.sqlite"}),
+            ("Grep", {"pattern": "x", "glob": "**/piigate/map.sqlite"}),
+        ]
+        for tool, tool_input in cases:
+            for mode in ("default", "auto"):
+                with self.subTest(tool=tool, tool_input=tool_input, mode=mode), _line() as dialog:
+                    out = hook_module.gate(self.data(tool=tool, tool_input=tool_input, mode=mode, session="s-fh"))
+                    self.assertEqual(self.decision(out), "deny")
+                    dialog.assert_not_called()
+
+    def test_project_error_denial_stays_hard(self):
+        (self.root / "work" / ".claude" / "piigate.json").write_text(json.dumps({"consent": "yes"}), encoding="utf-8")
+        gate_obj = gate.Gate(config.load(str(self.root / "work")), str(self.root / "work"))
+        reason = gate_obj.decision("Read", {"file_path": str(self.root / "work" / "x.txt")})
+        self.assertIsNotNone(reason)
+        self.assertTrue(consent.is_hard(reason))
+
+    def test_every_reason_label_is_classified(self):
+        readable = {
+            "sensitive-dir", "unfiltered-tool", "unfiltered-option", "data-file", "written-data-file", "too-many-files",
+            "ssh-query", "cd-too-many", "seeding-file", "too-many-values", "checksum-check", "glob-loop-writes",
+            "stdin-receiver",
+        }
+        labels = set(shadow.REASON_LABELS)
+        for group_a, group_b in ((consent.HARD, consent.OPAQUE), (consent.HARD, readable), (consent.OPAQUE, readable)):
+            self.assertFalse(group_a & group_b)
+        self.assertEqual(labels, (consent.HARD & labels) | consent.OPAQUE | readable, "a new label: classify it")
+        self.assertTrue(consent.OPAQUE <= labels)
+        for label in readable:
+            self.assertFalse(consent.is_opaque(gate.Reason("x", label)), label)
+        for label in consent.OPAQUE:
+            self.assertTrue(consent.is_opaque(gate.Reason("x", label)), label)
+        self.assertTrue(consent.is_opaque(gate.Reason("x", "brand-new-label")))
+
+    def test_ask_note_is_honest_about_what_is_filtered(self):
+        out = hook_module.gate(self.data(self.read_cmd, session="s-honest"))
+        text = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("only what comes back to Claude is filtered", text)
+        self.assertIn("is not", text)
+        self.assertNotIn("still goes through", text)
+
+    def test_opaque_forced_warning(self):
+        with unittest.mock.patch.object(consent, "is_opaque", return_value=True), _line(return_value="refused") as dialog:
+            out = hook_module.gate(self.data(self.read_cmd, mode="plan", session="s-op2"))
+            self.assertTrue(out["hookSpecificOutput"]["permissionDecisionReason"].startswith("WARNING: piigate cannot tell"))
+            hook_module.gate(self.data(self.read_cmd, mode="auto", session="s-op3"))
+        self.assertTrue(dialog.call_args.args[0].startswith("WARNING: piigate cannot tell"))
+        self.assertLessEqual(len(dialog.call_args.args[0]), 290)
+
+    def test_password_dialog_shows_the_whole_command(self):
+        command = self.read_cmd + " # " + "y" * 300 + "\x00\x1b end\nnext\tline"
+        with _line(return_value="granted") as dialog:
+            self.assertIsNone(hook_module.gate(self.data(command, mode="auto", session="s-shown")))
+        shown = dialog.call_args.kwargs["shown"]
+        self.assertIn("y" * 300, shown)
+        self.assertIn("end\nnext\tline", shown)
+        self.assertFalse(any(ord(c) < 32 and c not in "\n\t" for c in shown))
+        self.assertNotIn("y" * 50, dialog.call_args.args[0])
+        self.assertNotIn("sensitive", dialog.call_args.args[0].replace("protected", ""))
+
+    def test_too_long_command_is_denied_without_dialog(self):
+        command = self.read_cmd + " # " + "z" * 4100
+        with _line(return_value="granted") as dialog:
+            out = hook_module.gate(self.data(command, mode="auto", session="s-long"))
         self.assertEqual(self.decision(out), "deny")
+        self.assertIn("too long to show in the consent window — split it", out["hookSpecificOutput"]["permissionDecisionReason"])
+        dialog.assert_not_called()
 
     def test_description_has_no_control_characters_and_is_short(self):
         command = self.read_cmd + " \x00\x1b[31m" + "x" * 400
