@@ -1,0 +1,124 @@
+"""Human consent instead of a gate denial: hard labels, the command key and the per-session consent store.
+
+A denial with a label outside `HARD` may be turned into a question to the human. The store remembers, per session, which
+exact commands the human has allowed; the agent cannot write it (the gate treats the directory as `filter-files`).
+"""
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import time
+
+from . import config
+
+# Denials that are never offered for consent: they protect the filter itself or cannot be judged by a human.
+HARD = frozenset(
+    {
+        "filter-files", "mcp-piigate", "human-only", "human-only-precise", "piigate-subcommand", "marker-dir",
+        "internal-error", "other",
+    }
+)
+ASK_MODES = {"default", "acceptEdits", "plan", None}  # the human can be asked in the permission dialog
+PASSWORD_MODES = {"auto", "bypassPermissions"}  # no permission dialog: ask for the password in a window
+PENDING_TTL_S = 15 * 60
+FILE_TTL_S = 24 * 3600
+_IGNORED_INPUT = ("description", "timeout")
+
+
+def is_hard(reason: str) -> bool:
+    """True when the denial has no label or its label is in `HARD`. Read the label before any `str` operation (it is lost)."""
+    label = getattr(reason, "label", None)
+    return label is None or label in HARD
+
+
+def command_key(session_id: str, tool: str, tool_input: dict) -> str:
+    """The identity of one command in one session; `description` and `timeout` do not change it, any other byte does."""
+    rest = {k: v for k, v in tool_input.items() if k not in _IGNORED_INPUT}
+    payload = json.dumps(rest, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256("\0".join((session_id, tool, payload)).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def enabled(cfg: dict) -> bool:
+    return cfg.get("consent", True) is not False
+
+
+class Store:
+    """Consents of one session: a JSON file `consents/<sha256(session_id)[:32]>.json` (0600, directory 0700)."""
+
+    def __init__(self, session_id: str):
+        self.dir = config.data_dir() / "consents"
+        self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.dir, 0o700)
+        name = hashlib.sha256(session_id.encode("utf-8", "surrogatepass")).hexdigest()[:32] + ".json"
+        self.path = self.dir / name
+        self._purge()
+
+    def _purge(self) -> None:
+        limit = time.time() - FILE_TTL_S
+        for p in self.dir.glob("*.json"):
+            with contextlib.suppress(OSError):
+                if p.stat().st_mtime < limit:
+                    p.unlink()
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """Yields the state dict; whatever the block leaves in it is written back atomically."""
+        lock_fd = os.open(self.dir / (self.path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            state = self._read()
+            yield state
+            self._write(state)
+        finally:
+            os.close(lock_fd)  # closing releases the lock
+
+    def _read(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        granted = data.get("granted")
+        pending = data.get("pending")
+        return {
+            "granted": [k for k in granted if isinstance(k, str)] if isinstance(granted, list) else [],
+            "pending": (
+                {k: v for k, v in pending.items() if isinstance(k, str) and isinstance(v, int | float)}
+                if isinstance(pending, dict)
+                else {}
+            ),
+        }
+
+    def _write(self, state: dict) -> None:
+        tmp = self.dir / f"{self.path.name}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, self.path)
+
+    def is_granted(self, key: str) -> bool:
+        return key in self._read()["granted"]
+
+    def grant(self, key: str) -> None:
+        with self._locked() as state:
+            if key not in state["granted"]:
+                state["granted"].append(key)
+
+    def add_pending(self, key: str) -> None:
+        with self._locked() as state:
+            now = time.time()
+            state["pending"] = {k: t for k, t in state["pending"].items() if now - t <= PENDING_TTL_S}
+            state["pending"][key] = now
+
+    def promote_pending(self, key: str) -> bool:
+        """Pending (and not expired) → granted; True when it was pending."""
+        with self._locked() as state:
+            started = state["pending"].pop(key, None)
+            if started is None or time.time() - started > PENDING_TTL_S:
+                return False
+            if key not in state["granted"]:
+                state["granted"].append(key)
+            return True
