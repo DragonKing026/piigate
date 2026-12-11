@@ -56,11 +56,8 @@ def cache_dir() -> Path:
 
 
 def snapshot_files() -> list[Path]:
-    """All approved snapshots: the ones in `snapshot_dir()`; in system mode also the user-mode (legacy) ones in the cache."""
-    files = list(snapshot_dir().glob("*.json"))
-    if config.system_mode():
-        files += [f for f in cache_dir().glob("*.json") if f.name != "verified.json"]
-    return files
+    """All approved snapshots (system mode: only the root-owned ones; a snapshot in the user's cache is never read)."""
+    return list(snapshot_dir().glob("*.json"))
 
 
 def snapshot_dir() -> Path:
@@ -71,14 +68,23 @@ def snapshot_dir() -> Path:
 
 
 def _snapshot_file(root: str) -> Path:
-    """The approved snapshot of `root`. System mode: the root-owned one; while it does not exist, the user-mode (legacy)
-    one in the cache is the baseline. A legacy file can only ADD protection (the union with the current file applies and
-    what it has beyond the file stays pending), so trusting it from a user-writable directory cannot loosen anything.
-    Migrating legacy snapshots into /etc is a separate step."""
-    file = snapshot_dir() / f"{_key(root)}.json"
-    if config.system_mode() and not os.path.lexists(file):
-        return cache_dir() / f"{_key(root)}.json"
-    return file
+    return snapshot_dir() / f"{_key(root)}.json"
+
+
+def find_all(cwd: str | None) -> list[str]:
+    """Every project directory from `cwd` up to (excluding) the home directory and `/`: a folder with
+    `.claude/piigate.json` or an approved snapshot. One walk, no subprocess."""
+    if not cwd:
+        return []
+    p = Path(os.path.realpath(cwd))
+    home_dir = Path(config.home_dir())
+    found = []
+    for folder in (p, *p.parents):
+        if folder == home_dir or folder == Path("/"):
+            break
+        if (folder / FILE).is_file() or _snapshot_file(str(folder)).is_file():
+            found.append(str(folder))
+    return found
 
 
 def find(cwd: str | None) -> str | None:
@@ -350,11 +356,14 @@ def merged_state(directories: list[str | None]) -> dict | None:
     error adds a denial (`error`, `file`)."""
     states, roots = [], set()
     for folder in directories:
-        root = find(folder)
-        if root and root not in roots:
-            roots.add(root)
-            if st := state(root):
-                states.append(st)
+        # System mode: every ancestor project counts — a nested `.claude/piigate.json` (even `{}`) the agent creates must
+        # not shadow the protections of the project above it. User mode: the nearest one, as before.
+        found = find_all(folder) if config.system_mode() else [find(folder)]
+        for root in found:
+            if root and root not in roots:
+                roots.add(root)
+                if st := state(root):
+                    states.append(st)
     if not states:
         return None
     valid = [st for st in states if not st.get("error")]

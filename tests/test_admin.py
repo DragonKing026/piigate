@@ -51,6 +51,14 @@ class AdminCase(unittest.TestCase):
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
+        self.install()
+
+    def install(self):
+        """The installer's part: an empty system configuration (its existence is what `set`/`restore` require)."""
+        self.system.mkdir(mode=0o755)
+        os.chmod(self.system, 0o755)
+        (self.system / "config.json").write_text("{}\n", encoding="utf-8")
+        os.chmod(self.system / "config.json", 0o644)
 
     def conf(self) -> dict:
         return json.loads((self.system / "config.json").read_text(encoding="utf-8"))
@@ -187,13 +195,14 @@ class TestSet(AdminCase):
         code, _, err = run("set", "no.such.key=1")
         self.assertEqual(code, 1)
         self.assertIn("unknown", err)
-        self.assertFalse((self.system / "config.json").exists())
+        self.assertEqual(self.conf(), {})
 
     def test_not_root_refused(self):
         with unittest.mock.patch.object(os, "geteuid", lambda: 1000):
             for cmd in (["set", "consent=false"], ["restore", "20260101-000000"], ["project-add", str(TMP)]):
                 self.assertEqual(run(*cmd)[0], 1, cmd)
-        self.assertFalse(self.system.exists())
+        self.assertEqual(self.conf(), {})
+        self.assertFalse((self.system / "historia").exists())
 
     def test_caller_uid_parsing(self):
         for bad in ("", "-1", "abc", "1e3", "12345678901", "\u0661\u0662"):
@@ -238,7 +247,7 @@ class TestSet(AdminCase):
         code, _, err = run("set", *[f"sources.extensions+=.e{i}" for i in range(25)])
         self.assertEqual(code, 1)
         self.assertIn("at most", err)
-        self.assertFalse((self.system / "config.json").exists())
+        self.assertEqual(self.conf(), {})
 
     def test_journal_records_full_list_result(self):  # B
         run("set", "sources.extensions+=.zzz")
@@ -339,8 +348,16 @@ class TestSet(AdminCase):
         self.assertEqual(code, 1)
         self.assertIn("root only", err)
 
+    def test_set_and_restore_need_an_installed_system(self):
+        (self.system / "config.json").unlink()
+        for cmd in (["set", "consent=false"], ["restore", "20260101-000000", "consent=false"]):
+            code, _, err = run(*cmd)
+            self.assertEqual(code, 1, cmd)
+            self.assertIn("system mode is not installed — run the piigate installer", err)
+        self.assertFalse((self.system / "config.json").exists())
+        self.assertFalse((self.system / "historia").exists())
+
     def test_refuses_foreign_system_dir(self):
-        self.system.mkdir(mode=0o755)
         with unittest.mock.patch.object(config, "SYSTEM_OWNER_UID", UID + 1):
             self.assertEqual(run("set", "consent=false")[0], 1)
         self.system.chmod(0o775)

@@ -457,7 +457,7 @@ class TestSystemSnapshots(unittest.TestCase):
         self.assertIn("not a plain directory", project.state(str(other))["error"])
         self.assertEqual(admin.MAX_LIST_ENTRIES, project.MAX_LIST_ENTRIES)
 
-    # legacy (user-mode) snapshots
+    # user-mode (cache) snapshots are not read in system mode
 
     def write_legacy(self, approved, root=None):
         root = str(root or self.proj)
@@ -465,43 +465,40 @@ class TestSystemSnapshots(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / f"{project._key(root)}.json").write_text(json.dumps({"path": root, "approved": approved}))
 
-    def test_legacy_snapshot_is_the_baseline_until_a_root_one_exists(self):
+    def test_planted_cache_snapshot_has_no_effect(self):
         self.write_legacy(project.validate({"directories": ["/srv/a", "/srv/b"]}, "t"))
         self.write_project({"directories": ["/srv/a"]})
-        with unittest.mock.patch.object(project, "add_via_helper") as helper:
+        self.assertIsNone(project.load_snapshot(str(self.proj)))
+        with unittest.mock.patch.object(project, "add_via_helper", return_value=True) as helper:
             st = project.state(str(self.proj))
-        helper.assert_not_called()  # a removal is pending, nothing is recorded implicitly
-        self.assertEqual(st["pending"], {"directories": ["/srv/b"]})
-        self.assertEqual(st["directories"], ["/srv/a", "/srv/b"])
-        # once a root snapshot exists the legacy one is ignored
-        self.write_snapshot(project.validate({"directories": ["/srv/a"]}, "t"))
-        with unittest.mock.patch.object(project, "add_via_helper") as helper:
-            st = project.state(str(self.proj))
+        helper.assert_called_once()  # no pending removal from the planted file; the additions go to the helper
         self.assertEqual(st["pending"], {})
         self.assertEqual(st["directories"], ["/srv/a"])
+        # a planted snapshot of a subdirectory does not make it the project (find) and is not listed
+        sub = self.proj / "sub"
+        sub.mkdir()
+        self.write_legacy(project.validate({"directories": ["/srv/x"]}, "t"), root=sub)
+        self.assertEqual(project.find(str(sub)), str(self.proj))
+        self.assertEqual(project.find_all(str(sub)), [str(self.proj)])
+        self.assertEqual(project.snapshot_files(), [])
 
-    def test_legacy_only_project_is_found(self):
-        self.write_legacy(project.validate({"directories": ["/srv/a"]}, "t"))
-        self.assertFalse((self.proj / ".claude" / "piigate.json").exists())
-        self.assertEqual(project.find(str(self.proj)), str(self.proj))
-        self.assertEqual(project.state(str(self.proj))["directories"], ["/srv/a"])
-        self.assertTrue(any(f.name == f"{project._key(str(self.proj))}.json" for f in project.snapshot_files()))
-
-    def test_snapshot_files_skip_verified_cache(self):
-        with unittest.mock.patch.object(project, "_probe", return_value=None):
-            project._verified("abc", ["x+"])
-        self.assertEqual([f for f in project.snapshot_files() if f.name == "verified.json"], [])
-
-    def test_approve_of_a_legacy_baseline_waits_for_migration(self):
-        self.write_legacy(project.validate({"directories": ["/srv/a", "/srv/b"]}, "t"))
-        self.write_project({"directories": ["/srv/a"]})
-        with unittest.mock.patch.object(cli_module, "_agent", lambda: False), unittest.mock.patch(
-            "os.getcwd", return_value=str(self.proj)
-        ), unittest.mock.patch.object(consent, "run_privileged") as rp:
-            with self.assertRaises(FilterError) as cm:
-                cli_module.project_cmd(unittest.mock.Mock(file="approve"), {})
-        self.assertIn("migrated", str(cm.exception))
-        rp.assert_not_called()
+    def test_nested_empty_project_does_not_shadow_the_ancestor(self):
+        self.write_project({"directories": ["/srv/a"], "patterns": [{"pattern": "ID\\d{1,9}", "label": "PAT_ID"}]})
+        self.write_snapshot(project.load_current(str(self.proj)))
+        sub = self.proj / "sub"
+        (sub / ".claude").mkdir(parents=True)
+        (sub / ".claude" / "piigate.json").write_text("{}")
+        self.assertEqual(project.find_all(str(sub)), [str(sub), str(self.proj)])
+        with unittest.mock.patch.object(project, "add_via_helper", return_value=True):
+            merged = project.merged_state([str(sub), str(self.proj)])
+        self.assertIn("/srv/a", merged["directories"])
+        self.assertEqual([w["label"] for w in merged["patterns"]], ["PAT_ID"])
+        # user mode: the nearest project only, as before
+        (self.system / "config.json").unlink()
+        self.assertEqual(project.find(str(sub)), str(sub))
+        with unittest.mock.patch.dict(os.environ, {"PIIGATE_DATA_DIR": str(self.home / "d")}):
+            merged = project.merged_state([str(sub)])
+        self.assertEqual(merged["directories"], [])
 
     def test_add_via_helper_command(self):
         seen = {}

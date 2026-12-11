@@ -388,11 +388,21 @@ def write_config(cfg: dict, description: str, ops: list[Op], uid: int) -> str:
         return _write_config_locked(cfg, description, format_ops(ops), uid, previous, current)
 
 
+def _require_installed() -> None:
+    """`set` and `restore` never create the system configuration: that file is what switches system mode on, and only
+    the installer (which first migrates the user's snapshots) writes it."""
+    try:
+        os.lstat(config.SYSTEM_DIR / "config.json")
+    except FileNotFoundError:
+        raise AdminError("system mode is not installed — run the piigate installer") from None
+
+
 def set_config(ops: list[Op], description: str, uid: int) -> str:
     """Read-modify-write under one lock, so concurrent `set`s serialise. The journal keeps the full resulting list of
     every list key touched (a list change starts from the shipped default, so the dialog's one item is not the whole)."""
     if not ops:
         raise AdminError("nothing to set")
+    _require_installed()
     defaults = json.loads(config.DEFAULT_CONFIG.read_text(encoding="utf-8"))
     with _locked():
         current, previous = _read_current()
@@ -441,6 +451,7 @@ def restore(entry_id: str, expected: list[str], uid: int, description: str = "")
         raise AdminError(f"{entry_id}: a project entry — it saved no configuration, nothing to restore")
     if not ID_RE.fullmatch(entry_id):
         raise AdminError(f"{entry_id!r}: not a history id")
+    _require_installed()
     defaults = json.loads(config.DEFAULT_CONFIG.read_text(encoding="utf-8"))
     with _locked():
         try:
