@@ -6,13 +6,12 @@ Every error → a message without data and exit code 3; the output never contain
 import argparse
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from piigate import FilterError, analysis, anonymization, config, consent, files, project, table, text, engines
+from piigate import FilterError, admin, analysis, anonymization, config, consent, files, project, table, text, engines
 from piigate.pseudonym_map import PseudonymMap
 
 HELP = """\
@@ -103,13 +102,45 @@ def _agent() -> bool:
 SUDO = "/usr/bin/sudo"
 
 
-def _confirm(command: str, description: str) -> bool:
-    """Human consent: the user's password verified by sudo with the rootwhy dialog (`consent.confirm_password`)."""
-    if shutil.which("rootwhy") is None:
+def admin_argv(ops: list[admin.Op], description: str) -> list[str]:
+    """The command that changes the system configuration; the rootwhy dialog shows exactly this argv."""
+    return ["/usr/bin/sudo", "-k", "-A", project.ADMIN, "set", *admin.format_ops(ops), "--opis", description]
+
+
+def _no_rootwhy(command: str) -> None:
+    if config.system_mode():
+        print(f"piigate {command}: denied — {consent.NO_ROOT_ROOTWHY} ({consent.ASKPASS_SYSTEM}).", file=sys.stderr)
+    else:
         print(
             f"piigate {command}: denied — rootwhy not found in PATH (https://github.com/DragonKing026/rootwhy).",
             file=sys.stderr,
         )
+
+
+def _run_admin(command: str, argv: list[str], description: str, explain: dict) -> bool:
+    """Runs a piigate-admin command through sudo with the root-owned askpass (the dialog lists the whole argv)."""
+    if consent.askpass() is None:
+        _no_rootwhy(command)
+        return False
+    result = consent.run_privileged(argv, f"piigate {command}: {description}", explain, need_display=False)
+    if result == "granted":
+        return True
+    if result == "cancelled":
+        print(f"piigate {command}: cancelled.", file=sys.stderr)
+    elif result == "unavailable":
+        print(f"piigate {command}: denied — {getattr(result, 'detail', '') or 'the password dialog could not be run'}.", file=sys.stderr)
+    else:
+        print(f"piigate {command}: not done — the password was not confirmed or piigate-admin refused (see above).", file=sys.stderr)
+    return False
+
+
+ADMIN_EXPLAIN = {project.ADMIN: "the piigate root helper: it changes the system configuration of the filter; the arguments are the exact change"}
+
+
+def _confirm(command: str, description: str) -> bool:
+    """Human consent: the user's password verified by sudo with the rootwhy dialog (`consent.confirm_password`)."""
+    if consent.askpass() is None:
+        _no_rootwhy(command)
         return False
     result = consent.confirm_password(f"piigate {command}: {description}", sudo=SUDO, need_display=False)
     if result == "cancelled":
@@ -191,6 +222,31 @@ def _project_description(p: dict) -> list[str]:
     return result
 
 
+def _project_approve_system(root: str, current: dict) -> int:
+    """System mode: `sudo -k -A piigate-admin project-approve <root> <differences…>`; the helper compares the list with
+    the real difference, and the dialog shows it."""
+    snapshot = project.load_snapshot(root)
+    if snapshot is None:
+        raise FilterError("no approved snapshot for this project yet (the filter creates it on first use)")
+    expected = admin.snapshot_diff(snapshot, current)
+    if not expected:
+        print("nothing to approve: the project file equals the approved snapshot")
+        return 0
+    real = os.path.realpath(root)
+    argv = ["/usr/bin/sudo", "-k", "-A", project.ADMIN, "project-approve", real, *expected]
+    if len(expected) > admin.MAX_OPS or sum(len(a.encode("utf-8", "surrogateescape")) for a in argv[3:]) > admin.MAX_ARGV_BYTES:
+        print(
+            f"piigate project approve: too many changes for one approval (at most {admin.MAX_OPS} items and "
+            f"{admin.MAX_ARGV_BYTES // 1024} KiB) — approve a smaller change in the project file first.",
+            file=sys.stderr,
+        )
+        return 2
+    if not _run_admin("project approve", argv, f"project filters {real}: {len(expected)} change(s) listed in the command.", ADMIN_EXPLAIN):
+        return 4
+    print(f"approved: {Path(real) / project.FILE}")
+    return 0
+
+
 def project_cmd(arg, cfg: dict) -> int:
     p = cfg.get("project")
     if arg.file in (None, "show"):
@@ -209,6 +265,8 @@ def project_cmd(arg, cfg: dict) -> int:
     if root is None:
         raise FilterError(f"no {project.FILE} in a parent directory")
     current = project.load_current(root)
+    if config.system_mode():
+        return _project_approve_system(root, current)
     try:
         old = project.load_snapshot(root) or {}
     except FilterError:
@@ -243,6 +301,12 @@ def shadow_cmd(arg, cfg: dict) -> int:
         return 4
     what = {"shadow-on": "switch the shadow mode ON (the new gate will judge every Bash command next to the old one; it keeps counts and anonymous skeletons)",
             "shadow-off": "switch the shadow mode off", "shadow-reset": "delete the shadow counts and skeletons"}[arg.command]
+    if config.system_mode() and arg.command in ("shadow-on", "shadow-off"):
+        op = admin.Op("shell_shadow", "=", "true" if arg.command == "shadow-on" else "false")
+        if not _run_admin(arg.command, admin_argv([op], what), what, ADMIN_EXPLAIN):
+            return 4
+        print(f"shell_shadow = {op.value} in {config.SYSTEM_DIR / 'config.json'}")
+        return 0
     if not _confirm(arg.command, what):
         return 4
     if arg.command == "shadow-reset":

@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,7 +18,8 @@ TMP = Path(tempfile.mkdtemp(prefix="piigate-system-test-"))
 os.environ["PIIGATE_DATA_DIR"] = str(TMP / "data")
 os.environ["PIIGATE_CONFIG_DIR"] = str(TMP / "user-config")
 
-from piigate import FilterError, config, engine_socket, local_engine, schema  # noqa: E402
+from piigate import FilterError, admin, config, consent, engine_socket, local_engine, project, schema  # noqa: E402
+import cli as cli_module  # noqa: E402
 import hook as hook_module  # noqa: E402
 
 
@@ -257,6 +259,255 @@ class TestSystemConfig(unittest.TestCase):
         (self.system / "config.json").unlink()
         with unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(planted)}):
             self.assertEqual(config.runtime_base(), str(planted))  # user mode unchanged
+
+
+class TestSystemSnapshots(unittest.TestCase):
+    """Task 4: snapshots in /etc through the helper, password confirmation with the root-owned askpass."""
+
+    def setUp(self):
+        self.system = Path(tempfile.mkdtemp(dir=TMP, prefix="etc4-"))
+        (self.system / "config.json").write_text("{}", encoding="utf-8")
+        self.home = Path(tempfile.mkdtemp(dir=TMP, prefix="home4-"))
+        self.bin = Path(tempfile.mkdtemp(dir=TMP, prefix="bin4-"))
+        self.rootwhy = self.bin / "rootwhy"
+        self.rootwhy.write_text("#!/bin/sh\n")
+        self.rootwhy.chmod(0o755)
+        self.bin.chmod(0o755)
+        for p in (
+            unittest.mock.patch.object(config, "SYSTEM_DIR", self.system),
+            unittest.mock.patch.object(config, "home_dir", lambda: str(self.home)),
+            unittest.mock.patch.object(config, "SYSTEM_OWNER_UID", os.getuid()),
+            unittest.mock.patch.object(consent, "ASKPASS_SYSTEM", str(self.rootwhy)),
+            unittest.mock.patch.object(consent, "ASKPASS_DIRS", (str(self.bin),)),
+            unittest.mock.patch.object(consent, "ASKPASS_OWNER_UID", os.getuid()),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.proj = Path(tempfile.mkdtemp(dir=TMP, prefix="proj4-")).resolve()
+        (self.proj / ".claude").mkdir()
+
+    def write_project(self, data):
+        (self.proj / ".claude" / "piigate.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def write_snapshot(self, approved):
+        directory = self.system / "projekty"
+        directory.mkdir(exist_ok=True)
+        (directory / f"{project._key(str(self.proj))}.json").write_text(
+            json.dumps({"path": str(self.proj), "approved": approved}), encoding="utf-8"
+        )
+
+    # askpass
+
+    def test_askpass_system_root_owned(self):
+        self.assertEqual(consent.askpass(), str(self.rootwhy))
+        with unittest.mock.patch.object(consent, "ASKPASS_OWNER_UID", os.getuid() + 1):
+            self.assertIsNone(consent.askpass())  # not owned by "root"
+
+    def test_askpass_system_refuses_writable_symlink_and_missing(self):
+        self.rootwhy.chmod(0o775)
+        self.assertIsNone(consent.askpass())
+        self.rootwhy.chmod(0o755)
+        self.bin.chmod(0o777)
+        self.assertIsNone(consent.askpass())  # a parent directory others can write to
+        self.bin.chmod(0o755)
+        real = self.bin / "real"
+        real.write_text("#!/bin/sh\n")
+        real.chmod(0o755)
+        self.rootwhy.unlink()
+        self.rootwhy.symlink_to(real)
+        self.assertIsNone(consent.askpass())  # a symlink
+        self.rootwhy.unlink()
+        self.assertIsNone(consent.askpass())  # missing
+
+    def test_askpass_user_mode_unchanged(self):
+        (self.system / "config.json").unlink()
+        with unittest.mock.patch("shutil.which", return_value="/somewhere/rootwhy") as which:
+            self.assertEqual(consent.askpass(), "/somewhere/rootwhy")
+            which.assert_called_once_with("rootwhy")
+
+    def test_system_dialog_never_uses_path(self):
+        seen = []
+
+        def run(cmd, env=None, **kw):
+            seen.append((cmd, env))
+            return subprocess.CompletedProcess(cmd, 1 if "-n" in cmd else 0)
+
+        planted = {"PATH": "/tmp/evil", "SUDO_ASKPASS": "/tmp/evil/rootwhy", "LD_PRELOAD": "/tmp/x.so", "DISPLAY": ":0",
+                   "XDG_RUNTIME_DIR": "/tmp/evil"}
+        with (
+            unittest.mock.patch.dict(os.environ, planted),
+            unittest.mock.patch("shutil.which", side_effect=AssertionError("PATH lookup")),
+            unittest.mock.patch("subprocess.run", run),
+            unittest.mock.patch.object(config, "runtime_base", lambda: str(self.home)),
+        ):
+            self.assertEqual(consent.confirm_password("why", need_display=False), "granted")
+        env = seen[-1][1]
+        self.assertEqual(env["SUDO_ASKPASS"], str(self.rootwhy))
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+        self.assertNotIn("LD_PRELOAD", env)
+        self.assertEqual(env["XDG_RUNTIME_DIR"], str(self.home))
+        self.assertTrue(env["ROOTWHY_STATE"].startswith(str(self.home)))  # not under the planted XDG_RUNTIME_DIR
+
+    def test_system_dialog_without_root_rootwhy_is_unavailable(self):
+        self.rootwhy.chmod(0o777)
+        with unittest.mock.patch("subprocess.run") as sp:
+            result = consent.confirm_password("why", need_display=False)
+        self.assertEqual(result, "unavailable")
+        self.assertIn("root-owned rootwhy", result.detail)
+        sp.assert_not_called()
+
+    def test_state_fallback_private_dir_when_no_runtime(self):
+        with unittest.mock.patch.object(config, "runtime_base", lambda: None), \
+                unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/tmp/evil"}):
+            state = consent._make_state()
+        self.assertTrue(state.startswith(str(config.data_dir() / "run")))
+        self.assertEqual(os.stat(config.data_dir() / "run").st_mode & 0o777, 0o700)
+        os.unlink(state)
+
+    # snapshots
+
+    def test_snapshot_dir_system(self):
+        self.assertEqual(project.snapshot_dir(), self.system / "projekty")
+
+    def test_verified_stays_in_data_dir(self):
+        with unittest.mock.patch.object(project, "_probe", return_value=None):
+            self.assertIsNone(project._verified("abc", ["x+"]))
+        self.assertTrue((config.data_dir() / "projects" / "verified.json").is_file())
+        self.assertFalse((self.system / "projekty" / "verified.json").exists())
+
+    def test_save_uses_helper(self):
+        self.write_project({"directories": ["/srv/a"]})
+        with unittest.mock.patch.object(project, "add_via_helper", return_value=True) as helper:
+            st = project.state(str(self.proj))
+        helper.assert_called_once_with(str(self.proj))
+        self.assertEqual(st["directories"], ["/srv/a"])
+        self.assertFalse((self.system / "projekty").exists())  # the user side wrote nothing
+
+    def test_no_helper_call_when_snapshot_is_current(self):
+        self.write_project({"directories": ["/srv/a"]})
+        self.write_snapshot(project.load_current(str(self.proj)))
+        with unittest.mock.patch.object(project, "add_via_helper") as helper:
+            project.state(str(self.proj))
+        helper.assert_not_called()
+
+    def test_no_helper_call_on_removal(self):
+        self.write_snapshot(project.validate({"directories": ["/srv/a", "/srv/b"]}, "t"))
+        self.write_project({"directories": ["/srv/a"]})
+        with unittest.mock.patch.object(project, "add_via_helper") as helper:
+            st = project.state(str(self.proj))
+        helper.assert_not_called()
+        self.assertEqual(st["directories"], ["/srv/a", "/srv/b"])  # the union still applies
+        self.assertEqual(st["pending"], {"directories": ["/srv/b"]})
+
+    def test_failed_helper_is_fail_safe_and_not_retried_at_once(self):
+        self.write_project({"directories": ["/srv/a"]})
+        with unittest.mock.patch.object(project, "add_via_helper", return_value=False) as helper:
+            first = project.state(str(self.proj))
+            second = project.state(str(self.proj))
+        self.assertEqual(helper.call_count, 1)  # pkexec is not run on every hook call
+        self.assertEqual(first["directories"], ["/srv/a"])  # the addition is still enforced (union with the file)
+        self.assertEqual(second["directories"], ["/srv/a"])
+
+    def test_add_via_helper_command(self):
+        seen = {}
+
+        def run(cmd, **kw):
+            seen.update(cmd=cmd, kw=kw)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with unittest.mock.patch("subprocess.run", run):
+            self.assertTrue(project.add_via_helper("/p/x"))
+        self.assertEqual(seen["cmd"], ["/usr/bin/pkexec", "/opt/piigate/current/bin/piigate-admin", "project-add", "/p/x"])
+        self.assertEqual(seen["kw"]["stdin"], subprocess.DEVNULL)
+        self.assertEqual(seen["kw"]["timeout"], 10)
+        self.assertEqual(set(seen["kw"]["env"]), {"PATH", "LANG"})
+        with unittest.mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("x", 10)):
+            self.assertFalse(project.add_via_helper("/p/x"))
+        with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)):
+            self.assertFalse(project.add_via_helper("/p/x"))
+
+    def test_user_mode_save_unchanged(self):
+        (self.system / "config.json").unlink()
+        with unittest.mock.patch.dict(os.environ, {"PIIGATE_DATA_DIR": str(self.home / "d")}):
+            self.write_project({"directories": ["/srv/a"]})
+            with unittest.mock.patch.object(project, "add_via_helper") as helper:
+                project.state(str(self.proj))
+            helper.assert_not_called()
+            self.assertTrue(any((self.home / "d" / "projects").glob("*.json")))
+
+    # CLI
+
+    def test_admin_argv_shape(self):
+        ops = [admin.Op("shell_shadow", "=", "true"), admin.Op("sources.directories", "+=", "/srv/x")]
+        self.assertEqual(
+            cli_module.admin_argv(ops, "why"),
+            ["/usr/bin/sudo", "-k", "-A", "/opt/piigate/current/bin/piigate-admin", "set",
+             "shell_shadow=true", "sources.directories+=/srv/x", "--opis", "why"],
+        )
+
+    def approve(self, granted=True):
+        calls = []
+
+        def fake(argv, description, explain, timeout_s=0, **kw):
+            calls.append(argv)
+            return consent.Outcome("granted" if granted else "refused")
+
+        with (
+            unittest.mock.patch.object(consent, "run_privileged", fake),
+            unittest.mock.patch.object(cli_module, "_agent", lambda: False),
+            unittest.mock.patch("os.getcwd", return_value=str(self.proj)),
+            unittest.mock.patch("sys.stderr", io.StringIO()) as err,
+            unittest.mock.patch("sys.stdout", io.StringIO()),
+        ):
+            code = cli_module.project_cmd(unittest.mock.Mock(file="approve"), {})
+        return code, calls, err.getvalue()
+
+    def test_project_approve_runs_helper_with_expected_diff(self):
+        self.write_snapshot(project.validate({"directories": ["/srv/a", "/srv/b"], "consent": False}, "t"))
+        self.write_project({"directories": ["/srv/a", "/srv/c"], "consent": True})
+        code, calls, _ = self.approve()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            calls,
+            [["/usr/bin/sudo", "-k", "-A", "/opt/piigate/current/bin/piigate-admin", "project-approve", str(self.proj),
+              "consent-=false", "directories+=/srv/c", "directories-=/srv/b"]],
+        )
+        self.assertFalse((self.system / "projekty" / f"{project._key(str(self.proj))}.json").read_text().count("/srv/c"))
+
+    def test_project_approve_refuses_when_too_large(self):
+        self.write_snapshot(project.validate({"directories": [f"/d/{i}" for i in range(30)]}, "t"))
+        self.write_project({})
+        code, calls, err = self.approve()
+        self.assertEqual(code, 2)
+        self.assertEqual(calls, [])
+        self.assertIn("too many changes", err)
+
+    def test_project_approve_denied_without_root_rootwhy(self):
+        self.write_snapshot(project.validate({"directories": ["/srv/b"]}, "t"))
+        self.write_project({})
+        self.rootwhy.chmod(0o777)
+        code, calls, err = self.approve()
+        self.assertEqual(code, 4)
+        self.assertEqual(calls, [])
+        self.assertIn("root-owned rootwhy", err)
+
+    def test_shadow_on_goes_through_the_helper(self):
+        calls = []
+
+        def fake(argv, description, explain, timeout_s=0, **kw):
+            calls.append(argv)
+            return consent.Outcome("granted")
+
+        arg = unittest.mock.Mock(command="shadow-on", skeletons=False)
+        with (
+            unittest.mock.patch.object(consent, "run_privileged", fake),
+            unittest.mock.patch.object(cli_module, "_agent", lambda: False),
+            unittest.mock.patch("sys.stdout", io.StringIO()),
+        ):
+            self.assertEqual(cli_module.shadow_cmd(arg, {}), 0)
+        self.assertEqual(calls[0][:6], ["/usr/bin/sudo", "-k", "-A", project.ADMIN, "set", "shell_shadow=true"])
+        self.assertEqual(calls[0][6], "--opis")
+        self.assertFalse((self.home / ".config" / "piigate" / "config.json").exists())  # nothing written locally
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import time
 from pathlib import Path
 
 from . import FilterError, config
@@ -41,8 +43,22 @@ def _key(root: str) -> str:
     return hashlib.sha256(root.encode()).hexdigest()[:16]
 
 
-def snapshot_dir() -> Path:
+ADMIN = "/opt/piigate/current/bin/piigate-admin"
+PKEXEC = "/usr/bin/pkexec"
+ADD_TIMEOUT_S = 10
+ADD_RETRY_S = 600  # after a failed `project-add` the hook does not try again for this long (pkexec must not run per call)
+
+
+def cache_dir() -> Path:
+    """The user's cache of the filter (`verified.json`, markers); never holds approved snapshots in system mode."""
     return config.data_dir() / "projects"
+
+
+def snapshot_dir() -> Path:
+    """Approved snapshots. System mode: root-owned `/etc/piigate/projekty` (written only by `piigate-admin`)."""
+    if config.system_mode():
+        return config.SYSTEM_DIR / "projekty"
+    return cache_dir()
 
 
 def _snapshot_file(root: str) -> Path:
@@ -144,9 +160,49 @@ def _save(file: Path, data: dict) -> None:
     os.replace(tmp, file)
 
 
+def add_via_helper(root: str) -> bool:
+    """System mode: `pkexec piigate-admin project-add <root>` (additions only; the helper re-reads the project file).
+    True on exit 0. No stdin, minimal environment, short timeout — the hook must never hang on it."""
+    try:
+        done = subprocess.run(
+            [PKEXEC, ADMIN, "project-add", root],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C"},
+            timeout=ADD_TIMEOUT_S,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return done.returncode == 0
+
+
+def _store_additions(root: str, current: dict) -> None:
+    """The current file (only additions vs the snapshot) becomes the snapshot. System mode: through the helper, and
+    not again for ADD_RETRY_S after a failure. A snapshot that lags behind never loosens anything: the union with the
+    current file still applies, and entries not yet snapshotted are simply not yet protected against removal."""
+    if not config.system_mode():
+        _save(_snapshot_file(root), {"path": root, "approved": current})
+        return
+    marker = cache_dir() / f"add-failed-{_key(root)}"
+    try:
+        if time.time() - marker.stat().st_mtime < ADD_RETRY_S:
+            return
+    except OSError:
+        pass
+    if add_via_helper(root):
+        marker.unlink(missing_ok=True)
+        return
+    try:
+        _save(marker, {"failed": int(time.time())})
+    except OSError:
+        pass
+
+
 def _verified(digest: str, patterns: list[str]) -> str | None:
     """Subprocess probe once per pattern set (the result is kept in the filter's data directory)."""
-    file = snapshot_dir() / "verified.json"
+    file = cache_dir() / "verified.json"
     try:
         known = set(json.loads(file.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError):
@@ -185,6 +241,8 @@ def load_snapshot(root: str) -> dict | None:
 
 def approve(root: str) -> dict:
     """The current file becomes the snapshot (removals take effect) — human only (the piigate CLI)."""
+    if config.system_mode():
+        raise FilterError("in system mode snapshots are written only by piigate-admin (root)")
     current = load_current(root)
     _save(_snapshot_file(root), {"path": root, "approved": current})
     return current
@@ -202,7 +260,7 @@ def state(cwd: str | None) -> dict | None:
         if snapshot is None or not missing(current, snapshot):
             if snapshot != current:
                 try:
-                    _save(_snapshot_file(root), {"path": root, "approved": current})
+                    _store_additions(root, current)
                 except OSError:
                     pass  # without the snapshot the union still applies in this call
             snapshot = current

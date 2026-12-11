@@ -556,10 +556,13 @@ def _entries(data: dict) -> set[tuple[str, str]]:
     return found
 
 
-def _diff(snapshot: dict, current: dict) -> list[str]:
+def snapshot_diff(snapshot: dict, current: dict) -> list[str]:
     """Differences in the Op syntax: `<field>-=<value>` gone from the snapshot, `<field>+=<value>` added."""
     old, new = _entries(snapshot), _entries(current)
     return sorted([f"{f}-={v}" for f, v in old - new] + [f"{f}+={v}" for f, v in new - old])
+
+
+_diff = snapshot_diff  # the CLI shows exactly what the helper will compare against
 
 
 def _is_removal(item: str) -> bool:
@@ -612,7 +615,7 @@ def project_add(project_dir: str, uid: int = 0) -> None:
         snapshot = _read_snapshot(root)
         if snapshot is None and _project_count() >= MAX_PROJECTS:
             raise AdminError(f"refused: already {MAX_PROJECTS} projects")
-        diff = _diff(snapshot or project.validate({}, "empty"), current)
+        diff = snapshot_diff(snapshot or project.validate({}, "empty"), current)
         if removed := [d for d in diff if _is_removal(d)]:
             raise AdminError("refused: the file removes or changes approved entries (a human must approve): " + "; ".join(removed[:5]))
         if snapshot is not None and not diff:
@@ -633,7 +636,7 @@ def project_approve(project_dir: str, expected: list[str], uid: int = 0) -> None
         snapshot = _read_snapshot(root)
         if snapshot is None:
             raise AdminError("no approved snapshot for this project (use project-add)")
-        diff = _diff(snapshot, current)
+        diff = snapshot_diff(snapshot, current)
         if not diff:
             raise AdminError("nothing to approve: the file equals the snapshot")
         for item in diff:

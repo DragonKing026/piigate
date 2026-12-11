@@ -124,34 +124,93 @@ def have_display() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
-def confirm_password(
+ASKPASS_SYSTEM = "/usr/local/bin/rootwhy"
+ASKPASS_DIRS = ("/usr/local/bin", "/usr/local")  # root-owned and not group/other-writable too
+ASKPASS_OWNER_UID = 0
+NO_ROOT_ROOTWHY = "root-owned rootwhy not installed"
+_ENV_KEEP = (  # what a dialog needs to appear on the user's screen; nothing else is inherited in system mode
+    "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "LANG", "LC_ALL", "TERM",
+)
+
+
+def _trusted(st: os.stat_result, kind) -> bool:
+    return kind(st.st_mode) and st.st_uid == ASKPASS_OWNER_UID and not st.st_mode & 0o022
+
+
+def askpass() -> str | None:
+    """The askpass program. User mode: `rootwhy` from PATH (as before). System mode: only `ASKPASS_SYSTEM`, and only when
+    it is a regular file (not a symlink) owned by root and not group/other-writable, in root-owned directories; anything
+    else → None (denied): a program the agent can replace would show the human a dialog of its choosing."""
+    if not config.system_mode():
+        return shutil.which("rootwhy")
+    try:
+        if not _trusted(os.lstat(ASKPASS_SYSTEM), stat.S_ISREG):
+            return None
+        if not all(_trusted(os.stat(d), stat.S_ISDIR) for d in ASKPASS_DIRS):
+            return None
+    except OSError:
+        return None
+    return ASKPASS_SYSTEM
+
+
+def sudo_env() -> dict:
+    """Environment for sudo. User mode: the inherited one without ROOTWHY_*/JAKO_ROOT_*/SUDO_*. System mode: built from
+    scratch (display variables only), so no `LD_*`, `SUDO_ASKPASS` or `ROOTWHY_*` of the caller gets through."""
+    if config.system_mode():
+        env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
+        if runtime := config.runtime_base():
+            env["XDG_RUNTIME_DIR"] = runtime
+    else:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ROOTWHY_", "JAKO_ROOT_", "SUDO_"))}
+    env["PATH"] = "/usr/bin:/bin"
+    return env
+
+
+def _make_state() -> str | None:
+    """A scratch file for rootwhy's answer. System mode: this user's runtime directory from `config.runtime_base()` or a
+    private directory under the data directory — never `$XDG_RUNTIME_DIR` from the environment."""
+    directory = os.environ.get("XDG_RUNTIME_DIR") or None
+    if config.system_mode():
+        directory = config.runtime_base()
+        if directory is None:
+            fallback = config.data_dir() / "run"
+            try:
+                fallback.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(fallback, 0o700)
+            except OSError:
+                return None
+            directory = str(fallback)
+    try:
+        fd, state = tempfile.mkstemp(prefix="piigate-consent.", dir=directory)
+    except OSError:
+        return None
+    os.close(fd)
+    return state
+
+
+def run_privileged(
+    argv: list[str],
     description: str,
+    explain: dict,
     timeout_s: float = DIALOG_TIMEOUT_S,
     *,
-    sudo: str | None = None,
     need_display: bool = True,
-    shown: str | None = None,
 ) -> str:
-    """Human consent by the user's password: `sudo -k -A true [shown]` (changes nothing) with the rootwhy dialog as the
-    askpass program. The agent does not know the password. `shown` is passed as the argument of `true`: rootwhy displays
-    the exact argv sudo runs, so the human sees the whole command, not text the agent claims. Consent is decided by sudo's
-    exit code, not by the exit code of the rootwhy found in PATH: a substituted program can at most supply a wrong
-    password. The environment is stripped of inherited ROOTWHY_*/JAKO_ROOT_*/SUDO_* variables. Returns "granted",
-    "refused", "cancelled" or "unavailable" (no rootwhy, no screen when `need_display`, time limit, failure to run, or
-    sudo that needs no password at all — checked first with `sudo -k -n true`: with NOPASSWD the dialog would prove
-    nothing), as an `Outcome` whose `detail` may say why."""
+    """Runs `argv` (starts with sudo, then `-k -A …`) with the rootwhy dialog as the askpass program: `askpass()` only
+    (system mode: the root-owned copy, never PATH), the environment from `sudo_env()` and `SUDO_ASKPASS` set explicitly.
+    A `sudo -k -n true` precheck first: with NOPASSWD the dialog would prove nothing. Returns "granted" (exit 0),
+    "refused", "cancelled" or "unavailable" as an `Outcome`; `detail` says why."""
     if need_display and not have_display():
         return Outcome("unavailable", "no screen")
-    rootwhy = shutil.which("rootwhy")
+    rootwhy = askpass()
     if rootwhy is None:
-        return Outcome("unavailable", "rootwhy not found")
+        return Outcome("unavailable", NO_ROOT_ROOTWHY if config.system_mode() else "rootwhy not found")
     if len(description) > REASON_MAX:
         description = description[: REASON_MAX - 1] + "…"
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("ROOTWHY_", "JAKO_ROOT_", "SUDO_"))}
-    env["PATH"] = "/usr/bin:/bin"
+    env = sudo_env()
     try:
         nopasswd = subprocess.run(
-            [sudo or SUDO, "-k", "-n", "/usr/bin/true"],
+            [argv[0], "-k", "-n", "/usr/bin/true"],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -163,33 +222,20 @@ def confirm_password(
         return Outcome("unavailable", "sudo could not be run")
     if nopasswd:
         return Outcome("unavailable", NOPASSWD)
-    try:
-        fd, state = tempfile.mkstemp(prefix="piigate-consent.", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
-    except OSError:
+    state = _make_state()
+    if state is None:
         return Outcome("unavailable")
-    os.close(fd)
     env = dict(env)
     env.update(
-        SUDO_ASKPASS=os.path.realpath(rootwhy),
+        SUDO_ASKPASS=rootwhy if config.system_mode() else os.path.realpath(rootwhy),
         ROOTWHY_MODE="askpass",
         ROOTWHY_STATE=state,
         ROOTWHY_REASON=description,
-        ROOTWHY_EXPLAIN=json.dumps(
-            {
-                "/usr/bin/true": "does nothing — only checks your password; its argument is the exact command piigate "
-                "asks you to allow"
-            }
-        ),
+        ROOTWHY_EXPLAIN=json.dumps(explain),
     )
     try:
         try:
-            code = subprocess.run(
-                [sudo or SUDO, "-k", "-A", "--", "/usr/bin/true", *([shown] if shown is not None else [])],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                timeout=timeout_s,
-                check=False,
-            ).returncode
+            code = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=timeout_s, check=False).returncode
         except (subprocess.TimeoutExpired, OSError):
             return Outcome("unavailable", "no answer in time or sudo could not be run")
         try:
@@ -201,6 +247,29 @@ def confirm_password(
     if code == 0:
         return Outcome("granted")
     return Outcome("cancelled" if cancelled else "refused")
+
+
+def confirm_password(
+    description: str,
+    timeout_s: float = DIALOG_TIMEOUT_S,
+    *,
+    sudo: str | None = None,
+    need_display: bool = True,
+    shown: str | None = None,
+) -> str:
+    """Human consent by the user's password: `sudo -k -A true [shown]` (changes nothing) with the rootwhy dialog as the
+    askpass program. The agent does not know the password. `shown` is passed as the argument of `true`: rootwhy displays
+    the exact argv sudo runs, so the human sees the whole command, not text the agent claims. Consent is decided by sudo's
+    exit code, not by the exit code of the askpass program: a substituted program can at most supply a wrong password.
+    The askpass is `askpass()` — in system mode only the root-owned /usr/local/bin/rootwhy. Returns "granted",
+    "refused", "cancelled" or "unavailable" (no rootwhy, no screen when `need_display`, time limit, failure to run, or
+    sudo that needs no password at all — see `run_privileged`), as an `Outcome` whose `detail` may say why."""
+    explain = {
+        "/usr/bin/true": "does nothing — only checks your password; its argument is the exact command piigate asks you "
+        "to allow"
+    }
+    argv = [sudo or SUDO, "-k", "-A", "--", "/usr/bin/true", *([shown] if shown is not None else [])]
+    return run_privileged(argv, description, explain, timeout_s, need_display=need_display)
 
 
 class Store:
