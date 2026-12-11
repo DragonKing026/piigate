@@ -684,14 +684,10 @@ class Gate:
 
     def is_public_tree(self, s: str) -> bool:
         """Like `is_public`, and for a directory (search root, glob) also: there is no PHI project under it (a nested
-        repo or a subdirectory with `.claude/piigate.json`, an approved snapshot of project filters). A path inside
-        `sources.exempt_directories` (a human's decision, #50) is public — unless it also lies in a sensitive or
-        protected directory."""
-        p = _path(s, self.cwd)
-        if _inside(p, self.exempt) and not _inside(p, self.sensitive + self.protected):
-            return True
+        repo or a subdirectory with `.claude/piigate.json`, an approved snapshot of project filters)."""
         if not self.is_public(s):
             return False
+        p = _path(s, self.cwd)
         return not os.path.isdir(p) or not self._phi_project_under(p)
 
     def _phi_project_under(self, p: str) -> bool:
@@ -757,7 +753,27 @@ class Gate:
         return any(re.search(r"[*?\[]", t) and not self._files_public_pattern(t) for t in tokens)
 
     def _files_public_pattern(self, t: str) -> bool:
-        return self.is_public_tree(self._pattern_root(t))
+        return self._output_public(t)
+
+    def _output_public(self, token: str) -> bool:
+        """Output-check only: the token (path or glob) counts as public when a human exempted its directory (#50) —
+        provably, i.e. no `..` segment anywhere, no brace expansion, and every current match (and the pattern root)
+        resolves inside an exempt directory outside the sensitive/protected ones. Otherwise the normal tree check.
+        The content walk (`_walk_data`) does not use this: it must still judge what lies under an exempt directory."""
+        if self._stays_in_exempt(token):
+            return True
+        return self.is_public_tree(self._pattern_root(token))
+
+    def _stays_in_exempt(self, token: str) -> bool:
+        if not self.exempt or "{" in token or ".." in token.split("/"):
+            return False
+        expanded = config.expand_tilde(os.path.expandvars(token))
+        pattern = expanded if os.path.isabs(expanded) else os.path.join(self.cwd, expanded)
+        candidates = [_path(self._pattern_root(token), self.cwd)] + [os.path.realpath(m) for m in glob.glob(pattern)]
+        return all(
+            _inside(c := _path(k, self.cwd), self.exempt) and not _inside(c, self.sensitive + self.protected)
+            for k in candidates
+        )
 
     def _files_public(self, command: str) -> bool:
         """Every file with a data extension named in the command lies in a public place — the output is not checked.
@@ -768,7 +784,7 @@ class Gate:
         paths = [t.split("=", 1)[-1] for t in tokens if any(e in t.casefold() for e in self.extensions)]
         if not paths or any(re.search(r"\s|^[\w.@-]+:", s) for s in paths):
             return False
-        return all(self.is_public_tree(self._pattern_root(s)) for s in paths)
+        return all(self._output_public(s) for s in paths)
 
     def _pattern_root(self, s: str) -> str:
         """For a pattern (`dir/pre*/x.sql`, `a{b,c}`) the nearest existing directory before the first wildcard —

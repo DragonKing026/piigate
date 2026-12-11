@@ -2821,6 +2821,50 @@ class TestPhiPlacesOnly(unittest.TestCase):
         )
         self.assertNotIn(p["pesel"], json.dumps(result, ensure_ascii=False))
 
+    def _exempt_nested(self):
+        (self.repo / ".claude").mkdir()
+        (self.repo / ".claude" / "piigate.json").write_text("{}", encoding="utf-8")
+        nested = self.repo / "vendor" / "lib"
+        other = self.repo / "other"
+        for d in (nested, other):
+            d.mkdir(parents=True)
+            (d / "a.md").write_text("x\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        sensitive = self.base / "sens"
+        sensitive.mkdir()
+        (sensitive / "data.csv").write_text(f"PESEL\n{dt.PATIENTS[0]['pesel']}\n", encoding="utf-8")
+        k = config.load(str(self.repo))
+        k["sources"]["non_public"] = []
+        k["sources"]["public_repo_min_age_h"] = 0
+        k["sources"]["exempt_directories"] = [str(nested)]
+        k["sources"]["directories"] = [str(sensitive)]
+        return gate.Gate(k, str(self.repo)), nested, other, sensitive
+
+    def test_exempt_symlink_to_sensitive_still_denied_in_recursive_search(self):
+        """#50: the exemption lifts only the output check — a recursive search over an exempt directory still judges
+        a symlink inside it that points at sensitive data."""
+        b, nested, _, sensitive = self._exempt_nested()
+        (nested / "link.csv").symlink_to(sensitive / "data.csv")
+        for command in (f"grep -R --include=*.csv x {nested}", f"find -L {nested} -name '*.csv' -exec cat {{}} +"):
+            with self.subTest(command):
+                self.assertIsNotNone(b.bash(command))
+
+    def test_dotdot_root_not_exempted(self):
+        b, nested, other, _ = self._exempt_nested()
+        self.assertTrue(b.touches_extension(f"grep -n x {nested}/../../other/*.md"))
+        self.assertFalse(b.touches_extension(f"grep -n x {nested}/*.md"))
+
+    def test_exempt_shortcut_needs_whole_token_inside(self):
+        """#50: a `..` after a wildcard, or a match that leaves the exempt directory through a symlink, is not exempted."""
+        b, nested, _, sensitive = self._exempt_nested()
+        (nested / "sub").mkdir()
+        self.assertTrue(b.touches_extension(f"cat {nested}/*/../../../sens/data.csv"))
+        self.assertTrue(b.touches_extension(f"cat {nested}/s*/../../../sens/*.csv"))
+        (nested / "link.md").symlink_to(sensitive / "data.csv")
+        self.assertTrue(b.touches_extension(f"grep -n x {nested}/*.md"))
+        (nested / "link.md").unlink()
+        self.assertFalse(b.touches_extension(f"grep -n x {nested}/*.md"))
+
     def test_listing_names(self):
         b = self.gate()
         data = os.environ["PIIGATE_DATA_DIR"]  # the filter's protected directory (map) lies under TMP
