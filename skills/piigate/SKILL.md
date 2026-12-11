@@ -51,6 +51,8 @@ files.
   the command. "The project filter file is invalid" → fix the file (Read, then Write the whole file).
 - A filter denial ("Output hidden", "[piigate] denied", exit code 3) is a stop, not an obstacle: report it, do not look
   for another way.
+- A gate denial that offers consent names the exact Bash form to re-issue (`bash 2>&1 <<'PIIGATE'` … `PIIGATE` …
+  `echo "[exit $?]"`) — re-issue it once, as given (the human then decides); never change it or use it otherwise.
 - Use pseudonyms in answers, reports and files. Do not guess originals. Originals are restored by the **human** in their
   terminal: `piigate reverse report.md` — give them the command, never run it.
 - The filter is not 100%. If output looks like unfiltered personal data, do not repeat it — tell the human it slipped

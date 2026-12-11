@@ -311,18 +311,31 @@ other value (`"yes"`, `1`, `null`) means off.
 | `auto`, `bypassPermissions`, or no mode in the hook input | no prompt can be relied on, so piigate opens the [rootwhy](https://github.com/DragonKing026/rootwhy) password window: `sudo` checks your password by running `/usr/bin/true`, which does nothing — the only thing run as root. The window shows the whole command |
 | `dontAsk`, any other mode | denied, as before |
 
-- **Bash: only in a fixed form.** A Bash command is asked about only when it is exactly
-  `(` newline, the command, newline, `) 2>&1; echo "[exit $?]"` — and the shell parser proves the command cannot leave
-  that subshell. A failing command then still ends successfully, so its output (errors included) passes the filter;
-  without the wrapper Claude Code would show a failed command's raw output. An ordinary denial of an unwrapped
-  command tells the agent the exact wrapped form to re-issue. Background commands (`run_in_background`) and any other
+- **Bash: only in a fixed form.** A Bash command is asked about only when it is exactly this text, with the command
+  in place of `<command>`:
+
+  ```text
+  bash 2>&1 <<'PIIGATE'
+  <command>
+  PIIGATE
+  echo "[exit $?]"
+  ```
+
+  The delimiter is quoted, so the outer shell expands nothing inside: the command is data, fed to a new `bash`. It
+  cannot get out unless one of its lines is `PIIGATE` (such a command is not the wrapper). The command must also be
+  plain text by the password window's rules (no CR, no control characters). The last command is the `echo`, so the
+  call always succeeds and its output, errors and exit code included, passes the filter. Without the wrapper Claude
+  Code would show a failed command's raw output. The inner commands' stdin is the rest of the heredoc script, not
+  your terminal. The gate judges the inner command on its own; a hard denial of the whole line stays hard. A harmless
+  inner command just runs. An ordinary denial of an unwrapped command tells the agent the exact wrapped form to
+  re-issue. Background commands (`run_in_background`) and any other
   extra Bash input (`dangerouslyDisableSandbox`…) are never asked: a background result comes back later, past the filter.
   **Gap:** a consented command that Claude Code kills at its Bash time limit never reaches the `echo`; the call fails and
   the output printed so far reaches Claude unfiltered (a hook cannot replace a failed call's result). Keep consented
   commands short, or pass a `timeout` long enough.
 - **Never asked** (always denied): the denials that protect piigate itself or that a human cannot judge — its own files
   (map, key, config, the consent store), `piigate` subcommands meant for humans, the piigate MCP server, internal errors.
-  Wrapping such a command changes nothing: the gate judges the whole wrapped command.
+  Wrapping such a command changes nothing: the gate also judges the inner command alone.
 - **Opaque commands** (the gate could not tell what the code reads — it may reach the pseudonym map) are asked with a warning.
 - **Remembered per session and directory:** the key is the exact command text (every byte; `description` and `timeout`
   do not count) together with the working directory and the session. The same command in another directory or another
@@ -339,7 +352,8 @@ other value (`"yes"`, `1`, `null`) means off.
   letters — is denied, not asked.
 - **Denied, with the reason in the message:** no screen, no rootwhy, cancelled, wrong password, 120 s without an answer,
   a user without sudo rights (always denied in `auto`/`bypassPermissions`), and `sudo` that needs no password
-  (`NOPASSWD` — checked first with `sudo -k -n true`: the password would prove nothing). The gate hook itself is stopped
+  (`NOPASSWD` — checked first with `sudo -k -n true`: the password would prove nothing; the same check denies
+  `piigate reverse` and `piigate project approve`). The gate hook itself is stopped
   after 140 s (Claude Code's limit for it is 150 s).
 - **sudo logs the command.** `sudo` writes what it runs — `/usr/bin/true` with the shown command as its argument — to
   the system journal / auth log, so allowed and refused commands are visible there.

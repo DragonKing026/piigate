@@ -49,14 +49,20 @@ and does not give you:
   (`NOPASSWD` in sudoers, or a sudo policy that needs no authentication) consent is denied — a password window would
   prove nothing. A user without sudo rights cannot pass the check either, so in `auto` and `bypassPermissions` such a user
   always gets the denial. The only program run as root is `/usr/bin/true`, which does nothing; `sudo` writes it, with the
-  shown command as its argument, to the system journal / auth log.
+  shown command as its argument, to the system journal / auth log. The same check applies to `piigate reverse` and
+  `piigate project approve`: with `NOPASSWD` they are denied too.
 - **A refusal cannot be laundered.** A question in the permission prompt is remembered as pending for that one call's
   `tool_use_id`; only the PostToolUse of the same call grants it. The same command text allowed by the gate in another
   directory does not promote it, and the remembered key includes the working directory. Without a `tool_use_id` in the
   hook input the plain denial stands.
-- **Bash is asked about only in the wrapper form** `(\n<command>\n) 2>&1; echo "[exit $?]"`, verified with the shell
-  parser (the command cannot leave the subshell). Without it a failed command's raw output would reach Claude through
-  PostToolUseFailure, which a hook cannot replace. Background commands and any other extra Bash input are never asked.
+- **Bash is asked about only in the wrapper form** `bash 2>&1 <<'PIIGATE'` / the command / `PIIGATE` /
+  `echo "[exit $?]"` (one per line). The delimiter is quoted, so the command is data to the outer shell. A command
+  with a line equal to `PIIGATE` (blanks around it included) is not the wrapper: it could end the heredoc and run the
+  rest in the outer shell. The command must be plain text by the password window's rules. Text checks are enough: no
+  parser is used. Without the wrapper a failed command's raw output would reach Claude through PostToolUseFailure,
+  which a hook cannot replace. The gate judges the inner command on its own, and a hard denial of the whole line
+  stays hard. The inner commands' stdin is the rest of the heredoc script. Background commands and any other extra
+  Bash input are never asked.
   **Known gap:** a wrapped command killed by Claude Code's Bash time limit fails before the `echo`; what it printed so far
   reaches Claude unfiltered.
 - **Only some tools can be consented.** Edit, Write, NotebookEdit and the other tools whose output the filter does not
