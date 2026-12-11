@@ -397,10 +397,7 @@ class GateConsentTests(ConsentWorld):
 
     def test_file_tools_ask_and_dialog(self):
         path = str(self.root / "sens" / "people.csv")
-        for tool, tool_input in (
-            ("Read", {"file_path": path}),
-            ("Edit", {"file_path": path, "old_string": "a", "new_string": "b"}),
-        ):
+        for tool, tool_input in (("Read", {"file_path": path}),):
             with self.subTest(tool=tool):
                 with _line() as dialog:
                     out = hook_module.gate(self.data(tool=tool, tool_input=tool_input, session=f"s-ft-{tool}"))
@@ -410,6 +407,22 @@ class GateConsentTests(ConsentWorld):
                     out = hook_module.gate(self.data(tool=tool, tool_input=tool_input, mode="auto", session=f"s-ft2-{tool}"))
                     self.assertIsNone(out)
                     dialog.assert_called_once()
+
+    def test_tools_whose_output_is_not_filtered_never_get_consent(self):
+        path = str(self.root / "sens" / "people.csv")
+        cases = [
+            ("Edit", {"file_path": path, "old_string": "a", "new_string": "b"}),
+            ("Write", {"file_path": path, "content": "x"}),
+            ("NotebookEdit", {"notebook_path": path, "new_source": "x"}),
+            ("Glob", {"pattern": "*.csv", "path": str(self.root / "sens")}),
+        ]
+        for tool, tool_input in cases:
+            for mode in ("default", "auto"):
+                with self.subTest(tool=tool, mode=mode), _line() as dialog:
+                    out = hook_module.gate(self.data(tool=tool, tool_input=tool_input, mode=mode, session="s-nf"))
+                    # Edit and NotebookEdit are denied as before; the gate does not judge Write and Glob at all
+                    self.assertEqual(self.decision(out), "deny" if tool in ("Edit", "NotebookEdit") else None)
+                    dialog.assert_not_called()
 
     def test_filter_files_stay_hard_for_file_tools(self):
         data_dir = str(config.data_dir())
@@ -614,11 +627,9 @@ class GateConsentTests(ConsentWorld):
 
     def test_edit_and_notebook_fields_are_shown(self):
         path = str(self.root / "sens" / "people.csv")
-        out, dialog = self.password_gate(
-            tool="Edit", tool_input={"file_path": path, "old_string": "OLDTEXT", "new_string": "NEWTEXT", "replace_all": True}
+        shown = hook_module._shown(
+            "Edit", {"file_path": path, "old_string": "OLDTEXT", "new_string": "NEWTEXT", "replace_all": True}
         )
-        self.assertIsNone(out)
-        shown = dialog.call_args.kwargs["shown"]
         self.assertTrue(shown.startswith(f"Edit {path}"))
         for needle in ("old_string: OLDTEXT", "new_string: NEWTEXT", "replace_all (bool): true"):
             self.assertIn(needle, shown)
@@ -830,6 +841,68 @@ class OutputConsentTests(ConsentWorld):
         self.assertEqual(leaks(text), [])
         self.assertIn("skipped block image", text)
         self.assertNotIn("AAAA", text)
+
+    def test_consent_needs_a_filtered_tool(self):
+        # PostToolUse reaches output_filter only for these tools; the gate and the filter share one set
+        cfg = config.load(str(self.root / "work"))
+        for tool in ("Bash", "Read", "Grep"):
+            self.assertTrue(hook_module.consent_tool(cfg, tool), tool)
+        for tool in ("Edit", "Write", "NotebookEdit", "Glob", "mcp__other__tool"):
+            self.assertFalse(hook_module.consent_tool(cfg, tool), tool)
+
+    def test_consented_read_of_unknown_shapes_is_hidden(self):
+        path = str(self.root / "sens" / "people.csv")
+        data = self.data(session="s-out-11", tool="Read", tool_input={"file_path": path})
+        consent.Store("s-out-11").grant(consent.command_key("s-out-11", "Read", data["tool_input"]))
+        for response in (
+            {"type": "notebook", "file": {"filePath": path, "cells": [{"source": self.record}]}},
+            {"type": "image", "file": {"base64": "QUJD" * 20, "type": "image/png"}},
+            {"type": "pdf", "file": {"filePath": path, "base64": "QUJD" * 20}},
+            {"type": "weird"},
+        ):
+            with self.subTest(type=response.get("type")):
+                text = self.shown(self.post(data, response))
+                self.assertIn("Output hidden", text)
+                self.assertNotIn("QUJD", text)
+                self.assertEqual(leaks(text), [])
+
+    def test_consented_grep_filenames_are_filtered(self):
+        p = self.PATIENT
+        name = f"{p['first_name']}-{p['surname']}.csv"
+        data = self.data(session="s-out-12", tool="Grep", tool_input={"pattern": "x", "path": str(self.root / "sens")})
+        consent.Store("s-out-12").grant(consent.command_key("s-out-12", "Grep", data["tool_input"]))
+        response = {"mode": "files_with_matches", "filenames": [f"/d/{name}"], "numFiles": 1}
+        self.write_user(ENGINE_DOWN)
+        text = self.shown(self.post(data, response))
+        self.assertIn("Output hidden", text)
+        self.assertEqual(leaks(text), [])
+        if not presidio_running():
+            return
+        self.write_user(ENGINE_UP)
+        updated = self.post(data, response)["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertEqual(leaks(json.dumps(updated, ensure_ascii=False)), [])
+        self.assertEqual(updated["numFiles"], 1)
+
+    def test_consented_output_hides_encoded_data(self):
+        import base64
+
+        if not presidio_running():
+            self.skipTest("Presidio is not running")
+        blob = base64.b64encode(self.record.encode()).decode()
+        data = self.data(self.read_cmd, session="s-out-13")
+        consent.Store("s-out-13").grant(consent.command_key("s-out-13", "Bash", data["tool_input"]))
+        text = self.shown(self.post(data, self.bash_response(f"data: {blob}")))
+        self.assertNotIn(blob, text)
+        self.assertEqual(leaks(text), [])
+        self.assertIn("encoded content hidden", text)
+
+    def test_hidden_message_does_not_quote_other_exceptions(self):
+        data = self.data(self.read_cmd, session="s-out-14")
+        consent.Store("s-out-14").grant(consent.command_key("s-out-14", "Bash", data["tool_input"]))
+        with unittest.mock.patch("piigate.text.filter_text", side_effect=ValueError(self.record)):
+            text = self.shown(self.post(data, self.bash_response()))
+        self.assertIn("Output hidden", text)
+        self.assertEqual(leaks(text), [])
 
     def test_not_consented_output_unchanged(self):
         data = self.data("echo hello", session="s-out-5")
