@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -80,8 +81,6 @@ class ConsentTests(unittest.TestCase):
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         old = path.parent / ("0" * 32 + ".json")
         old.write_text("{}", encoding="utf-8")
-        import time
-
         stale = time.time() - 25 * 3600
         os.utime(old, (stale, stale))
         consent.Store("sess-new")
@@ -92,6 +91,47 @@ class ConsentTests(unittest.TestCase):
         self.assertTrue(consent.enabled({}))
         self.assertTrue(consent.enabled({"consent": True}))
         self.assertFalse(consent.enabled({"consent": False}))
+
+    def test_purge_removes_stale_lock_and_tmp_files(self):
+        d = config.data_dir() / "consents"
+        consent.Store("sess-purge")
+        stale = time.time() - 25 * 3600
+        for name in ("a.json.lock", "b.json.deadbeef.tmp", "c.txt"):
+            (d / name).write_text("x", encoding="utf-8")
+            os.utime(d / name, (stale, stale))
+        fresh = d / "fresh.lock"
+        fresh.write_text("x", encoding="utf-8")
+        consent.Store("sess-purge")
+        for name in ("a.json.lock", "b.json.deadbeef.tmp", "c.txt"):
+            self.assertFalse((d / name).exists(), name)
+        self.assertTrue(fresh.exists())
+
+    def test_lock_symlink_is_not_followed(self):
+        store = consent.Store("sess-link-lock")
+        target = TMP / "lock-target"
+        target.write_text("keep", encoding="utf-8")
+        link = store.dir / (store.path.name + ".lock")
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+        with self.assertRaises(OSError):
+            store.grant("k")
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+    def test_tmp_symlink_is_not_followed(self):
+        store = consent.Store("sess-link-tmp")
+        target = TMP / "tmp-target"
+        target.write_text("keep", encoding="utf-8")
+
+        def planted(_n):
+            return "fixed"
+
+        link = store.dir / f"{store.path.name}.fixed.tmp"
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+        with unittest.mock.patch("secrets.token_hex", planted), self.assertRaises(OSError):
+            store.grant("k")
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        link.unlink()
 
 
 def tearDownModule():

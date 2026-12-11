@@ -9,6 +9,8 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
+import stat
 import time
 
 from . import config
@@ -57,15 +59,16 @@ class Store:
 
     def _purge(self) -> None:
         limit = time.time() - FILE_TTL_S
-        for p in self.dir.glob("*.json"):
+        for p in self.dir.iterdir():
             with contextlib.suppress(OSError):
-                if p.stat().st_mtime < limit:
+                st = p.lstat()
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < limit:
                     p.unlink()
 
     @contextlib.contextmanager
     def _locked(self):
         """Yields the state dict; whatever the block leaves in it is written back atomically."""
-        lock_fd = os.open(self.dir / (self.path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        lock_fd = os.open(self.dir / (self.path.name + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             state = self._read()
@@ -93,8 +96,8 @@ class Store:
         }
 
     def _write(self, state: dict) -> None:
-        tmp = self.dir / f"{self.path.name}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp = self.dir / f"{self.path.name}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state, f)
         os.replace(tmp, self.path)
