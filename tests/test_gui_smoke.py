@@ -94,7 +94,7 @@ class TestWindow(unittest.TestCase):
             win.restore_preview("20261211-210200")
         title, _action, diff, make_argv, _done, n = dialog.call_args.args
         self.assertEqual((n, [d["key"] for d in diff]), (1, ["consent"]))
-        self.assertEqual(make_argv("back")[4:], ["restore", "20261211-210200", "consent=true", "--opis", "back"])
+        self.assertEqual(make_argv("back")[5:], ["restore", "20261211-210200", "consent=true", "--opis", "back"])
 
     def test_close_asks_only_with_unsaved_edits(self):
         win = self.window()

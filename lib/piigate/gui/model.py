@@ -11,7 +11,6 @@ import stat
 from piigate import admin, config, consent, project, schema
 
 MAX_BYTES = 2 * 1024 * 1024  # a journal may exceed admin.MAX_JOURNAL by one line
-SUDO = "/usr/bin/sudo"
 
 # --- texts (pl / en) -----------------------------------------------------------------------------------------
 
@@ -298,12 +297,12 @@ def restore_plan(entry_id: str) -> dict:
 
 
 def restore_argv(entry_id: str, expected: list[str], description: str) -> list[str]:
-    return [SUDO, "-k", "-A", project.ADMIN, "restore", entry_id, *expected, "--opis", description]
+    return consent.sudo_argv(project.ADMIN, "restore", entry_id, *expected, "--opis", description)
 
 
 def too_big(n_ops: int, argv: list[str]) -> str | None:
     """A message when the helper would refuse the call (so sudo is not called): too many operations or arguments."""
-    size = sum(len(a.encode("utf-8", "surrogateescape")) for a in argv[4:])
+    size = sum(len(a.encode("utf-8", "surrogateescape")) for a in argv[consent.SUDO_PREFIX_LEN + 1 :])
     if n_ops > admin.MAX_OPS:
         return tr("too_many", n=admin.MAX_OPS)
     if size > admin.MAX_ARGV_BYTES:

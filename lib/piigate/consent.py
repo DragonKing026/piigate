@@ -43,6 +43,11 @@ PASSWORD_MODES = {"auto", "bypassPermissions", None}
 FILE_TTL_S = 24 * 3600
 PENDING_TTL_S = FILE_TTL_S  # safe that long: a pending entry is bound to the tool_use_id of the asked call
 SUDO = "/usr/bin/sudo"
+# `sudo -k -A -- /abs/program …`: the only form rootwhy 3 answers as the askpass program (rootwhy's parse_sudo_cmdline:
+# exactly `-k -A --`, then an absolute normalised path). Without `--` rootwhy refuses ("askpass mode is only for sudo -A")
+# and sudo fails — the 1.1.4 trial on Ubuntu with rootwhy 3.0.1; rootwhy 2 also took the form without `--`.
+SUDO_FLAGS = ["-k", "-A", "--"]
+SUDO_PREFIX_LEN = 1 + len(SUDO_FLAGS)  # argv[SUDO_PREFIX_LEN] is the program
 DIALOG_TIMEOUT_S = 120
 PRECHECK_TIMEOUT_S = 5
 NOPASSWD = "sudo needs no password here (NOPASSWD), so consent cannot be proven"
@@ -191,6 +196,11 @@ def _make_state() -> str | None:
     return state
 
 
+def sudo_argv(program: str, *args: str, sudo: str = SUDO) -> list[str]:
+    """The sudo command line for `run_privileged`: `sudo -k -A -- PROGRAM ARGS…` (SUDO_FLAGS)."""
+    return [sudo, *SUDO_FLAGS, program, *args]
+
+
 def run_privileged(
     argv: list[str],
     description: str,
@@ -205,6 +215,8 @@ def run_privileged(
     A `sudo -k -n true` precheck first: with NOPASSWD the dialog would prove nothing. Returns "granted" (exit 0),
     "refused", "cancelled" or "unavailable" as an `Outcome`; `detail` says why (`capture_stderr`: for "refused" it is the
     last lines of the command's stderr, so a window can show the helper's reason)."""
+    if argv[1:SUDO_PREFIX_LEN] != SUDO_FLAGS or not argv[SUDO_PREFIX_LEN:][:1] or not argv[SUDO_PREFIX_LEN].startswith("/"):
+        raise ValueError(f"not a sudo_argv() command line (rootwhy would refuse it): {argv[:SUDO_PREFIX_LEN + 1]}")
     if need_display and not have_display():
         return Outcome("unavailable", "no screen")
     rootwhy = askpass()
@@ -280,7 +292,7 @@ def confirm_password(
         "/usr/bin/true": "does nothing — only checks your password; its argument is the exact command piigate asks you "
         "to allow"
     }
-    argv = [sudo or SUDO, "-k", "-A", "--", "/usr/bin/true", *([shown] if shown is not None else [])]
+    argv = sudo_argv("/usr/bin/true", *([shown] if shown is not None else []), sudo=sudo or SUDO)
     return run_privileged(argv, description, explain, timeout_s, need_display=need_display)
 
 

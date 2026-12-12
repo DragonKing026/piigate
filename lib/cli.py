@@ -109,7 +109,7 @@ SUDO = "/usr/bin/sudo"
 
 def admin_argv(ops: list[admin.Op], description: str) -> list[str]:
     """The command that changes the system configuration; the rootwhy dialog shows exactly this argv."""
-    return ["/usr/bin/sudo", "-k", "-A", project.ADMIN, "set", *admin.format_ops(ops), "--opis", description]
+    return consent.sudo_argv(project.ADMIN, "set", *admin.format_ops(ops), "--opis", description)
 
 
 def _no_rootwhy(command: str) -> None:
@@ -238,8 +238,8 @@ def _project_approve_system(root: str, current: dict) -> int:
         print("nothing to approve: the project file equals the approved snapshot")
         return 0
     real = os.path.realpath(root)
-    argv = ["/usr/bin/sudo", "-k", "-A", project.ADMIN, "project-approve", real, *expected]
-    if len(expected) > admin.MAX_OPS or sum(len(a.encode("utf-8", "surrogateescape")) for a in argv[3:]) > admin.MAX_ARGV_BYTES:
+    argv = consent.sudo_argv(project.ADMIN, "project-approve", real, *expected)
+    if len(expected) > admin.MAX_OPS or sum(len(a.encode("utf-8", "surrogateescape")) for a in argv[consent.SUDO_PREFIX_LEN :]) > admin.MAX_ARGV_BYTES:
         print(
             f"piigate project approve: too many changes for one approval (at most {admin.MAX_OPS} items and "
             f"{admin.MAX_ARGV_BYTES // 1024} KiB) — approve a smaller change in the project file first.",
@@ -322,7 +322,7 @@ def system_cmd(arg) -> int:
     if not config.system_mode():
         print("piigate system: system mode is not installed (first installation: install/system.sh from a clone of the release tag).", file=sys.stderr)
         return 1
-    return 0 if _run_admin(f"system {sub}", ["/usr/bin/sudo", "-k", "-A", SYSTEM_SH, sub, *rest], what, SYSTEM_EXPLAIN) else 4
+    return 0 if _run_admin(f"system {sub}", consent.sudo_argv(SYSTEM_SH, sub, *rest), what, SYSTEM_EXPLAIN) else 4
 
 
 def settings_cmd(arg) -> int:

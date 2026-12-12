@@ -621,7 +621,7 @@ class TestSystemSnapshots(unittest.TestCase):
         ops = [admin.Op("shell_shadow", "=", "true"), admin.Op("sources.directories", "+=", "/srv/x")]
         self.assertEqual(
             cli_module.admin_argv(ops, "why"),
-            ["/usr/bin/sudo", "-k", "-A", "/opt/piigate/current/bin/piigate-admin", "set",
+            ["/usr/bin/sudo", "-k", "-A", "--", "/opt/piigate/current/bin/piigate-admin", "set",
              "shell_shadow=true", "sources.directories+=/srv/x", "--opis", "why"],
         )
 
@@ -649,7 +649,7 @@ class TestSystemSnapshots(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(
             calls,
-            [["/usr/bin/sudo", "-k", "-A", "/opt/piigate/current/bin/piigate-admin", "project-approve", str(self.proj),
+            [["/usr/bin/sudo", "-k", "-A", "--", "/opt/piigate/current/bin/piigate-admin", "project-approve", str(self.proj),
               "consent-=false", "directories+=/srv/c", "directories-=/srv/b"]],
         )
         self.assertFalse((self.system / "projekty" / f"{project._key(str(self.proj))}.json").read_text().count("/srv/c"))
@@ -685,8 +685,8 @@ class TestSystemSnapshots(unittest.TestCase):
             unittest.mock.patch("sys.stdout", io.StringIO()),
         ):
             self.assertEqual(cli_module.shadow_cmd(arg, {}), 0)
-        self.assertEqual(calls[0][:6], ["/usr/bin/sudo", "-k", "-A", project.ADMIN, "set", "shell_shadow=true"])
-        self.assertEqual(calls[0][6], "--opis")
+        self.assertEqual(calls[0][:7], ["/usr/bin/sudo", "-k", "-A", "--", project.ADMIN, "set", "shell_shadow=true"])
+        self.assertEqual(calls[0][7], "--opis")
         self.assertFalse((self.home / ".config" / "piigate" / "config.json").exists())  # nothing written locally
 
 

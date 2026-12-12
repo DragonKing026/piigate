@@ -389,6 +389,48 @@ def _line(**kw):
     return unittest.mock.patch.object(consent, "confirm_password", **kw)
 
 
+def _rootwhy_accepts(argv: list[str]) -> bool:
+    """rootwhy 3's parse_sudo_cmdline (src/modes.rs): it answers as askpass only for `sudo -k -A -- /abs/normalised …`."""
+    return (
+        len(argv) >= 5
+        and os.path.basename(argv[0]) == "sudo"
+        and argv[1:4] == ["-k", "-A", "--"]
+        and argv[4].startswith("/")
+        and os.path.normpath(argv[4]) == argv[4]
+    )
+
+
+class SudoFormTests(unittest.TestCase):
+    """Every command piigate runs through sudo with the rootwhy dialog has the one form rootwhy 3 accepts (1.1.4 trial:
+    `piigate system update` without `--` — "rootwhy: askpass mode is only for sudo -A", sudo failed)."""
+
+    def test_every_builder_has_the_rootwhy_form(self):
+        import cli
+        from piigate import admin
+        from piigate.gui import model
+
+        for argv in (
+            consent.sudo_argv("/usr/bin/true"),
+            cli.admin_argv(admin.parse_ops(["consent=true"]), "x"),
+            model.restore_argv("20261211-210200", ["consent=true"], "x"),
+        ):
+            self.assertTrue(_rootwhy_accepts(argv), argv)
+
+    def test_run_privileged_refuses_another_form(self):
+        with self.assertRaises(ValueError):
+            consent.run_privileged(["/usr/bin/sudo", "-k", "-A", "/usr/bin/true"], "x", {})
+
+    def test_no_command_line_built_by_hand(self):
+        """`-k -A` is spelled only in consent.SUDO_FLAGS; everything else calls consent.sudo_argv."""
+        hits = [
+            f"{p.relative_to(ROOT)}:{n}"
+            for p in sorted((ROOT / "lib").rglob("*.py"))
+            for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
+            if '"-k", "-A"' in line and not line.startswith("SUDO_FLAGS")
+        ]
+        self.assertEqual(hits, [])
+
+
 class ConsentWorld(unittest.TestCase):
     """A synthetic directory tree, a user config and request builders shared by the gate and filter tests."""
 

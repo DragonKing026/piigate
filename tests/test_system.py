@@ -1220,7 +1220,7 @@ class SystemCommand(unittest.TestCase):
             unittest.mock.patch.object(cli, "_run_admin", return_value=True) as run,
         ):
             self.assertEqual(cli.main(argv), 0)
-            self.assertEqual(run.call_args.args[1], ["/usr/bin/sudo", "-k", "-A", "/opt/piigate/current/install/system.sh", "update", "1.2.3", "a" * 64])
+            self.assertEqual(run.call_args.args[1], ["/usr/bin/sudo", "-k", "-A", "--", "/opt/piigate/current/install/system.sh", "update", "1.2.3", "a" * 64])
             self.assertEqual(cli.main(["system", "update", "1.2.3", "short"]), 2)
             self.assertEqual(cli.main(["system", "install"]), 2)
 

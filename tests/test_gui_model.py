@@ -187,20 +187,20 @@ class TestSystemFiles(unittest.TestCase):
 
 class TestLimits(unittest.TestCase):
     def test_too_many_ops(self):
-        argv = ["sudo", "-k", "-A", "admin", "set"] + [f"consent={i}" for i in range(admin.MAX_OPS + 1)]
-        self.assertIn(str(admin.MAX_OPS), model.too_big(len(argv) - 5, argv))
+        argv = ["sudo", "-k", "-A", "--", "/admin", "set"] + [f"consent={i}" for i in range(admin.MAX_OPS + 1)]
+        self.assertIn(str(admin.MAX_OPS), model.too_big(len(argv) - 6, argv))
 
     def test_big_argv(self):
-        argv = ["sudo", "-k", "-A", "admin", "set", "x" * (admin.MAX_ARGV_BYTES + 1)]
+        argv = ["sudo", "-k", "-A", "--", "/admin", "set", "x" * (admin.MAX_ARGV_BYTES + 1)]
         self.assertIsNotNone(model.too_big(1, argv))
 
     def test_ok(self):
-        self.assertIsNone(model.too_big(2, ["sudo", "-k", "-A", "admin", "set", "a=1", "b=2"]))
+        self.assertIsNone(model.too_big(2, ["sudo", "-k", "-A", "--", "/admin", "set", "a=1", "b=2"]))
 
     def test_restore_argv(self):
         argv = model.restore_argv("20261211-210200", ["consent=true"], "back")
-        self.assertEqual(argv[:3], ["/usr/bin/sudo", "-k", "-A"])
-        self.assertEqual(argv[4:], ["restore", "20261211-210200", "consent=true", "--opis", "back"])
+        self.assertEqual(argv[:4], ["/usr/bin/sudo", "-k", "-A", "--"])
+        self.assertEqual(argv[5:], ["restore", "20261211-210200", "consent=true", "--opis", "back"])
 
     def test_description_checked_like_the_helper(self):
         self.assertIsNone(model.description_problem("new client — exports"))
@@ -271,7 +271,7 @@ class TestCountsAndEffects(unittest.TestCase):
             self.assertNotIn("off", model.effect(by["sources.content_check.enabled"])["en"])
 
     def test_limit_message_mentions_operations(self):
-        argv = ["sudo", "-k", "-A", "admin", "set"] + ["x=1"] * 30
+        argv = ["sudo", "-k", "-A", "--", "/admin", "set"] + ["x=1"] * 30
         with unittest.mock.patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8"}):
             self.assertIn("operations", model.too_big(30, argv))
 
