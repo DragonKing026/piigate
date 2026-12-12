@@ -320,7 +320,10 @@ class Installer(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(dir=TMP))
         self.home = Path(tempfile.mkdtemp(dir=TMP))
         self.tars = {"9.9.9": release_tar("9.9.9"), "9.9.10": release_tar("9.9.10"), "9.9.11": release_tar("9.9.11")}
-        self.rootwhy = {"rootwhy": b"binary", "rootwhy-gtk": b"gtk-binary"}
+        arch = os.uname().machine
+        # rootwhy 3 layout: one binary per architecture; the other architecture's must never be taken
+        self.rootwhy = {f"rootwhy-linux-{arch}": b"binary", f"rootwhy-gtk-linux-{arch}": b"gtk-binary",
+                        "rootwhy-linux-otherarch": b"wrong-arch", "rootwhy-gtk-linux-otherarch": b"wrong-arch"}
         self.user = system.User(UID, GID, str(self.home))
         for p in (
             unittest.mock.patch.object(system, "ROOT_UID", UID),
@@ -460,10 +463,27 @@ class Installer(unittest.TestCase):
 
         def bad(url, limit):
             data = real(url, limit)
-            return b"tampered" if url.endswith("/rootwhy-gtk") else data
+            return b"tampered" if "/rootwhy-gtk-linux-" in url else data
 
         with unittest.mock.patch.object(system, "_download", bad):
             self.assertEqual(self.install(), 1)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_rootwhy_installed_from_the_architecture_binaries(self):
+        self.assertEqual(self.install(), 0)
+        self.assertEqual((self.root / "usr/local/bin/rootwhy").read_bytes(), b"binary")
+        self.assertEqual((self.root / "usr/local/bin/rootwhy-gtk").read_bytes(), b"gtk-binary")
+        self.assertFalse(any("otherarch" in url for url in self.downloads))
+
+    def test_rootwhy_2_single_binary_still_installs(self):
+        self.rootwhy = {"rootwhy": b"binary"}
+        self.assertEqual(self.install(), 0)
+        self.assertEqual((self.root / "usr/local/bin/rootwhy").read_bytes(), b"binary")
+        self.assertFalse((self.root / "usr/local/bin/rootwhy-gtk").exists())
+
+    def test_rootwhy_release_without_this_architecture_aborts(self):
+        self.rootwhy = {"rootwhy-linux-otherarch": b"wrong-arch"}
+        self.assertEqual(self.install(), 1)
         self.assertEqual(os.listdir(self.root), [])
 
     def test_rootwhy_version_needed_when_absent(self):

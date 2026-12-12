@@ -586,15 +586,18 @@ def _fetch_rootwhy(version: str) -> dict[str, bytes]:
         parts = line.split()
         if len(parts) == 2 and SHA_RE.fullmatch(parts[0]):
             sums[parts[1].lstrip("*")] = parts[0]
-    if "rootwhy" not in sums:
-        raise InstallError("the rootwhy release has no rootwhy in its SHA256SUMS")
+    arch = os.uname().machine
     found = {}
     for name in ("rootwhy", "rootwhy-gtk"):
-        if name not in sums:
+        # rootwhy 3 publishes one binary per architecture (rootwhy-linux-x86_64); rootwhy 2 had a single `rootwhy`
+        asset = next((a for a in (f"{name}-linux-{arch}", name) if a in sums), None)
+        if asset is None:
+            if name == "rootwhy":
+                raise InstallError(f"the rootwhy release has no rootwhy for {arch} in its SHA256SUMS")
             continue
-        data = _download(ROOTWHY_URL.format(version=version, name=name), MAX_BINARY)
-        if hashlib.sha256(data).hexdigest() != sums[name]:
-            raise InstallError(f"{name}: sha256 differs from the release's SHA256SUMS")
+        data = _download(ROOTWHY_URL.format(version=version, name=asset), MAX_BINARY)
+        if hashlib.sha256(data).hexdigest() != sums[asset]:
+            raise InstallError(f"{asset}: sha256 differs from the release's SHA256SUMS")
         found[name] = data
     return found
 
