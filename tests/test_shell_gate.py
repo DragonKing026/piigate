@@ -4,6 +4,7 @@ The data are synthetic: a throw-away directory with a dummy sensitive directory.
 """
 
 import ast
+import fcntl
 import os
 import re
 import sys
@@ -755,6 +756,9 @@ class TestWordValuesAgainstARealShell(Base):
                     self.assertIsNotNone(self.ast(dialect).bash("x=../Sens; cat " + word), (word, dialect))
 
 
+@unittest.skipUnless(
+    hasattr(os, "memfd_create") and hasattr(fcntl, "F_ADD_SEALS"), "this Python cannot seal a memfd (e.g. a uv-managed build)"
+)
 class TestSealedBinary(Base):
     def test_no_fallback_to_the_file_when_the_seal_fails(self):
         from unittest import mock

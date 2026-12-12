@@ -3,6 +3,7 @@
 The old gate decides; the shadow only counts — in a forked child, with a hard time budget, and WITHOUT any content of the
 command. Everything here is synthetic."""
 
+import fcntl
 import json
 import os
 import statistics
@@ -347,6 +348,8 @@ class TestShadow(unittest.TestCase):
         names = sorted(p.name for p in Path(shadow.path()).parent.iterdir())
         self.assertEqual([n for n in names if n not in (shadow.FILE + ".lock",)], [])
 
+    @unittest.skipUnless(hasattr(os, "memfd_create") and hasattr(fcntl, "F_ADD_SEALS"),
+                         "this Python cannot seal a memfd (e.g. a uv-managed build)")
     def test_memfd_asks_for_exec_and_falls_back_on_einval(self):
         calls = []
         real = os.memfd_create
