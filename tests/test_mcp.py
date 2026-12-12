@@ -23,6 +23,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# Git in the tests must never read the user's or the system's git config (signing through an agent would block forever).
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+
 TESTS_DIR = Path(__file__).resolve().parent
 ROOT = TESTS_DIR.parent
 sys.path.insert(0, str(ROOT / "lib"))

@@ -17,6 +17,10 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+# Git in the tests must never read the user's or the system's git config (signing through an agent would block forever).
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+
 TESTS_DIR = Path(__file__).resolve().parent
 ROOT = TESTS_DIR.parent
 sys.path.insert(0, str(ROOT / "lib"))
@@ -4415,6 +4419,24 @@ class TestContentNotNames(unittest.TestCase):
             with self.subTest(command):
                 self.assertIsNotNone(b.bash(command))
         self.assertIsNone(b.bash("git commit -m 'about PIIGATE_DATA_DIR and piigate/map'"))
+
+
+class TestGitIsolation(unittest.TestCase):
+    """The tests' git ignores the user's global config (a signing agent would block commits forever)."""
+
+    def test_commit_ignores_a_global_config_that_signs(self):
+        home = Path(tempfile.mkdtemp(dir=TMP))
+        (home / ".gitconfig").write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /bin/false\n", encoding="utf-8")
+        repo = home / "repo"
+        base = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / "xdg")}
+        cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*cmd, "init", "-q", str(repo)], check=True, env=base, capture_output=True, timeout=30)
+        commit = [*cmd, "commit", "-q", "--allow-empty", "-m", "x"]
+        done = subprocess.run(commit, cwd=repo, env=base, capture_output=True, timeout=30, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)  # the process environment carries the isolation
+        open_env = {k: v for k, v in base.items() if k not in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
+        control = subprocess.run(commit, cwd=repo, env=open_env, capture_output=True, timeout=30, check=False)
+        self.assertNotEqual(control.returncode, 0)  # without it the fake config would break the commit
 
 
 class TestWorktreeDataDirs(unittest.TestCase):

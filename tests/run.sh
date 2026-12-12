@@ -5,6 +5,8 @@
 # the test with a local model.
 set -euo pipefail
 [[ ${1:-} == --help || ${1:-} == -h ]] && { sed -n 2,6p "$0"; exit 0; }
+# git in the tests must not read the user's or the system's git config (commit signing would block forever)
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ ${1:-} == --db ]] && export PIIGATE_TEST_DB=1
 presidio="${PIIGATE_PRESIDIO_URL:-http://127.0.0.1:8719}"
