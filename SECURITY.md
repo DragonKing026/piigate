@@ -38,7 +38,10 @@ that account controls: files in your home directory, environment variables (also
 
 What is out of its reach there:
 
-- the code (`/opt/piigate`) and with it the hook scripts;
+- the code (`/opt/piigate`) and with it the hook scripts. After `piigate system uninstall` only a root-owned stub stays
+  there (hooks that exit 0, no MCP server, no config read) so that sessions opened earlier keep running; it protects
+  nothing and does not switch system mode on (that is `/etc/piigate/config.json`). `/reload-plugins`, then
+  `sudo rm -r /opt/piigate`;
 - the settings (`/etc/piigate/config.json`) and the history of their changes;
 - the project snapshots (`/etc/piigate/projekty`): the polkit action adds a project's filters without a password in an
   active local session — only additions, only for a project that you own — and removals need the password;

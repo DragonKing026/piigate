@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -928,8 +929,9 @@ class Installer(unittest.TestCase):
         self.assertEqual(restored, json.loads((next(r.glob("etc/piigate.uninstalled-*")) / "config.json").read_text()))
         self.assertFalse((r / "etc/piigate").exists())
         self.assertTrue((next(r.glob("etc/piigate.uninstalled-*")) / "historia/dziennik.jsonl").is_file())
-        for rel in (system.MANAGED_FILE, system.POLICY_FILE, system.WRAPPER_FILE, system.DESKTOP_FILE, system.OLD_DESKTOP_FILE, system.ICON_FILE, "opt/piigate"):
+        for rel in (system.MANAGED_FILE, system.POLICY_FILE, system.WRAPPER_FILE, system.DESKTOP_FILE, system.OLD_DESKTOP_FILE, system.ICON_FILE):
             self.assertFalse(os.path.lexists(r / rel), rel)
+        self.assertFalse(os.path.lexists(r / "opt/piigate/9.9.9"))
         self.assertTrue((r / "usr/local/bin/rootwhy").is_file())  # shared tool stays
 
     def test_uninstall_keeps_an_existing_user_config(self):
@@ -954,6 +956,74 @@ class Installer(unittest.TestCase):
         os.symlink(real, self.root / "opt/piigate")
         self.assertEqual(system.uninstall(self.root, user=self.user), 1)
         self.assertTrue((real / "9.9.9").is_dir())
+
+    # -- uninstall leaves a harmless stub plugin: sessions started in system mode still run their loaded hooks
+    def stub_files(self) -> list[str]:
+        hooks = json.loads((Path(__file__).resolve().parent.parent / "hooks/hooks.json").read_text())["hooks"]
+        prefix = "${CLAUDE_PLUGIN_ROOT}/"
+        rels = {h["command"].removeprefix(prefix) for groups in hooks.values() for g in groups for h in g["hooks"]}
+        self.assertTrue(rels and all("${" not in r for r in rels))
+        return sorted(rels | {"bin/piigate"})
+
+    def test_uninstall_leaves_a_stub_plugin_the_loaded_hooks_can_run(self):
+        import subprocess
+
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(system.uninstall(self.root, user=self.user), 0)
+        base = self.root / "opt/piigate"
+        self.assertEqual(sorted(os.listdir(base)), ["current", "removed"])
+        self.assertEqual(os.readlink(base / "current"), "removed")
+        self.assertEqual(os.listdir(base / "removed/.claude-plugin"), ["plugin.json"])
+        manifest = json.loads((base / "current/.claude-plugin/plugin.json").read_text())
+        self.assertEqual(manifest["name"], "piigate")
+        self.assertEqual(manifest["version"], "0.0.0-removed")
+        self.assertNotIn("mcpServers", manifest)
+        self.assertFalse((base / "removed/.mcp.json").exists())
+        for rel in self.stub_files():
+            path = base / "current" / rel
+            st = os.lstat(path)
+            self.assertTrue(stat.S_ISREG(st.st_mode), rel)
+            self.assertEqual((st.st_uid, stat.S_IMODE(st.st_mode)), (UID, 0o755), rel)
+        for dirpath, dirnames, filenames in os.walk(base / "removed"):
+            for name in dirnames + filenames:
+                p = os.path.join(dirpath, name)
+                self.assertFalse(os.path.islink(p), p)
+            self.assertEqual(stat.S_IMODE(os.lstat(dirpath).st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(os.lstat(base / "current/.claude-plugin/plugin.json").st_mode), 0o644)
+        for rel in self.stub_files():
+            if rel == "bin/piigate":
+                continue
+            r = subprocess.run([base / "current" / rel, "gate"], input=b"", capture_output=True, timeout=20, check=False)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""), rel)
+
+    def test_stub_is_not_a_system_install(self):
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(system.uninstall(self.root, user=self.user), 0)
+        self.assertFalse(system.any_installed(self.root))
+
+    def test_install_after_uninstall_replaces_the_stub(self):
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(system.uninstall(self.root, user=self.user), 0)
+        self.assertEqual(self.install(), 0)
+        base = self.root / "opt/piigate"
+        self.assertEqual(os.readlink(base / "current"), "9.9.9")
+        self.assertEqual(sorted(os.listdir(base)), ["9.9.9", "current"])
+        self.assertTrue(system.any_installed(self.root))
+
+    def test_uninstall_tells_about_reload_stub_and_the_user_backup(self):
+        import contextlib
+        import io
+
+        self.user_file(".config/piigate/config.json", json.dumps({"consent": True}))
+        self.assertEqual(self.install(), 0)
+        self.assertTrue((self.home / ".config/piigate" / system.BACKUP_NAME).exists())
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+            self.assertEqual(system.uninstall(self.root, user=self.user), 0)
+        text = out.getvalue()
+        self.assertIn("/reload-plugins", text)
+        self.assertIn("sudo rm -r /opt/piigate", text)
+        self.assertIn(system.BACKUP_NAME, text)
 
 
 class SystemMain(unittest.TestCase):

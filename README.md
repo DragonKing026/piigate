@@ -234,9 +234,13 @@ several smaller saves in the window (or `piigate-admin set` calls). Texts are Po
   `historia/dziennik.jsonl` says what each change was) — then run `piigate status`. It reports the settings as changed
   outside the window until your next save in the window records them;
 - `piigate system uninstall` renames `/etc/piigate` to `/etc/piigate.uninstalled-<time>` (history kept), gives the
-  configuration back to you (when you have no file of your own), and removes `/opt/piigate`, the polkit policy, the
-  project-add wrapper, the desktop entry, its icon and the managed entry.
-  rootwhy stays.
+  configuration back to you (when you have no file of your own), and removes the installed versions, the polkit policy,
+  the project-add wrapper, the desktop entry, its icon and the managed entry. rootwhy stays.
+  `/opt/piigate` stays with an empty stub plugin (`current` → `removed`, hooks that only exit 0): Claude Code sessions
+  opened while system mode was on have its hooks loaded and would refuse every tool call without it. Run `/reload-plugins`
+  in them (or restart them), then `sudo rm -r /opt/piigate`. Your settings from before the installation stay in
+  `~/.config/piigate/config.json.przed-438` (including what the installer did not migrate); to use them, `mv` that file over
+  `config.json`. A later `install` replaces the stub.
 
 **Good to know:**
 

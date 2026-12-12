@@ -227,7 +227,14 @@ def _overlay_check() -> Check | None:
 def any_installed(root_prefix: Path = Path("/")) -> bool:
     """Is any system file there (so `status` prints the section even for a half-done install)?"""
     root = Path(root_prefix)
-    return any(os.path.lexists(root / p) for p in ("etc/piigate", MANAGED_FILE, "opt/piigate"))
+    if any(os.path.lexists(root / p) for p in ("etc/piigate", MANAGED_FILE)):
+        return True
+    try:  # /opt/piigate holding only what uninstall leaves is not an installation
+        return bool(set(os.listdir(root / "opt/piigate")) - {"current", STUB_DIR})
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def checks(root_prefix: Path = Path("/")) -> list[Check]:
@@ -281,6 +288,22 @@ DESKTOP_FILE = f"usr/share/applications/{APP_ID}.desktop"
 OLD_DESKTOP_FILE = "usr/share/applications/piigate-settings.desktop"  # 1.1.1 and earlier: not matched by the window's app id
 ICON_FILE = f"usr/share/icons/hicolor/scalable/apps/{APP_ID}.svg"
 BACKUP_NAME = "config.json.przed-438"
+# What `uninstall` leaves at /opt/piigate/current: Claude Code sessions started in system mode have this plugin's hooks
+# loaded (the gate fails closed), and they run ${CLAUDE_PLUGIN_ROOT}/<file> on every tool call. With the directory gone
+# every call is refused until /reload-plugins; so a stub with the same files, which allow and do nothing, stays.
+# Keep the file list equal to the commands in hooks/hooks.json (a test compares them).
+STUB_DIR = "removed"
+STUB_VERSION = "0.0.0-removed"
+STUB_HOOK = b"#!/bin/sh\nexit 0\n"
+STUB_FILES = (
+    ("hooks/run.sh", STUB_HOOK, 0o755),
+    ("hooks/link.sh", STUB_HOOK, 0o755),
+    ("bin/piigate", b"#!/bin/sh\necho 'piigate: system mode was removed' >&2\nexit 1\n", 0o755),
+    (".claude-plugin/plugin.json", (json.dumps({
+        "name": "piigate", "version": STUB_VERSION,
+        "description": "piigate system mode was removed; this empty plugin only lets sessions opened before that keep running. "
+                       "Run /reload-plugins, then remove /opt/piigate."}, indent=2) + "\n").encode(), 0o644),
+)  # fmt: skip
 # The entry points: POSIX trampolines in the repository (user mode starts them through any /bin/sh), but in the installed
 # copy they start as `#!/bin/bash -p` — a /bin/sh would honour SHELLOPTS/PS4 from the user's environment before the
 # trampoline can do anything (`noexec` = a hook that prints nothing). System mode needs /bin/bash anyway.
@@ -540,6 +563,21 @@ def _flip_current(root: Path, version: str) -> None:
     os.symlink(version, tmp)  # relative: the same link works under a test prefix
     os.lchown(tmp, ROOT_UID, -1)
     os.rename(tmp, link)
+
+
+def _write_stub(root: Path) -> None:
+    """The stub plugin at opt/piigate/removed, `current` → removed (see STUB_FILES)."""
+    dest = root / "opt/piigate" / STUB_DIR
+    if os.path.lexists(dest):
+        shutil.rmtree(dest)
+    for rel in {str(PurePosixPath(r).parent) for r, _, _ in STUB_FILES}:
+        _mkdirs(root, f"opt/piigate/{STUB_DIR}/{rel}", strict=False)
+    for rel, data, mode in STUB_FILES:
+        _write(root, f"opt/piigate/{STUB_DIR}/{rel}", data, mode)
+        _chown(dest / rel)
+    for dirpath, _, _ in os.walk(dest, followlinks=False):
+        _chown(dirpath)
+    _flip_current(root, STUB_DIR)
 
 
 def _current_version(root: Path) -> str | None:
@@ -1005,6 +1043,9 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
             _mkdirs(root, "etc/claude-code/managed-settings.d")
             _install_support_files(root, dest)
             _flip_current(root, version)
+            stub = root / "opt/piigate" / STUB_DIR
+            if os.path.lexists(stub):  # what an earlier uninstall left
+                shutil.rmtree(stub)
             _mkdirs(root, "etc/piigate/projekty", strict=False)
             _write_snapshots(snapshots, report)
             if raw is not None and user is not None:
@@ -1152,11 +1193,21 @@ def uninstall(root_prefix: Path = Path("/"), *, user: User | None = None) -> int
         with contextlib.suppress(OSError):
             os.rmdir(root / WRAPPER_DIR)
         if os.path.lexists(base):
-            shutil.rmtree(base)
+            for entry in os.listdir(base):
+                if os.path.islink(base / entry) or not os.path.isdir(base / entry):
+                    os.unlink(base / entry)
+                else:
+                    shutil.rmtree(base / entry)
+        _write_stub(root)
         _say("piigate system mode removed (rootwhy stays).")
         _say(f"  {note}")
         if kept is not None:
             _say(f"  history and settings kept in /{kept.relative_to(root)}")
+        if user is not None and os.path.lexists(Path(user.home) / ".config/piigate" / BACKUP_NAME):
+            _say(f"  ~/.config/piigate/{BACKUP_NAME} holds your settings from before the installation (including those that were not "
+                 f"migrated); to go back to them: mv ~/.config/piigate/{BACKUP_NAME} ~/.config/piigate/config.json (replaces the file there)")  # fmt: skip
+        _say("  Claude Code sessions opened while system mode was on still run its hooks: an empty plugin stays in /opt/piigate "
+             "so they keep working. Run /reload-plugins in each of them (or restart them), then: sudo rm -r /opt/piigate")  # fmt: skip
         return 0
     except (InstallError, OSError) as e:
         _say(f"piigate system uninstall: {e if isinstance(e, InstallError) else f'{type(e).__name__}: {e.strerror or e}'}")

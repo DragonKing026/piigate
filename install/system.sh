@@ -24,6 +24,10 @@ case $command in
             echo "piigate system: /opt/piigate is not trusted (not root's, or writable, or has symlinks) — not running it" >&2
             exit 1
         fi
+        [[ -f $installed/lib/system_main.py ]] || {
+            echo "piigate system: system mode is not installed (only the empty stub of an earlier uninstall is left: sudo rm -r /opt/piigate)" >&2
+            exit 1
+        }
         exec /usr/bin/python3 -I -B "$installed/lib/system_main.py" uninstall
         ;;
     install | update)
