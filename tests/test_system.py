@@ -153,6 +153,20 @@ class SystemChecks(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         self.assertIn("falls back to ~/Documents", failed[0])
 
+    def test_parent_directory_group_writable(self):
+        for rel in system.PARENT_DIRS:
+            os.chmod(self.root / rel, 0o775)
+            self.assertTrue(any(t.startswith("/" + rel) for t in self.failed()), rel)
+            os.chmod(self.root / rel, 0o755)
+        self.assertEqual(self.failed(), [])
+
+    def test_documents_invalid_value(self):
+        for bad in ("relative/dir", 5, ["/x"]):
+            data = json.dumps({"paths": {"documents": bad}}).encode()
+            put(self.root / "etc/piigate/config.json", data, 0o644)
+            self.log({"id": "9", "sha256": hashlib.sha256(data).hexdigest()})
+            self.assertTrue(any("invalid paths.documents" in t for t in self.failed()), bad)
+
     def test_overlay_in_system_mode(self):
         report = {"system": True, "ignored": ["sources.extensions: would weaken the system setting"], "error": None}
         with (

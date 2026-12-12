@@ -103,6 +103,58 @@ class TestSystemConfig(unittest.TestCase):
         config.load()
         self.assertEqual(len(config.load_report()["ignored"]), 2)
 
+    def guarded_load(self):
+        import signal
+
+        def boom(*_):
+            raise AssertionError("config.load() hung")
+
+        old = signal.signal(signal.SIGALRM, boom)
+        signal.alarm(10)
+        try:
+            return config.load(), config.load_report()
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+
+    def test_overlay_fifo_does_not_hang(self):
+        self.write_system({})
+        folder = config.config_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(folder / "config.json")
+        _, report = self.guarded_load()
+        self.assertTrue(any("not a regular file" in i for i in report["ignored"]), report)
+
+    def test_overlay_symlink_to_dev_zero_is_bounded(self):
+        self.write_system({})
+        folder = config.config_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        os.symlink("/dev/zero", folder / "config.json")
+        _, report = self.guarded_load()
+        self.assertTrue(any("not a regular file" in i for i in report["ignored"]), report)
+
+    def test_overlay_over_the_cap(self):
+        self.write_system({})
+        self.write_user('{"_pad": "' + "x" * config.MAX_CONFIG_BYTES + '"}')
+        _, report = self.guarded_load()
+        self.assertTrue(any("larger than" in i for i in report["ignored"]), report)
+
+    def test_overlay_symlink_to_regular_file_is_followed(self):
+        self.write_system({"sources": {"directories": ["/srv/a"]}})
+        folder = config.config_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        real = self.home / "dotfiles-config.json"
+        real.write_text(json.dumps({"sources": {"directories": ["/srv/b"]}}), encoding="utf-8")
+        os.symlink(real, folder / "config.json")
+        cfg, report = self.guarded_load()
+        self.assertIn("/srv/b", cfg["sources"]["directories"])
+        self.assertEqual(report["ignored"], [])
+
+    def test_system_file_fifo_is_an_error(self):
+        os.mkfifo(self.system / "config.json")
+        with self.assertRaises(Exception):  # noqa: B017 — FilterError, and above all: it returns
+            self.guarded_load()
+
     def test_overlay_bad_json_ignored(self):
         self.write_system({"consent": True})
         self.write_user("{")

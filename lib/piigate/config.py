@@ -72,11 +72,30 @@ def _check_owner() -> None:
             raise ValueError(f"{path.name or path}: must be owned by root and not writable by group or others")
 
 
+MAX_CONFIG_BYTES = 1024 * 1024  # a configuration file larger than this is an error, never read whole
+
+
 def _read_json_object(path: Path) -> dict:
-    """The JSON object in `path`; ValueError (also for OSError, bad UTF-8, a non-object) with a short reason."""
+    """The JSON object in `path`; ValueError (also for OSError, bad UTF-8, a non-object) with a short reason.
+    Opened non-blocking and only when it is a regular file (a FIFO would hang, /dev/zero would eat memory); a symlink to
+    a regular file is fine. At most MAX_CONFIG_BYTES are read."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"{path.name}: not a regular file")
+            raw = b""
+            while len(raw) <= MAX_CONFIG_BYTES:
+                chunk = os.read(fd, MAX_CONFIG_BYTES + 1 - len(raw))
+                if not chunk:
+                    break
+                raw += chunk
+        finally:
+            os.close(fd)
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise ValueError(f"{path.name}: larger than {MAX_CONFIG_BYTES} bytes")
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
         raise ValueError(f"{path.name}: {type(e).__name__}") from None
     if not isinstance(data, dict):
         raise ValueError(f"{path.name}: a JSON object expected")
@@ -186,7 +205,7 @@ def _load_base() -> dict:
         raise FilterError(f"{_report['error']} — denying everything (deny by default); an administrator must fix it") from None
     cfg = _merge(cfg, system)
     user_cfg = config_dir() / "config.json"
-    if user_cfg.is_file():
+    if user_cfg.exists():  # a FIFO or device is refused by _read_json_object, not skipped
         try:
             overlay = _read_json_object(user_cfg)
         except ValueError as e:
@@ -423,6 +442,17 @@ DEFAULT_ANONYMIZED = DOCUMENTS + "/piigate/Anonymized-data"
 _documents_cache: tuple = (None, "")
 
 
+def check_documents_value(value) -> str:
+    """The `paths.documents` rule: a string, "" (unset), "~", "~/…" or an absolute path; returns it with ~ expanded."""
+    if not isinstance(value, str):
+        raise ValueError("paths.documents: a string expected")
+    if value == "~" or value.startswith("~/"):
+        value = home_dir() + value[1:]
+    if value and not os.path.isabs(value):
+        raise ValueError("paths.documents: an absolute path or ~/… expected")
+    return value
+
+
 def _system_documents() -> str:
     """`paths.documents` of the system file (re-read when the file changes); "" when unset. A value that cannot be
     used (or an unreadable file) is an error — never a silent fallback to ~/Documents."""
@@ -434,12 +464,7 @@ def _system_documents() -> str:
         key = (str(SYSTEM_DIR), st.st_mtime_ns, st.st_size, st.st_ino)
         if _documents_cache[0] != key:
             value = (_read_json_object(SYSTEM_DIR / "config.json").get("paths") or {}).get("documents", "")
-            if not isinstance(value, str):
-                raise ValueError("paths.documents: a string expected")
-            if value == "~" or value.startswith("~/"):
-                value = home_dir() + value[1:]
-            if value and not os.path.isabs(value):
-                raise ValueError("paths.documents: an absolute path or ~/… expected")
+            value = check_documents_value(value)
             _documents_cache = (key, value)
         return _documents_cache[1]
     except (OSError, ValueError) as e:

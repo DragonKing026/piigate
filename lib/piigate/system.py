@@ -22,6 +22,10 @@ MANAGED_FILE = "etc/claude-code/managed-settings.d/50-piigate.json"
 PINNED_ENV = ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "BASH_ENV", "ENV")
 
 
+# Directories whose write access would let someone replace the installed files.
+PARENT_DIRS = ("opt/piigate", "etc/claude-code/managed-settings.d", "usr/local/bin")
+
+
 @dataclass
 class Check:
     ok: bool
@@ -120,6 +124,10 @@ def _documents_check(root: Path) -> Check:
         value = (json.loads(_read(root / "etc/piigate/config.json")).get("paths") or {}).get("documents", "")
     except (OSError, ValueError, AttributeError):
         return Check(False, _t("nie można odczytać paths.documents", "cannot read paths.documents"))
+    try:
+        value = config.check_documents_value(value)
+    except ValueError as e:
+        return Check(False, _t(f"niepoprawne paths.documents ({e})", f"invalid paths.documents ({e})"))
     if value:
         return Check(True, _t("paths.documents ustawione", "paths.documents is set"))
     return Check(False, _t("paths.documents puste: {documents} wraca do ~/Documents", "paths.documents is empty: {documents} falls back to ~/Documents"))
@@ -188,6 +196,7 @@ def any_installed(root_prefix: Path = Path("/")) -> bool:
 def checks(root_prefix: Path = Path("/")) -> list[Check]:
     root = Path(root_prefix)
     out = [
+        *(_file_check(root / p, "/" + p, stat.S_ISDIR) for p in PARENT_DIRS),
         _file_check(root / "etc/piigate", "/etc/piigate", stat.S_ISDIR),
         _file_check(root / "etc/piigate/config.json", "/etc/piigate/config.json", stat.S_ISREG),
         _content_check(root),
