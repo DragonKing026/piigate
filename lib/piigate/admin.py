@@ -30,8 +30,8 @@ Every journal id is unique (reserved as `historia/<id>.json` with O_EXCL; projec
 Every free-text value (argv values, --opis, paths, JSON strings) passes `_printable`: the dialog must not be spoofable.
 
 Layout under SYSTEM_DIR: `config.json` (0644, overrides only), `projekty/<key>.json` (0644, snapshots),
-`historia/<YYYYmmdd-HHMMSS>[-N].json` (0600, the configuration as it was BEFORE the change) and `historia/dziennik.jsonl`
-(0644, one JSON line per config change, with the sha256 of the written config.json) and `historia/projekty.jsonl` (project-add/approve, ids `p-…`, own rotation). SYSTEM_DIR is 0755, `projekty/` 0755, `historia/` 0755 (the user reads the journals without a password; the saved configurations stay 0600). A lock file serialises writers.
+`historia/<YYYYmmdd-HHMMSS>[-N].json` (0644, the configuration as it was BEFORE the change) and `historia/dziennik.jsonl`
+(0644, one JSON line per config change, with the sha256 of the written config.json) and `historia/projekty.jsonl` (project-add/approve, ids `p-…`, own rotation). SYSTEM_DIR is 0755, `projekty/` 0755, `historia/` 0755 (the user reads the journals and the saved configurations without a password: they are old versions of the world-readable config.json). A lock file serialises writers.
 """
 
 import contextlib
@@ -323,7 +323,8 @@ def _read_current() -> tuple[dict, bytes]:
 
 def _history_dir():
     """The history directory is world-readable (0755): the user's `status` and settings window read the journal without a
-    password. The saved configurations inside stay 0600. An older 0700 install is repaired on every call."""
+    password; so are the saved configurations inside (0644, old versions of the world-readable config.json). An older 0700
+    install and older 0600 copies are repaired on every call."""
     path = config.SYSTEM_DIR / "historia"
     _ensure_dir(path, 0o755)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -331,6 +332,18 @@ def _history_dir():
         os.fchmod(fd, 0o755)
     finally:
         os.close(fd)
+    for name in os.listdir(path):
+        if not name.endswith(".json") or not ID_RE.fullmatch(name[:-5]):
+            continue
+        try:
+            fd = os.open(os.path.join(path, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                os.fchmod(fd, 0o644)
+        finally:
+            os.close(fd)
     return path
 
 
@@ -341,7 +354,7 @@ def _reserve_id(directory) -> str:
     candidate, n = base, 1
     while True:
         try:
-            os.close(os.open(os.path.join(directory, f"{candidate}.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+            os.close(os.open(os.path.join(directory, f"{candidate}.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
             return candidate
         except FileExistsError:
             n += 1
@@ -371,7 +384,7 @@ def _record(previous: bytes | None, description: str, ops: list[str], uid: int, 
     directory = _history_dir()
     entry_id = _reserve_id(directory)
     if previous is not None:
-        _atomic_write(directory, f"{entry_id}.json", previous, 0o600)
+        _atomic_write(directory, f"{entry_id}.json", previous, 0o644)
     _log(directory, {
         "id": entry_id, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "uid": uid,
         "description": description, "ops": ops, **(extra or {}),

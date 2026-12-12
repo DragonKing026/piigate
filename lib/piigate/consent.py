@@ -195,11 +195,13 @@ def run_privileged(
     timeout_s: float = DIALOG_TIMEOUT_S,
     *,
     need_display: bool = True,
+    capture_stderr: bool = False,
 ) -> str:
     """Runs `argv` (starts with sudo, then `-k -A …`) with the rootwhy dialog as the askpass program: `askpass()` only
     (system mode: the root-owned copy, never PATH), the environment from `sudo_env()` and `SUDO_ASKPASS` set explicitly.
     A `sudo -k -n true` precheck first: with NOPASSWD the dialog would prove nothing. Returns "granted" (exit 0),
-    "refused", "cancelled" or "unavailable" as an `Outcome`; `detail` says why."""
+    "refused", "cancelled" or "unavailable" as an `Outcome`; `detail` says why (`capture_stderr`: for "refused" it is the
+    last lines of the command's stderr, so a window can show the helper's reason)."""
     if need_display and not have_display():
         return Outcome("unavailable", "no screen")
     rootwhy = askpass()
@@ -235,7 +237,11 @@ def run_privileged(
     )
     try:
         try:
-            code = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=timeout_s, check=False).returncode
+            done = subprocess.run(
+                argv, env=env, stdin=subprocess.DEVNULL, timeout=timeout_s, check=False,
+                stderr=subprocess.PIPE if capture_stderr else None, text=capture_stderr or None,
+            )  # fmt: skip
+            code, err = done.returncode, (done.stderr or "") if capture_stderr else ""
         except (subprocess.TimeoutExpired, OSError):
             return Outcome("unavailable", "no answer in time or sudo could not be run")
         try:
@@ -246,7 +252,9 @@ def run_privileged(
         Path(state).unlink(missing_ok=True)
     if code == 0:
         return Outcome("granted")
-    return Outcome("cancelled" if cancelled else "refused")
+    if cancelled:
+        return Outcome("cancelled")
+    return Outcome("refused", "\n".join(err.strip().splitlines()[-4:])[:600])
 
 
 def confirm_password(

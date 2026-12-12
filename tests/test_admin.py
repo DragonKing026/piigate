@@ -167,18 +167,19 @@ class TestSet(AdminCase):
         self.assertEqual(mode(self.system / "historia"), 0o755)
         self.assertEqual(mode(self.system / "historia" / "dziennik.jsonl"), 0o644)
         entry = next((self.system / "historia").glob("2*.json"))
-        self.assertEqual(mode(entry), 0o600)
+        self.assertEqual(mode(entry), 0o644)  # old versions of a world-readable file: the settings window reads them
 
     def test_old_private_history_is_repaired(self):
         run("set", "consent=false")
         hist = self.system / "historia"
         os.chmod(hist, 0o700)
         os.chmod(hist / "dziennik.jsonl", 0o600)
+        os.chmod(next(hist.glob("2*.json")), 0o600)  # a copy from an older install
         run("set", "consent=true")
         mode = lambda p: stat.S_IMODE(os.stat(p).st_mode)  # noqa: E731
         self.assertEqual(mode(hist), 0o755)
         self.assertEqual(mode(hist / "dziennik.jsonl"), 0o644)
-        self.assertEqual(mode(next(hist.glob("2*.json"))), 0o600)  # copies stay private
+        self.assertEqual(mode(next(hist.glob("2*.json"))), 0o644)
 
     def test_journal_entries_carry_the_config_digest(self):
         import hashlib

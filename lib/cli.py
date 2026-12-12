@@ -41,6 +41,8 @@ piigate — sensitive data (PHI/PII) through a filter before it reaches the mode
   piigate system update VERSION SHA256 | uninstall
                                                  HUMAN ONLY: the system mode (root, password dialog); the first
                                                  installation is install/system.sh from a clone of the release tag
+  piigate settings                               HUMAN ONLY: the settings window (GTK4; changes are saved through the
+                                                 root helper, password dialog); needs python3-gobject, GTK 4, libadwaita
   piigate reverse [FILE|-] [-o OUTPUT]           HUMAN ONLY: pseudonyms → originals (in the terminal or into a
                                                  file in a sensitive directory); an agent is denied
 """
@@ -323,6 +325,25 @@ def system_cmd(arg) -> int:
     return 0 if _run_admin(f"system {sub}", ["/usr/bin/sudo", "-k", "-A", SYSTEM_SH, sub, *rest], what, SYSTEM_EXPLAIN) else 4
 
 
+def settings_cmd(arg) -> int:
+    """`piigate settings` — the settings window. `gi` is imported here and only here (the gate never loads it)."""
+    if _agent():
+        print(
+            "piigate settings: denied — the command was run by an AI agent. The settings window is for a human only.",
+            file=sys.stderr,
+        )
+        return 4
+    if arg.file or arg.rest:
+        print("usage: piigate settings", file=sys.stderr)
+        return 2
+    try:
+        from piigate.gui import window
+    except (ImportError, ValueError) as e:  # gi or the typelibs are missing
+        print(f"piigate settings: GTK 4 and libadwaita for Python are needed (python3-gobject, libadwaita): {e}", file=sys.stderr)
+        return 1
+    return window.run(admin_argv, ADMIN_EXPLAIN)
+
+
 def shadow_cmd(arg, cfg: dict) -> int:
     from piigate import shadow
 
@@ -440,6 +461,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if arg.command == "system":
         return system_cmd(arg)
+    if arg.command == "settings":
+        return settings_cmd(arg)
     if arg.rest:
         print(f"[piigate] unexpected argument: {arg.rest[0]!r} (piigate help)", file=sys.stderr)
         return 2

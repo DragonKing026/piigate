@@ -152,6 +152,7 @@ The first text that needs NER downloads the models (~1 GB, once); until then tex
 
 ```bash
 piigate status        # engine, configuration, pseudonym count, decision log (no content)
+piigate settings      # system mode, human only: the settings window (GTK 4 + libadwaita): diff preview, save through the root helper, history, restore
 ```
 
 In Claude Code `/plugin` should list `piigate@piigate` as enabled and `/mcp` the `piigate` server as connected.

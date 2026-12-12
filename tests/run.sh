@@ -19,6 +19,8 @@ python3 -I "$dir/test_consent.py"
 python3 -I "$dir/test_schema.py"  # settings schema vs config.json
 python3 -I "$dir/test_system_config.py"  # system mode: /etc/piigate with a tighten-only user overlay
 python3 -I "$dir/test_admin.py"  # piigate-admin, the root helper (temporary SYSTEM_DIR)
+python3 -I "$dir/test_gui_model.py"  # settings window model (no gi)
+python3 -I "$dir/test_gui_smoke.py"  # the window itself: skipped without gi or a display; never shown
 python3 -I "$dir/test_system.py"  # installation checks (fake root tree) and the `status` section
 python3 -I "$dir/test_properties.py"  # Hypothesis (tests/requirements.txt); skips itself when not installed
 python3 -I "$dir/test_engine.py"  # unix socket, engine modes, pins of the container image
