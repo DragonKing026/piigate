@@ -127,7 +127,10 @@ def make_row(s: schema.Setting, editor, on_change, tracker: list):
     _decorate(row, s, editor, tracker)
     value = editor.get(key)
     structured = kind in ("dict", "argv", "tool_list")
-    row.set_text(json.dumps(value, ensure_ascii=False) if structured else (value or ""))
+    if structured:  # unset (None) is an empty field, as an emptied field saves None — never the text "null"
+        row.set_text("" if value is None else json.dumps(value, ensure_ascii=False))
+    else:
+        row.set_text(value or "")
 
     def edited(r, _p=None):
         text = r.get_text()
