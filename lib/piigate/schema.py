@@ -452,7 +452,7 @@ def _check_tool(e, run_probe: bool) -> str | None:
         return "every entry must be an object"
     if unknown := sorted(set(e) - TOOL_FIELDS):
         return f"unknown field {unknown[0]!r} (allowed: {', '.join(sorted(TOOL_FIELDS))})"
-    commands = e.get("commands")
+    commands = e.get("commands", [])  # optional, as in gate.unfiltered_tools: an MCP-only entry has none
     if not isinstance(commands, list) or len(commands) > MAX_ITEMS or not all(
         isinstance(c, str) and c and len(c) <= MAX_STRING and "\0" not in c for c in commands
     ):

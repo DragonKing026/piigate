@@ -136,13 +136,14 @@ class TestSchema(unittest.TestCase):
         self.assertEqual(schema.validate({"unfiltered_tools": good}), [])
         self.assertEqual(schema.validate({"unfiltered_tools": []}), [])
         self.assertEqual(schema.validate({"unfiltered_tools": [{"commands": []}]}), [])
+        # `commands` is optional, as in gate.unfiltered_tools: an MCP-only entry
+        self.assertEqual(schema.validate({"unfiltered_tools": [{"name": "m", "mcp_tools": "^mcp__x__"}]}), [])
         self.assertEqual(schema.by_key()["unfiltered_tools"].kind, "tool_list")
 
     def test_unfiltered_tools_wrong_shapes(self):
         ok = {"name": "x", "commands": ["x"]}
         bad = {
             "string item": ["x"],
-            "no commands": [{"name": "x"}],
             "commands not a list": [{"commands": "x"}],
             "empty command": [{"commands": [""]}],
             "unknown field": [{**ok, "extra": 1}],
