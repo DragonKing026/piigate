@@ -532,6 +532,15 @@ class Installer(unittest.TestCase):
         deps.assert_called_once_with()
         self.assertEqual(os.listdir(self.root), [])
 
+    def test_a_refused_install_installs_no_packages(self):
+        self.user_file(".config/piigate/config.json", json.dumps({"consent": "yes"}))
+        with (
+            unittest.mock.patch.object(system, "_real_root", lambda root: True),
+            unittest.mock.patch.object(system, "_install_gui_deps") as deps,
+        ):
+            self.assertEqual(self.install(), 1)
+        deps.assert_not_called()
+
     def test_gui_deps_run_for_install_update_and_repair(self):
         with (
             unittest.mock.patch.object(system, "_real_root", lambda root: True),

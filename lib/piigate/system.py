@@ -1080,8 +1080,6 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
         need_rootwhy = not _rootwhy_ok(root)
         tree = _release(version, sha256, source, workdir)
         rootwhy = _fetch_rootwhy(rootwhy_version or ROOTWHY_DEFAULT) if need_rootwhy else {}
-        if _real_root(root):
-            _install_gui_deps()
         report: list[str] = []
         # everything that can fail on the user's data is read and checked before the first change
         cfg, raw = {}, None
@@ -1107,6 +1105,8 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
             raise InstallError(f"the migrated configuration is invalid, nothing installed: {e}") from None
         snapshots, snapshot_notes = _legacy_snapshots(user) if user is not None else ([], [])
         report += snapshot_notes
+        if _real_root(root):  # after every check, before piigate's first change: a refused install adds no packages
+            _install_gui_deps()
         # changes: code, rootwhy, polkit, current, snapshots, config.json (system mode on) and AT ONCE the managed entry
         with _system_dir(root):
             dest = _install_tree(tree, root, version)
