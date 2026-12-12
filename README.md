@@ -222,7 +222,8 @@ several smaller saves in the window (or `piigate-admin set` calls). Texts are Po
 **Check and maintain:**
 
 - `piigate status` has a "system install:" section (files, owners, modes, the managed entry, the polkit policy, the
-  project-add wrapper, `/etc/piigate/projekty`, rootwhy);
+  project-add wrapper, `/etc/piigate/projekty`, rootwhy, and that the installed hooks and `piigate` start as
+  `#!/bin/bash -p` — the installer and `piigate system update` write that first line);
 - `piigate system update <version> <sha256>` installs another release (network; the previous version stays for rollback).
   It first checks the current `/etc/piigate/config.json` against the new version's settings and stops, with nothing
   changed, when the new version would reject it. The same version is a repair: a missing managed file, polkit policy,

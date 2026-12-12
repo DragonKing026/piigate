@@ -52,13 +52,18 @@ pseudonym map, the consent grants and the verdict cache — stays on your accoun
 
 Hardening you can rely on:
 
-- the hooks and the `piigate` command start as small `/bin/sh` scripts that first remove functions imported from the
-  environment and then, in system mode, run `/bin/bash -p` with `PATH=/usr/bin:/bin` and `/usr/bin/python3 -I`; the
-  hooks take `HOME` from the passwd entry of `id -u`, not from `$HOME` or `$EUID`, and `piigate` drops `LD_PRELOAD`,
-  `LD_LIBRARY_PATH`, `LD_AUDIT` and every `PYTHON*` variable;
+- in the installed copy the hooks (`hooks/run.sh`, `hooks/link.sh`) and the `piigate` command start as
+  `#!/bin/bash -p`: the installer rewrites their first line (the repository keeps a `/bin/sh` start for the user
+  install), and `piigate status` checks it. bash in privileged mode ignores `BASH_ENV`, `ENV`, `SHELLOPTS` and
+  functions from the environment, so nothing from the environment runs before the script; the script then removes
+  imported function names once more and runs `/bin/bash -p` with `PATH=/usr/bin:/bin` and `/usr/bin/python3 -I`
+  (which ignores every `PYTHON*` variable); the hooks take `HOME` from the passwd entry of `id -u`, not from `$HOME` or
+  `$EUID`;
 - the managed entry sets `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`,
-  `BASH_ENV`, `ENV`, `SHELLOPTS` and `BASHOPTS` to empty values (`SHELLOPTS` reaches the `/bin/sh` part before `-p`
-  does: `noexec` there would silence a hook);
+  `BASH_ENV`, `ENV`, `SHELLOPTS` and `BASHOPTS` to empty values. **To be verified at the trial install:** that these
+  managed values win over the `env` block of your own `~/.claude/settings.json`. Until then the loader variables are
+  not covered: `LD_PRELOAD` is loaded by the dynamic loader before any script line runs, so unsetting it inside a
+  script (as `piigate` does) only keeps it from the programs started after that, not from bash itself;
 - the root helper checks its own code tree (owner, modes, no symlinks) before it runs; settings changes
   (`set`, `restore`, `project-approve`) refuse `pkexec`, and `project-add` runs only through `pkexec` and only for a
   project directory, `.claude` and `piigate.json` owned by the caller;
@@ -84,8 +89,9 @@ Accepted limitations — these are not vulnerabilities:
   the release page on another device, and check who made the tag.
 - **Your own session is in reach.** Shell startup files, `~/.config/environment.d` and `systemctl --user
   set-environment` let the agent change the environment of the `claude` and the settings window that you start (the
-  managed entry pins only the variables listed above). The real password dialog is rootwhy and shows the exact command:
-  read it before you type the password.
+  managed entry pins only the variables listed above). A tampered settings window can show a fake password dialog
+  exactly when you expect one — right after you press "Save" — and take the password you type. The real password
+  dialog is rootwhy and shows the exact `piigate-admin` command: read it before you type the password.
 - **A nested `claude` started by the agent**, with its own environment or flags, still gets the managed settings, but
   anything outside Claude Code is outside piigate's control.
 - **A fake password window.** The agent can draw a look-alike dialog. The real one is rootwhy and shows the exact command:
