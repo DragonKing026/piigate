@@ -13,6 +13,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from piigate import config, system  # noqa: E402
 
+# install/system.sh runs under umask 022; the fake tree must too, or a 002 umask (Debian/Ubuntu user private groups)
+# leaves its parent directories group-writable and every permission check fails
+os.umask(0o022)
 TMP = Path(tempfile.mkdtemp(prefix="piigate-system-test-"))
 UID = os.getuid()
 
