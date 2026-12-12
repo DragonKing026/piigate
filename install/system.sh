@@ -1,0 +1,49 @@
+#!/bin/bash -p
+# piigate system mode: install | update | uninstall (root). Usage:
+#   install|update <version> <sha256-of-the-release-tarball> [<rootwhy-version>]      uninstall
+# Run `install` from a fresh clone of the release tag (SECURITY.md): this short script is the only code from the checkout
+# that root executes. It downloads the tag's tarball into a root-owned private directory, checks it against the sha256
+# given on the command line (the password dialog shows it) and only then runs the Python of THAT copy, never the checkout's.
+# `update` and `uninstall` run from the installed, root-owned /opt/piigate/current.
+set -euo pipefail
+PATH=/usr/bin:/bin
+export PATH LC_ALL=C
+umask 022
+[[ ${EUID} -eq 0 ]] || { echo "piigate system: must run as root (through sudo)" >&2; exit 1; }
+usage() { echo "usage: system.sh install|update <version> <sha256> [<rootwhy-version>] | uninstall" >&2; exit 2; }
+command=${1:-}
+case $command in
+    uninstall)
+        [[ $# -eq 1 ]] || usage
+        installed=/opt/piigate/current
+        # the code root is about to run must be root's alone: nothing in the tree a user can write, no symlinks
+        if [[ -n "$(find -L /opt -maxdepth 0 \( ! -user root -o -perm /022 \) -print 2>/dev/null)" ]] ||
+            [[ -n "$(find -P /opt/piigate -maxdepth 0 \( ! -type d -o ! -user root -o -perm /022 \) -print 2>/dev/null)" ]] ||
+            [[ -n "$(find -P "$installed/" \( -type l -o ! -user root -o -perm /022 \) -print -quit 2>/dev/null)" ]]; then
+            echo "piigate system: /opt/piigate is not trusted (not root's, or writable, or has symlinks) — not running it" >&2
+            exit 1
+        fi
+        exec /usr/bin/python3 -I -B "$installed/lib/system_main.py" uninstall
+        ;;
+    install | update)
+        [[ $# -eq 3 || $# -eq 4 ]] || usage
+        version=$2
+        sha=$3
+        [[ $version =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || { echo "piigate system: bad version" >&2; exit 2; }
+        [[ $sha =~ ^[0-9a-f]{64}$ ]] || { echo "piigate system: the sha256 must be 64 lowercase hex digits" >&2; exit 2; }
+        work="$(mktemp -d /var/tmp/piigate-system.XXXXXXXX)"
+        trap 'rm -rf -- "$work"' EXIT
+        chmod 0700 "$work"
+        /usr/bin/curl --fail --silent --show-error --location --proto '=https' --max-filesize 67108864 \
+            -o "$work/release.tar.gz" "https://github.com/DragonKing026/piigate/archive/refs/tags/v${version}.tar.gz"
+        [[ "$(/usr/bin/sha256sum "$work/release.tar.gz" | cut -d' ' -f1)" == "$sha" ]] ||
+            { echo "piigate system: sha256 mismatch — the downloaded release is not the one the command names; nothing installed" >&2; exit 1; }
+        mkdir "$work/src"
+        /usr/bin/tar -xzf "$work/release.tar.gz" -C "$work/src" --no-same-owner --no-same-permissions
+        mapfile -t tops < <(find -P "$work/src" -mindepth 1 -maxdepth 1)
+        [[ ${#tops[@]} -eq 1 && -d ${tops[0]} && ! -L ${tops[0]} ]] || { echo "piigate system: unexpected release layout" >&2; exit 1; }
+        # no exec: the trap must remove the work directory afterwards
+        /usr/bin/python3 -I -B "${tops[0]}/lib/system_main.py" --source "${tops[0]}" "$command" "$version" "$sha" "${4:-}"
+        ;;
+    *) usage ;;
+esac

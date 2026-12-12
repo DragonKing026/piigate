@@ -38,6 +38,9 @@ piigate — sensitive data (PHI/PII) through a filter before it reaches the mode
                                                  skeletons of the commands the two gates judged differently (every word
                                                  a class; no commands, no paths, no names)
   piigate shadow-on | shadow-off | shadow-reset  HUMAN ONLY: switch the shadow mode on / off, clear its counts and skeletons
+  piigate system update VERSION SHA256 | uninstall
+                                                 HUMAN ONLY: the system mode (root, password dialog); the first
+                                                 installation is install/system.sh from a clone of the release tag
   piigate reverse [FILE|-] [-o OUTPUT]           HUMAN ONLY: pseudonyms → originals (in the terminal or into a
                                                  file in a sensitive directory); an agent is denied
 """
@@ -282,6 +285,44 @@ def project_cmd(arg, cfg: dict) -> int:
     return 0
 
 
+SYSTEM_SH = "/opt/piigate/current/install/system.sh"
+SYSTEM_EXPLAIN = {SYSTEM_SH: "the piigate installer: it replaces or removes the system installation of the filter (the arguments say which release)"}
+
+
+def system_cmd(arg) -> int:
+    """`piigate system update VERSION SHA256 [ROOTWHY] | uninstall` — through sudo, the root-owned installer of the installed
+    copy. The first installation is `install/system.sh install …` from a fresh clone of the release tag (SECURITY.md)."""
+    if _agent():
+        print(
+            "piigate system: denied — the command was run by an AI agent. Installing, updating or removing the system "
+            "mode is for a human only, in their own terminal (password in the rootwhy dialog).",
+            file=sys.stderr,
+        )
+        return 4
+    sub = arg.file or ""
+    rest = list(arg.rest)
+    if sub == "update" and 2 <= len(rest) <= 3:
+        try:
+            system._check_args(rest[0], rest[1], rest[2] if len(rest) > 2 else "")
+        except system.InstallError as e:
+            print(f"piigate system: {e}", file=sys.stderr)
+            return 2
+        what = f"update the system installation to piigate {rest[0]} (release sha256 {rest[1]})."
+    elif sub == "uninstall" and not rest:
+        what = "remove the system installation (the settings go back to your own configuration file)."
+    else:
+        print(
+            "usage: piigate system update VERSION SHA256 [ROOTWHY-VERSION] | uninstall\n"
+            "first installation: run install/system.sh install VERSION SHA256 ROOTWHY-VERSION from a fresh clone of the release tag",
+            file=sys.stderr,
+        )
+        return 2
+    if not config.system_mode():
+        print("piigate system: system mode is not installed (first installation: install/system.sh from a clone of the release tag).", file=sys.stderr)
+        return 1
+    return 0 if _run_admin(f"system {sub}", ["/usr/bin/sudo", "-k", "-A", SYSTEM_SH, sub, *rest], what, SYSTEM_EXPLAIN) else 4
+
+
 def shadow_cmd(arg, cfg: dict) -> int:
     from piigate import shadow
 
@@ -381,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="piigate", add_help=False, usage=HELP)
     p.add_argument("command", nargs="?", default="help")
     p.add_argument("file", nargs="?")
+    p.add_argument("rest", nargs="*")
     p.add_argument("--rows", dest="rows", type=int)
     p.add_argument("--attachment", dest="attachment", type=int)
     p.add_argument("--number", dest="number", type=int)
@@ -396,6 +438,8 @@ def main(argv: list[str] | None = None) -> int:
     if arg.help or arg.command == "help":
         print(HELP)
         return 0
+    if arg.command == "system":
+        return system_cmd(arg)
     try:
         cfg = config.load(os.getcwd())
         if arg.command not in ("status", "project", "shadow", "shadow-on", "shadow-off", "shadow-reset"):

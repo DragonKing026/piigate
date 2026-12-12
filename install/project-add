@@ -1,0 +1,6 @@
+#!/bin/bash -p
+# piigate: the polkit action io.github.dragonking026.piigate.project-add points at THIS file (a stable, root-owned regular
+# file — not a path through the `current` symlink). It only forwards to the root helper, which accepts additions only.
+PATH=/usr/bin:/bin
+export PATH
+exec /opt/piigate/current/bin/piigate-admin project-add "$@"

@@ -45,6 +45,7 @@ def _key(root: str) -> str:
 
 ADMIN = "/opt/piigate/current/bin/piigate-admin"
 PKEXEC = "/usr/bin/pkexec"
+HELPER = "/usr/local/libexec/piigate/project-add"  # root-owned wrapper the polkit action names; it execs `ADMIN project-add`
 ADD_TIMEOUT_S = 3
 ADMIN_OWNER_UID = 0
 MAX_LIST_ENTRIES = 200  # shared with piigate-admin: a file the helper would refuse is invalid for the gate too
@@ -192,13 +193,13 @@ def _admin_trusted() -> bool:
 
 
 def add_via_helper(root: str) -> bool:
-    """System mode: `pkexec piigate-admin project-add <root>` (additions only; the helper re-reads the project file).
+    """System mode: `pkexec <HELPER> <root>` (the wrapper runs `piigate-admin project-add`) (additions only; the helper re-reads the project file).
     True on exit 0. No stdin, minimal environment, short timeout — the hook must never hang on it."""
     if not _admin_trusted():
         return False
     try:
         done = subprocess.run(
-            [PKEXEC, ADMIN, "project-add", root],
+            [PKEXEC, HELPER, root],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

@@ -561,7 +561,7 @@ class TestSystemSnapshots(unittest.TestCase):
 
         with unittest.mock.patch("subprocess.run", run), unittest.mock.patch.object(project, "_admin_trusted", lambda: True):
             self.assertTrue(project.add_via_helper("/p/x"))
-        self.assertEqual(seen["cmd"], ["/usr/bin/pkexec", "/opt/piigate/current/bin/piigate-admin", "project-add", "/p/x"])
+        self.assertEqual(seen["cmd"], ["/usr/bin/pkexec", "/usr/local/libexec/piigate/project-add", "/p/x"])
         self.assertEqual(seen["kw"]["stdin"], subprocess.DEVNULL)
         self.assertEqual(seen["kw"]["timeout"], 3)
         self.assertEqual(set(seen["kw"]["env"]), {"PATH", "LANG"})

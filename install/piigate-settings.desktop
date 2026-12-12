@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=piigate settings
+Name[pl]=Ustawienia piigate
+Comment=Sensitive-data filter: system settings and history
+Comment[pl]=Filtr danych wrażliwych: ustawienia systemowe i historia
+Exec=/opt/piigate/current/bin/piigate settings
+Icon=preferences-system-privacy
+Terminal=false
+Categories=Settings;Security;

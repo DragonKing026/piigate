@@ -222,5 +222,446 @@ class StatusOutput(unittest.TestCase):
         self.assertNotIn("overlay", out)
 
 
+GID = os.getgid()
+
+
+def release_tar(version: str, extra: dict | None = None) -> bytes:
+    """A small release archive: `piigate-<version>/…` with what the installer requires."""
+    import io
+    import tarfile
+
+    files = {
+        ".claude-plugin/marketplace.json": "{}",
+        "bin/piigate-admin": "#!/bin/bash\n",
+        "bin/piigate": "#!/bin/bash\n",
+        "lib/admin_main.py": "",
+        "lib/system_main.py": "",
+        "lib/piigate/__init__.py": "",
+        "hooks/run.sh": "#!/bin/bash\n",
+        "config.json": "{}",
+        "install/system.sh": "#!/bin/bash\n",
+        "install/piigate.policy": "<policyconfig/>",
+        "install/project-add": "#!/bin/bash -p\n",
+        "install/piigate-settings.desktop": "[Desktop Entry]\n",
+        **(extra or {}),
+    }
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, content in files.items():
+            data = content.encode()
+            info = tarfile.TarInfo(f"piigate-{version}/{name}")
+            info.size = len(data)
+            info.mode = 0o666  # the installer sets its own modes
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def legacy_snapshot(path: str, **approved) -> tuple[str, bytes]:
+    from piigate import project
+
+    data = {"path": path, "approved": project.validate(approved, "t")}
+    return project._key(path), json.dumps(data).encode()
+
+
+class Installer(unittest.TestCase):
+    VERSION = "9.9.9"
+    ROOTWHY = "2.0.0"
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(dir=TMP))
+        self.home = Path(tempfile.mkdtemp(dir=TMP))
+        self.tars = {"9.9.9": release_tar("9.9.9"), "9.9.10": release_tar("9.9.10"), "9.9.11": release_tar("9.9.11")}
+        self.rootwhy = {"rootwhy": b"binary", "rootwhy-gtk": b"gtk-binary"}
+        self.user = system.User(UID, GID, str(self.home))
+        for p in (
+            unittest.mock.patch.object(system, "ROOT_UID", UID),
+            unittest.mock.patch.object(config, "system_mode", lambda: False),
+            unittest.mock.patch.object(system, "_download", self.download),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.downloads: list[str] = []
+
+    def sha(self, version: str | None = None) -> str:
+        return hashlib.sha256(self.tars[version or self.VERSION]).hexdigest()
+
+    def download(self, url: str, limit: int) -> bytes:
+        self.downloads.append(url)
+        for version, data in self.tars.items():
+            if url == system.RELEASE_URL.format(version=version):
+                return data
+        base = system.ROOTWHY_URL.format(version=self.ROOTWHY, name="")
+        if url == base + "SHA256SUMS":
+            return "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n" for n, d in self.rootwhy.items()).encode()
+        if url.startswith(base) and url[len(base) :] in self.rootwhy:
+            return self.rootwhy[url[len(base) :]]
+        raise system.InstallError(f"{url}: not found")
+
+    def user_file(self, rel: str, data: bytes | str) -> Path:
+        path = self.home / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data.encode() if isinstance(data, str) else data)
+        return path
+
+    def install(self, version: str | None = None, **kw) -> int:
+        version = version or self.VERSION
+        kw.setdefault("user", self.user)
+        return system.install(version, self.sha(version), self.ROOTWHY, self.root, **kw)
+
+    def snapshot_names(self) -> list[str]:
+        return sorted(os.listdir(self.root / "etc/piigate/projekty"))
+
+    # -- check_tree
+    def test_check_tree_rejects_symlink(self):
+        tree = self.root / "tree"
+        (tree / "hooks").mkdir(parents=True)
+        (tree / "hooks/ok.sh").write_text("x")
+        self.assertEqual(system.check_tree(tree), [])
+        os.symlink("/etc/passwd", tree / "hooks/evil.sh")
+        self.assertTrue(any("symlink" in e for e in system.check_tree(tree)))
+
+    def test_check_tree_rejects_fifo_and_foreign_owner(self):
+        tree = self.root / "tree"
+        tree.mkdir()
+        os.mkfifo(tree / "pipe")
+        self.assertTrue(any("not a regular file" in e for e in system.check_tree(tree)))
+        os.unlink(tree / "pipe")
+        (tree / "f").write_text("x")
+        os.chmod(tree / "f", 0o666)
+        self.assertTrue(any("writable" in e for e in system.check_tree(tree, owner=UID)))
+        os.chmod(tree / "f", 0o644)
+        self.assertEqual(system.check_tree(tree, owner=UID + 1)[0].split(":")[0], ".")
+
+    def test_release_with_a_symlink_installs_nothing(self):
+        self.tars["9.9.9"] = release_tar("9.9.9")
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(self.tars["9.9.9"])) as src, tarfile.open(fileobj=buf, mode="w:gz") as out:
+            for m in src.getmembers():
+                out.addfile(m, src.extractfile(m))
+            link = tarfile.TarInfo("piigate-9.9.9/lib/evil.py")
+            link.type, link.linkname = tarfile.SYMTYPE, "/etc/shadow"
+            out.addfile(link)
+        self.tars["9.9.9"] = buf.getvalue()
+        self.assertEqual(self.install(), 1)
+        self.assertEqual(os.listdir(self.root), [])
+
+    # -- install
+    def test_install_layout(self):
+        self.user_file(".config/piigate/config.json", json.dumps({"consent": True}))
+        replaced: list[str] = []
+        real_replace = os.replace
+
+        def spy(src, dst, *a, **k):
+            replaced.append(os.path.basename(dst))
+            return real_replace(src, dst, *a, **k)
+
+        with unittest.mock.patch.object(os, "replace", spy):
+            self.assertEqual(self.install(), 0)
+        r = self.root
+        for rel in ("opt/piigate/9.9.9/bin/piigate-admin", "opt/piigate/9.9.9/lib/piigate/__init__.py", "etc/piigate/config.json",
+                    "etc/piigate/historia/dziennik.jsonl", "usr/local/bin/rootwhy", "usr/local/bin/rootwhy-gtk",
+                    system.POLICY_FILE, system.WRAPPER_FILE, system.DESKTOP_FILE, system.MANAGED_FILE):  # fmt: skip
+            self.assertTrue(os.path.isfile(r / rel), rel)
+        self.assertEqual(os.readlink(r / "opt/piigate/current"), "9.9.9")
+        self.assertEqual(json.loads((r / system.MANAGED_FILE).read_text()), system.managed_settings())
+        self.assertEqual(os.stat(r / "opt/piigate/9.9.9/bin/piigate-admin").st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(r / "opt/piigate/9.9.9/lib/admin_main.py").st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(r / system.WRAPPER_FILE).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(r / "usr/local/bin/rootwhy").st_mode & 0o777, 0o755)
+        # config.json (system mode on) before the managed entry, which is the very last write
+        self.assertLess(replaced.index("config.json"), replaced.index("50-piigate.json"))
+        self.assertEqual(replaced[-1], "50-piigate.json")
+        self.assertLessEqual((r / "etc/piigate/config.json").stat().st_mtime_ns, (r / system.MANAGED_FILE).stat().st_mtime_ns)
+
+    def test_snapshots_before_config_before_managed(self):
+        key, data = legacy_snapshot("/srv/p", directories=["/srv/p/data"])
+        self.user_file(f".local/share/piigate/projects/{key}.json", data)
+        replaced: list[str] = []
+        real_replace = os.replace
+        with unittest.mock.patch.object(os, "replace", lambda s, d, *a, **k: (replaced.append(os.path.basename(d)), real_replace(s, d, *a, **k))[1]):
+            self.assertEqual(self.install(), 0)
+        self.assertEqual(replaced[-2:], ["config.json", "50-piigate.json"])
+        self.assertLess(replaced.index(f"{key}.json"), replaced.index("config.json"))
+        r = self.root / "etc/piigate"
+        self.assertLessEqual((r / "projekty" / f"{key}.json").stat().st_mtime_ns, (r / "config.json").stat().st_mtime_ns)
+
+    def test_checks_pass_right_after_install(self):
+        (self.home / "Documents").mkdir()
+        self.assertEqual(self.install(), 0)
+        bad = [c.text["en"] for c in system.checks(self.root) if not c.ok]
+        self.assertEqual(bad, [])
+        entries = [json.loads(line) for line in (self.root / "etc/piigate/historia/dziennik.jsonl").read_text().splitlines()]
+        self.assertEqual(entries[-1]["type"], "migration")
+        self.assertEqual(entries[-1]["sha256"], hashlib.sha256((self.root / "etc/piigate/config.json").read_bytes()).hexdigest())
+
+    def test_install_sha_mismatch_aborts(self):
+        self.assertEqual(system.install(self.VERSION, "0" * 64, self.ROOTWHY, self.root, user=self.user), 1)
+        self.assertEqual(os.listdir(self.root), [])
+        self.assertEqual(self.downloads, [system.RELEASE_URL.format(version=self.VERSION)])  # rootwhy not even fetched
+
+    def test_rootwhy_hash_mismatch_aborts(self):
+        real = self.download
+
+        def bad(url, limit):
+            data = real(url, limit)
+            return b"tampered" if url.endswith("/rootwhy-gtk") else data
+
+        with unittest.mock.patch.object(system, "_download", bad):
+            self.assertEqual(self.install(), 1)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_rootwhy_version_needed_when_absent(self):
+        self.assertEqual(system.install(self.VERSION, self.sha(), "", self.root, user=self.user), 1)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_existing_root_owned_rootwhy_is_kept(self):
+        put(self.root / "usr/local/bin/rootwhy", b"mine", 0o755)
+        os.chmod(self.root / "usr/local/bin", 0o755)
+        self.assertEqual(system.install(self.VERSION, self.sha(), "", self.root, user=self.user), 0)
+        self.assertEqual((self.root / "usr/local/bin/rootwhy").read_bytes(), b"mine")
+        self.assertFalse((self.root / "usr/local/bin/rootwhy-gtk").exists())
+
+    def test_install_twice_is_refused(self):
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(self.install(), 1)
+
+    def test_not_root_refused(self):
+        with unittest.mock.patch.object(system, "ROOT_UID", UID + 1):
+            self.assertEqual(self.install(), 1)
+        self.assertEqual(os.listdir(self.root), [])
+
+    # -- migration
+    def test_migrate_unknown_key_kept(self):
+        path = self.user_file("c.json", json.dumps({"consent": True, "from_the_future": 7, "nested": {"x": 1}}))
+        cfg, report = system.migrate(path)
+        self.assertEqual(cfg["from_the_future"], 7)
+        self.assertEqual(cfg["nested"], {"x": 1})
+        self.assertTrue(any("from_the_future" in line for line in report))
+        self.assertTrue(any("nested.x" in line for line in report))
+
+    def test_unknown_key_survives_in_the_backup_not_in_the_system_file(self):
+        original = json.dumps({"from_the_future": 7, "consent": {"enabled": True}})
+        self.user_file(".config/piigate/config.json", original)
+        self.assertEqual(self.install(), 0)
+        self.assertNotIn("from_the_future", (self.root / "etc/piigate/config.json").read_text())
+        self.assertEqual((self.home / ".config/piigate" / system.BACKUP_NAME).read_text(), original)
+        self.assertFalse((self.home / ".config/piigate/config.json").exists())
+
+    def test_migrate_symlink_refused(self):
+        target = self.user_file("real.json", "{}")
+        link = self.home / "link.json"
+        os.symlink(target, link)
+        with self.assertRaises(system.InstallError):
+            system.migrate(link)
+
+    def test_install_refuses_a_symlinked_user_config(self):
+        target = self.user_file("elsewhere.json", "{}")
+        (self.home / ".config/piigate").mkdir(parents=True)
+        os.symlink(target, self.home / ".config/piigate/config.json")
+        self.assertEqual(self.install(), 1)
+        self.assertEqual(os.listdir(self.root), [])
+        (self.home / ".config/piigate/config.json").unlink()
+        os.symlink(self.home, self.home / ".config/piigate/config.json")  # a directory link too
+        self.assertEqual(self.install(), 1)
+
+    def test_install_refuses_a_symlinked_config_directory(self):
+        (self.home / "elsewhere").mkdir()
+        (self.home / ".config").mkdir()
+        os.symlink(self.home / "elsewhere", self.home / ".config/piigate")
+        self.user_file("elsewhere/config.json", "{}")
+        self.assertEqual(self.install(), 1)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_fifo_user_config_does_not_hang(self):
+        (self.home / ".config/piigate").mkdir(parents=True)
+        os.mkfifo(self.home / ".config/piigate/config.json")
+        self.assertEqual(self.install(), 1)
+
+    def test_user_config_with_bad_json_or_invalid_value_aborts(self):
+        self.user_file(".config/piigate/config.json", "{not json")
+        self.assertEqual(self.install(), 1)
+        self.user_file(".config/piigate/config.json", json.dumps({"consent": "perhaps"}))
+        self.assertEqual(self.install(), 1)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_sudo_uid_must_be_a_plain_integer(self):
+        for bad in ("1000; id", "-1", "0x10"):
+            with unittest.mock.patch.dict(os.environ, {"SUDO_UID": bad}), self.assertRaises(system.InstallError):
+                system._current_user()
+        with unittest.mock.patch.dict(os.environ, {"SUDO_UID": ""}):
+            self.assertIsNone(system._current_user())
+        with unittest.mock.patch.dict(os.environ, {"SUDO_UID": str(UID)}):
+            self.assertEqual(system._current_user().uid, UID)
+
+    # -- paths.documents
+    def documents(self) -> str:
+        return json.loads((self.root / "etc/piigate/config.json").read_text()).get("paths", {}).get("documents", "")
+
+    def test_documents_from_user_dirs(self):
+        (self.home / "Papers").mkdir()
+        self.user_file(".config/user-dirs.dirs", 'XDG_DOCUMENTS_DIR="$HOME/Papers"\n')
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(self.documents(), f"{self.home}/Papers")
+
+    def test_documents_outside_home_or_symlinked_falls_back(self):
+        outside = Path(tempfile.mkdtemp(dir=TMP))
+        (self.home / "Documents").mkdir()
+        self.user_file(".config/user-dirs.dirs", f'XDG_DOCUMENTS_DIR="{outside}"\n')
+        self.assertEqual(system.resolve_documents(self.user), f"{self.home}/Documents")
+        os.symlink(outside, self.home / "Linked")
+        self.user_file(".config/user-dirs.dirs", 'XDG_DOCUMENTS_DIR="$HOME/Linked"\n')
+        self.assertEqual(system.resolve_documents(self.user), f"{self.home}/Documents")
+        self.user_file(".config/user-dirs.dirs", 'XDG_DOCUMENTS_DIR="$HOME/../x"\n')
+        self.assertEqual(system.resolve_documents(self.user), f"{self.home}/Documents")
+
+    def test_documents_empty_without_any_directory(self):
+        self.assertEqual(system.resolve_documents(self.user), "")
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(self.documents(), "")
+
+    def test_documents_owner_is_checked(self):
+        (self.home / "Documents").mkdir()
+        other = system.User(UID + 1, GID, str(self.home))
+        self.assertEqual(system.resolve_documents(other), "")
+
+    # -- snapshots
+    def test_snapshot_union_with_existing_root_snapshot(self):
+        key, data = legacy_snapshot("/srv/p", directories=["/srv/p/a"], tables=["users"])
+        self.user_file(f".local/share/piigate/projects/{key}.json", data)
+        existing = {"path": "/srv/p", "approved": {"directories": ["/srv/p/b"], "tables": [], "sensitive_columns": ["ssn"], "extensions": [], "patterns": [], "consent": True}}
+        etc = self.root / "etc/piigate"
+        (etc / "projekty").mkdir(parents=True)
+        os.chmod(etc, 0o755)
+        os.chmod(etc / "projekty", 0o755)
+        put(etc / "projekty" / f"{key}.json", json.dumps(existing), 0o644)
+        self.assertEqual(self.install(), 0)
+        merged = json.loads((etc / "projekty" / f"{key}.json").read_text())["approved"]
+        self.assertEqual(merged["directories"], ["/srv/p/a", "/srv/p/b"])
+        self.assertEqual(merged["tables"], ["users"])
+        self.assertEqual(merged["sensitive_columns"], ["ssn"])
+
+    def test_bad_legacy_snapshots_are_skipped_and_reported(self):
+        good_key, good = legacy_snapshot("/srv/q", tables=["t"])
+        self.user_file(f".local/share/piigate/projects/{good_key}.json", good)
+        self.user_file(".local/share/piigate/projects/verified.json", "[]")
+        self.user_file(".local/share/piigate/projects/0123456789abcdef.json", json.dumps({"path": "/srv/other", "approved": {}}))  # key mismatch
+        self.user_file(".local/share/piigate/projects/fedcba9876543210.json", "{broken")
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(self.snapshot_names(), [f"{good_key}.json"])
+
+    def test_symlinked_snapshot_directory_is_not_followed(self):
+        key, data = legacy_snapshot("/srv/p", tables=["t"])
+        real = self.home / "elsewhere"
+        real.mkdir()
+        (real / f"{key}.json").write_bytes(data)
+        (self.home / ".local/share/piigate").mkdir(parents=True)
+        os.symlink(real, self.home / ".local/share/piigate/projects")
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(self.snapshot_names(), [])
+
+    # -- update
+    def test_update_flips_current_and_keeps_the_previous_version(self):
+        self.assertEqual(self.install(), 0)
+        before = (self.root / system.MANAGED_FILE).stat().st_mtime_ns
+        config_bytes = (self.root / "etc/piigate/config.json").read_bytes()
+        self.assertEqual(system.update("9.9.10", self.sha("9.9.10"), "", self.root), 0)
+        base = self.root / "opt/piigate"
+        self.assertEqual(os.readlink(base / "current"), "9.9.10")
+        self.assertEqual(sorted(n for n in os.listdir(base) if n != "current"), ["9.9.10", "9.9.9"])
+        self.assertEqual((self.root / system.MANAGED_FILE).stat().st_mtime_ns, before)  # same content: not rewritten
+        self.assertEqual((self.root / "etc/piigate/config.json").read_bytes(), config_bytes)  # no migration
+        self.assertEqual(system.update("9.9.11", self.sha("9.9.11"), "", self.root), 0)
+        self.assertEqual(sorted(n for n in os.listdir(base) if n != "current"), ["9.9.10", "9.9.11"])  # 9.9.9 is gone
+
+    def test_update_same_version_is_a_noop_and_sha_mismatch_changes_nothing(self):
+        self.assertEqual(self.install(), 0)
+        n = len(self.downloads)
+        self.assertEqual(system.update(self.VERSION, self.sha(), "", self.root), 0)
+        self.assertEqual(len(self.downloads), n)
+        self.assertEqual(system.update("9.9.10", "f" * 64, "", self.root), 1)
+        self.assertEqual(os.readlink(self.root / "opt/piigate/current"), "9.9.9")
+        self.assertEqual(sorted(os.listdir(self.root / "opt/piigate")), ["9.9.9", "current"])
+
+    def test_update_rewrites_a_changed_managed_entry(self):
+        self.assertEqual(self.install(), 0)
+        put(self.root / system.MANAGED_FILE, b"{}", 0o644)
+        self.assertEqual(system.update("9.9.10", self.sha("9.9.10"), "", self.root), 0)
+        self.assertEqual(json.loads((self.root / system.MANAGED_FILE).read_text()), system.managed_settings())
+
+    def test_update_needs_an_installation(self):
+        self.assertEqual(system.update("9.9.10", self.sha("9.9.10"), "", self.root), 1)
+
+    # -- uninstall
+    def test_uninstall_restores_user_config(self):
+        original = json.dumps({"consent": True})
+        self.user_file(".config/piigate/config.json", original)
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(system.uninstall(self.root, user=self.user), 0)
+        r = self.root
+        restored = json.loads((self.home / ".config/piigate/config.json").read_text())
+        self.assertEqual(restored, json.loads((next(r.glob("etc/piigate.uninstalled-*")) / "config.json").read_text()))
+        self.assertFalse((r / "etc/piigate").exists())
+        self.assertTrue((next(r.glob("etc/piigate.uninstalled-*")) / "historia/dziennik.jsonl").is_file())
+        for rel in (system.MANAGED_FILE, system.POLICY_FILE, system.WRAPPER_FILE, system.DESKTOP_FILE, "opt/piigate"):
+            self.assertFalse(os.path.lexists(r / rel), rel)
+        self.assertTrue((r / "usr/local/bin/rootwhy").is_file())  # shared tool stays
+
+    def test_uninstall_keeps_an_existing_user_config(self):
+        self.assertEqual(self.install(), 0)
+        self.user_file(".config/piigate/config.json", '{"mine": true}')
+        self.assertEqual(system.uninstall(self.root, user=self.user), 0)
+        self.assertEqual((self.home / ".config/piigate/config.json").read_text(), '{"mine": true}')
+
+    def test_uninstall_does_not_follow_a_planted_symlink(self):
+        self.assertEqual(self.install(), 0)
+        victim = self.home / "victim.json"
+        victim.write_text("keep")
+        (self.home / ".config/piigate").mkdir(parents=True)
+        os.symlink(victim, self.home / ".config/piigate/config.json")
+        self.assertEqual(system.uninstall(self.root, user=self.user), 0)
+        self.assertEqual(victim.read_text(), "keep")
+
+    def test_uninstall_refuses_a_symlinked_opt(self):
+        self.assertEqual(self.install(), 0)
+        real = self.root / "opt/real"
+        os.rename(self.root / "opt/piigate", real)
+        os.symlink(real, self.root / "opt/piigate")
+        self.assertEqual(system.uninstall(self.root, user=self.user), 1)
+        self.assertTrue((real / "9.9.9").is_dir())
+
+
+class SystemCommand(unittest.TestCase):
+    def test_agent_is_denied(self):
+        import cli
+
+        with unittest.mock.patch.dict(os.environ, {"CLAUDECODE": "1"}), unittest.mock.patch.object(cli, "_run_admin") as run:
+            self.assertEqual(cli.main(["system", "uninstall"]), 4)
+        run.assert_not_called()
+
+    def test_update_builds_the_sudo_command(self):
+        import cli
+
+        argv = ["system", "update", "1.2.3", "a" * 64]
+        with (
+            unittest.mock.patch.object(cli, "_agent", lambda: False),
+            unittest.mock.patch.object(config, "system_mode", lambda: True),
+            unittest.mock.patch.object(cli, "_run_admin", return_value=True) as run,
+        ):
+            self.assertEqual(cli.main(argv), 0)
+            self.assertEqual(run.call_args.args[1], ["/usr/bin/sudo", "-k", "-A", "/opt/piigate/current/install/system.sh", "update", "1.2.3", "a" * 64])
+            self.assertEqual(cli.main(["system", "update", "1.2.3", "short"]), 2)
+            self.assertEqual(cli.main(["system", "install"]), 2)
+
+    def test_not_installed(self):
+        import cli
+
+        with unittest.mock.patch.object(cli, "_agent", lambda: False), unittest.mock.patch.object(config, "system_mode", lambda: False):
+            self.assertEqual(cli.main(["system", "uninstall"]), 1)
+
+
+
 if __name__ == "__main__":
     unittest.main()
