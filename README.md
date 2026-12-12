@@ -182,7 +182,8 @@ install moves them out of its reach:
 - code: `/opt/piigate/<version>`, `/opt/piigate/current` (root);
 - the plugin is forced on by `/etc/claude-code/managed-settings.d/50-piigate.json` (Claude Code managed settings) and
   its hooks run from the system path with a pinned environment;
-- `~/.config/piigate/config.json` stays as an **overlay that may only tighten** protection; a loosening value in it is
+- `~/.config/piigate/config.json` becomes an **overlay that may only tighten** protection. The install retires your
+  original (see Migration); after it there is no overlay until you create one, and a loosening value in a new file is
   ignored.
 
 Without `/etc/piigate/config.json` nothing changes: the user install behaves as described elsewhere in this README.
@@ -193,26 +194,28 @@ the release's `SHA256SUMS`:
 
 ```bash
 git clone --branch v1.1.0 https://github.com/DragonKing026/piigate && cd piigate
-sudo install/system.sh install 1.1.0 <sha256> <rootwhy-version> [--documents <dir>]
+sudo install/system.sh install 1.1.0 <sha256> [<rootwhy-version>] [--documents <dir>]
 ```
 
 `system.sh` is the only code of the checkout that root runs: it downloads the tag's archive, checks it against the
-`sha256` and runs the installer from the archive, not from your checkout. `<rootwhy-version>` (a
+`sha256` and runs the installer from the archive, not from your checkout. `<rootwhy-version>` (optional; a
 [rootwhy](https://github.com/DragonKing026/rootwhy) release) is needed only when `/usr/local/bin/rootwhy` is not
-installed yet; the password dialog of the window and of `piigate system` uses it. `--documents` sets `{documents}`
+installed yet; the password dialog of the window and of `piigate system` uses it. `--documents` (install only, optional) sets `{documents}`
 (for example `~/Dokumenty` on a Polish desktop); without it `~/Documents` is used if it exists.
 
 **Migration.** The installer copies the values of your `~/.config/piigate/config.json` that do not loosen protection into
 `/etc/piigate/config.json` and prints a report. Values that loosen protection and unknown keys are not migrated: they are
-listed and stay in `~/.config/piigate/config.json.przed-438` — apply the loosening ones again in the settings window
-(password and a visible diff). An invalid value aborts the install before anything is changed. Project snapshots
+listed — apply the loosening ones again in the settings window (password and a visible diff). Your whole original file,
+not only those values, is kept as `~/.config/piigate/config.json.przed-438`, and `config.json` itself is removed. An invalid value aborts the install before anything is changed. Project snapshots
 (`.claude/piigate.json` approvals) of the user install are copied, as a union, to `/etc/piigate/projekty`.
 
 **Settings window** — `piigate settings` or the desktop entry "piigate settings" (GTK 4 + libadwaita; human only, the
 agent is refused). Changes are collected and shown in a preview, loosening ones in red. Saving asks for your password in
 the rootwhy dialog, which shows the exact `piigate-admin` command. The window also has the history of saved
-configurations with *Restore*, and the status block. One save or restore is at most 24 operations: save in parts, or for
-a bigger restore run `piigate-admin restore` step by step. Texts are Polish or English by locale.
+configurations with *Restore*, and the status block. One save or restore is at most 24 operations: save in parts. A restore
+brings back a whole saved state, and there is no partial restore: a state whose difference from the current settings is
+more than 24 operations cannot be restored in one call (the window says "too many changes"). Revert it by hand in
+several smaller saves in the window (or `piigate-admin set` calls). Texts are Polish or English by locale.
 
 **Check and maintain:**
 
@@ -221,7 +224,8 @@ a bigger restore run `piigate-admin restore` step by step. Texts are Polish or E
   The same version is a repair: a missing managed file, polkit policy, wrapper or desktop entry is recreated from the
   installed copy;
 - `piigate system uninstall` renames `/etc/piigate` to `/etc/piigate.uninstalled-<time>` (history kept), gives the
-  configuration back to you (when you have none), and removes `/opt/piigate`, the polkit policy and the managed entry.
+  configuration back to you (when you have no file of your own), and removes `/opt/piigate`, the polkit policy, the
+  project-add wrapper, the desktop entry and the managed entry.
   rootwhy stays.
 
 **Good to know:**

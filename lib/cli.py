@@ -315,7 +315,7 @@ def system_cmd(arg) -> int:
     else:
         print(
             "usage: piigate system update VERSION SHA256 | uninstall\n"
-            "first installation: run install/system.sh install VERSION SHA256 ROOTWHY-VERSION from a fresh clone of the release tag",
+            "first installation: run install/system.sh install VERSION SHA256 [ROOTWHY-VERSION] [--documents DIR] from a fresh clone of the release tag",
             file=sys.stderr,
         )
         return 2

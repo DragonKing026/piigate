@@ -38,7 +38,7 @@ that account controls: files in your home directory, environment variables (also
 
 What is out of its reach there: the code (`/opt/piigate`), the hooks, the settings (`/etc/piigate/config.json`), whether
 the plugin is enabled (Claude Code managed settings), and the project snapshots (the polkit action adds a project's
-filters without a password; removals need the password). Your `~/.config/piigate/config.json` can only tighten.
+filters without a password in an active local session; removals need the password). Your `~/.config/piigate/config.json` can only tighten.
 
 Hardening you can rely on:
 
@@ -46,8 +46,8 @@ Hardening you can rely on:
   from `$HOME` or `$EUID`;
 - the managed entry sets `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`,
   `BASH_ENV` and `ENV` to empty values;
-- the root helper checks its own code tree (owner, modes, no symlinks) before it runs, and refuses to run through
-  `pkexec`;
+- the root helper checks its own code tree (owner, modes, no symlinks) before it runs; settings changes
+  (`set`, `restore`, `project-approve`) refuse `pkexec`, and `project-add` runs only through `pkexec`;
 - configuration files are read bounded and without blocking (no FIFO or huge file can hang a hook).
 
 Accepted limitations — these are not vulnerabilities:
@@ -61,8 +61,8 @@ Accepted limitations — these are not vulnerabilities:
 - **The first install runs `install/system.sh` from a checkout the agent could have edited.** Use a fresh clone of the
   release tag, check that `git status` is clean, and compare the `sha256` with the release page.
 - **`claude --bare`:** to be verified at the trial install.
-- **The history is world-readable.** The copies in `/etc/piigate/historia` and the journal there are old versions of
-  `config.json`, which is readable too: do not put secrets in the configuration.
+- **The history is world-readable.** The copies in `/etc/piigate/historia`, the journal there and the project journal
+  (`projekty.jsonl`) are readable by every user, like `config.json` itself: do not put secrets in the configuration.
 
 ## Consent instead of a denial
 
