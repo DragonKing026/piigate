@@ -1,5 +1,15 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # piigate — sensitive data through the filter (piigate plugin). Usage: piigate help, the plugin's README.md.
-set -euo pipefail
-ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-exec python3 -I "$ROOT/lib/cli.py" "$@"
+# A POSIX trampoline to bin/piigate.bash (why: hooks/run.sh). System mode (the test of config.system_mode()) →
+# /bin/bash -p with PATH=/usr/bin:/bin, like the hooks; user mode → `bash` from PATH, as in 1.0.27.
+unset -f '[' test command readlink 2>/dev/null
+unset CDPATH
+sysetc=/etc/piigate
+if [ -e "$sysetc/config.json" ] || [ -L "$sysetc/config.json" ] || { [ -d "$sysetc" ] && ! [ -x "$sysetc" ]; }; then
+    PATH=/usr/bin:/bin
+    export PATH
+    self="$(readlink -f "$0")" || exit 1
+    exec /bin/bash -p "${self%/*}/piigate.bash" "$@"
+fi
+self="$(readlink -f "$0")" || exit 1
+exec bash "${self%/*}/piigate.bash" "$@"

@@ -799,9 +799,94 @@ class TestHookScripts(unittest.TestCase):
         fake.chmod(0o755)
         return d, marker
 
-    def test_shebang_is_absolute_privileged_bash(self):
-        for name in ("run.sh", "link.sh"):
-            self.assertEqual((ROOT / "hooks" / name).read_text().splitlines()[0], "#!/bin/bash -p", name)
+    def test_entry_points_are_posix_trampolines(self):
+        """F2: /bin/sh exists everywhere (/bin/bash does not: NixOS, Guix). The sh part runs only builtins after `unset -f`
+        and hands over to the .bash sibling: /bin/bash -p in system mode, `bash -p` from PATH in user mode."""
+        for path in (ROOT / "hooks/run.sh", ROOT / "hooks/link.sh", ROOT / "bin/piigate"):
+            text = path.read_text()
+            self.assertEqual(text.splitlines()[0], "#!/bin/sh", path)
+            self.assertIn("unset -f '[' test command", text, path)
+            self.assertIn("exec /bin/bash -p ", text, path)
+            self.assertTrue((path.parent / f"{path.name.removesuffix('.sh')}.bash").is_file(), path)
+            self.assertTrue(os.access(path, os.X_OK), path)
+        for path in (ROOT / "hooks/run.bash", ROOT / "hooks/link.bash", ROOT / "bin/piigate.bash"):
+            self.assertFalse(os.access(path, os.X_OK), f"{path}: started through bash, never found on PATH")
+
+    def test_imported_functions_cannot_steer_the_trampoline(self):
+        """A /bin/sh that is bash imports BASH_FUNC_* even in POSIX mode: a `[`/`test` that always fails would turn system
+        mode into user mode, where `bash` comes from the agent's PATH. The trampoline unsets them before any use."""
+        d = self.base / "fake-path-bash"
+        d.mkdir(exist_ok=True)
+        marker = d / "ran"
+        marker.unlink(missing_ok=True)
+        fake = d / "bash"
+        fake.write_text(f"#!/bin/sh\necho x > '{marker}'\ncat >/dev/null\n")
+        fake.chmod(0o755)
+        # fail only the existence tests, so that without the `unset -f` the user branch would go on to exec that bash
+        lying = '() { case $1 in -e|-L|-d|-f) return 1 ;; esac; builtin test "$@"; }'
+        functions = {"BASH_FUNC_[%%": lying.replace("builtin test", "builtin ["), "BASH_FUNC_test%%": lying}
+        self.run_hook({**functions, "PATH": f"{d}:{os.environ['PATH']}"}, self.etc)
+        self.assertFalse(marker.exists(), "an imported function switched system mode off (bash from PATH ran)")
+        self.run_hook({"PATH": f"{d}:{os.environ['PATH']}"}, self.empty_etc)  # control: user mode takes bash from PATH
+        self.assertTrue(marker.exists())
+
+    def test_trampoline_denies_when_bash_cannot_start(self):
+        """Deny by default also in the sh part: no `bash` on PATH (user mode) or no run.bash → the gate denies and the
+        filter hides the output, as run.bash does when Python fails."""
+        tools = self.base / "no-bash-path"
+        tools.mkdir(exist_ok=True)
+        for name in ("cat", "head", "grep", "sed"):
+            link = tools / name
+            if not link.is_symlink():
+                link.symlink_to(shutil.which(name))
+        env = {k: v for k, v in os.environ.items() if k != "PIIGATE_TEST_ETC"}
+        env["PATH"] = str(tools)
+        lone = self.base / "lone" / "hooks"
+        lone.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(HOOK, lone / "run.sh")  # without run.bash
+        for script, path in ((HOOK, str(tools)), (lone / "run.sh", os.environ["PATH"])):
+            with self.subTest(script=str(script)):
+                env["PATH"] = path
+                gate = subprocess.run(["/bin/sh", str(script), "gate"], input='{"tool_name":"Bash"}', env=env,
+                                      capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual(json.loads(gate.stdout)["hookSpecificOutput"]["permissionDecision"], "deny", gate.stderr)
+                post = subprocess.run(["/bin/sh", str(script), "filter"], input='{"tool_name":"Bash","tool_response":{}}',
+                                      env=env, capture_output=True, text=True, timeout=60, check=False)
+                hidden = json.loads(post.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+                self.assertIn("Output hidden", hidden["stdout"])
+
+    def test_bin_piigate_system_mode_environment(self):
+        """F3: in system mode `piigate` runs /usr/bin/python3 -I with PATH=/usr/bin:/bin and without LD_*/PYTHON*
+        variables; in user mode python3 comes from PATH, as in 1.0.27. Seam: the copy's /etc and python are moved."""
+        tree = self.base / "cli-env"
+        shutil.rmtree(tree, ignore_errors=True)
+        (tree / "bin").mkdir(parents=True)
+        dump = tree / "dump.txt"
+        stub = tree / "stub-python"
+        stub.write_text(f"#!/bin/sh\nenv > '{dump}'\n")
+        stub.chmod(0o755)
+        etc = tree / "etc"
+        etc.mkdir()
+        for name, subs in (("piigate", {"sysetc=/etc/piigate": f"sysetc={etc}"}),
+                           ("piigate.bash", {"sysetc=/etc/piigate": f"sysetc={etc}", "python=/usr/bin/python3": f"python={stub}"})):
+            text = (ROOT / "bin" / name).read_text()
+            for old, new in subs.items():
+                self.assertIn(old, text)
+                text = text.replace(old, new)
+            (tree / "bin" / name).write_text(text)
+        (tree / "bin/piigate").chmod(0o755)
+        d, marker = self.fake_python("fake-cli-python")
+        env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "LD_LIBRARY_PATH": "/nonexistent", "LD_AUDIT": "",
+               "PYTHONINSPECT": "1", "PYTHONSAFEPATH": "1"}
+        subprocess.run([str(tree / "bin/piigate"), "status"], env=env, capture_output=True, timeout=60, check=False)
+        self.assertTrue(marker.exists(), "user mode: python3 from PATH, as in 1.0.27")
+        marker.unlink()
+        (etc / "config.json").write_text("{}\n")
+        subprocess.run([str(tree / "bin/piigate"), "status"], env=env, capture_output=True, timeout=60, check=False)
+        self.assertFalse(marker.exists())
+        seen = dict(line.split("=", 1) for line in dump.read_text().splitlines() if "=" in line)
+        self.assertEqual(seen["PATH"], "/usr/bin:/bin")
+        self.assertFalse([k for k in seen if k.startswith(("LD_", "PYTHON"))], seen.keys())
 
     def test_run_sh_ignores_path_python(self):
         d, marker = self.fake_python("fake-path-python")
@@ -859,16 +944,20 @@ class TestHookScripts(unittest.TestCase):
         self.assertFalse(marker.exists(), r.stderr)
 
     def sed_copy(self, name: str, tree: Path, subs: dict[str, str]) -> Path:
-        """A copy of hooks/<name> inside `tree`/hooks (so its root is `tree`), with the in-script constants replaced:
-        sysetc, optdir and the python path are variables of the script, not environment, so tests move them this way."""
-        text = (ROOT / "hooks" / name).read_text()
+        """A copy of hooks/<name> and its .bash sibling inside `tree`/hooks (so their root is `tree`), with the in-script
+        constants replaced in whichever of the two has them (sysetc and optdir are in both, the python path and the
+        passwd lookup in the .bash part): they are variables of the scripts, not environment, so tests move them this way.
+        Returns the copy of the trampoline."""
+        sibling = f"{name.removesuffix('.sh')}.bash"
+        texts = {n: (ROOT / "hooks" / n).read_text() for n in (name, sibling)}
         for old, new in subs.items():
-            self.assertIn(old, text)
-            text = text.replace(old, new)
+            self.assertTrue(any(old in t for t in texts.values()), old)
+            texts = {n: t.replace(old, new) for n, t in texts.items()}
         (tree / "hooks").mkdir(parents=True, exist_ok=True)
         (tree / "lib").mkdir(exist_ok=True)
+        for n, body in texts.items():
+            (tree / "hooks" / n).write_text(body)
         copy = tree / "hooks" / name
-        copy.write_text(text)
         copy.chmod(0o755)
         return copy
 
@@ -935,13 +1024,31 @@ class TestHookScripts(unittest.TestCase):
         version = tree / "var/opt/piigate/1.1.0"
         shutil.copytree(ROOT / "bin", version / "bin", ignore=shutil.ignore_patterns("shfmt-*"))
         (tree / "var/opt/piigate/current").symlink_to("1.1.0")
-        text = (ROOT / "hooks/link.sh").read_text()
+        text = (ROOT / "hooks/link.bash").read_text()
         lookup = 'IFS=: read -r _ _ _ _ _ home _ < <(getent passwd "$(/usr/bin/id -u)")'
         self.assertIn(lookup, text)
         self.sed_copy("link.sh", version, {"optdir=/opt/piigate": f"optdir={tree}/opt/piigate", lookup: f'home="{home}"'})
         env = {k: v for k, v in os.environ.items() if k != "PIIGATE_TEST_ETC"}
         subprocess.run([str(version / "hooks/link.sh")], env=env, check=True, timeout=30)
         self.assertEqual(os.readlink(home / ".local/bin/piigate"), f"{tree}/opt/piigate/current/bin/piigate")
+
+    def test_link_sh_system_mode_never_uses_home(self):
+        """In system mode the link goes to the passwd home also for a plugins/cache copy — never to the agent's $HOME.
+        Seam: the copy's /etc is a temp dir with config.json and the passwd lookup names a temp home."""
+        tree = self.base / "link-sysmode"
+        shutil.rmtree(tree, ignore_errors=True)
+        passwd_home, agent_home = tree / "passwd-home", tree / "agent-home"
+        for h in (passwd_home, agent_home):
+            (h / ".local/bin").mkdir(parents=True)
+        cached = tree / "x/.claude/plugins/cache/piigate/piigate/1.1.0"
+        shutil.copytree(ROOT / "bin", cached / "bin", ignore=shutil.ignore_patterns("shfmt-*"))
+        lookup = 'IFS=: read -r _ _ _ _ _ home _ < <(getent passwd "$(/usr/bin/id -u)")'
+        self.sed_copy("link.sh", cached, {"sysetc=/etc/piigate": f"sysetc={self.etc}", lookup: f'home="{passwd_home}"'})
+        env = {k: v for k, v in os.environ.items() if k != "PIIGATE_TEST_ETC"}
+        env["HOME"] = str(agent_home)
+        subprocess.run([str(cached / "hooks/link.sh")], env=env, check=True, timeout=30)
+        self.assertFalse((agent_home / ".local/bin/piigate").is_symlink())
+        self.assertEqual(os.readlink(passwd_home / ".local/bin/piigate"), str(cached / "bin/piigate"))
 
     def test_link_sh_system_layout(self):
         home = self.base / "sys-home"

@@ -1,55 +1,46 @@
-#!/bin/bash -p
-# piigate hook: gate (PreToolUse) | filter (PostToolUse). Deny by default also when Python fails to start, crashes
-# or times out — a PostToolUse hook without output would show the model the original (see the hooks documentation).
-# `-p` (privileged mode): bash ignores BASH_ENV/ENV, SHELLOPTS and functions imported from the environment, and the
-# shebang names bash by absolute path, so nothing the agent put in the environment runs before this script does.
-set -uo pipefail
+#!/bin/sh
+# piigate hook: gate (PreToolUse) | filter (PostToolUse) — a POSIX trampoline to hooks/run.bash, which does the work.
+# /bin/sh exists on every system, /bin/bash does not (NixOS, Guix; 1.0.27 started with `#!/usr/bin/env bash`):
+# - system mode (the test of config.system_mode(): /etc/piigate/config.json exists or is a symlink, or /etc/piigate cannot
+#   be searched) → /bin/bash -p with PATH=/usr/bin:/bin: nothing is looked up in the agent's PATH;
+# - user mode → `bash` from PATH, as in 1.0.27, with -p (no BASH_ENV, SHELLOPTS or imported functions in the script).
+# A /bin/sh that is bash imports functions from the environment (BASH_FUNC_*), even in POSIX mode: every name used below is
+# unset first (`unset` is a special builtin, a function cannot shadow it). An exported SHELLOPTS would act here before -p
+# does: the system install pins it empty (SECURITY.md). Deny by default: when bash or run.bash cannot be started, the gate
+# denies and the filter hides the output — the same answers as run.bash.
+unset -f '[' test command cd pwd cat head grep sed printf 2>/dev/null
 unset CDPATH
 mode="${1:-}"
-src="${BASH_SOURCE[0]}"
-[[ $src == */* ]] || src="./$src"
-root="$(cd -P -- "${src%/*}/.." && pwd -P)"
-# System mode: /etc/piigate/config.json exists. PIIGATE_TEST_ETC (tests only) can only ADD system mode, for a copy that
-# is not the installed system copy (not under /opt/piigate, nor under its physical path — /opt may be a symlink, as on
-# ostree systems); it can never switch the real check off. The three locations below are variables, not environment.
 sysetc=/etc/piigate
 optdir=/opt/piigate
+src=$0
+case $src in */*) ;; *) src="./$src" ;; esac
+dir="${src%/*}"
 system=
-if [[ -f $sysetc/config.json ]]; then
+if [ -e "$sysetc/config.json" ] || [ -L "$sysetc/config.json" ] || { [ -d "$sysetc" ] && ! [ -x "$sysetc" ]; }; then
     system=1
-elif [[ -n ${PIIGATE_TEST_ETC:-} && -f $PIIGATE_TEST_ETC/config.json ]]; then
-    physopt="$(cd -P -- "$optdir" 2>/dev/null && pwd -P)"
-    [[ $root == "$optdir"/* || (-n $physopt && $root == "$physopt"/*) ]] || system=1
-fi
-python=python3
-timeout_bin=timeout
-bad=
-if [[ -n $system ]]; then
-    # Only system tools: the agent controls PATH. A missing /usr/bin/python3 is not searched for — the call is denied.
-    PATH=/usr/bin:/bin
-    export PATH
-    python=/usr/bin/python3
-    timeout_bin=/usr/bin/timeout
-    # hook.py reads $HOME (expanduser) and CLAUDE_PLUGIN_ROOT from the environment, which the agent can set: pass the
-    # passwd home and the physical plugin root instead. No passwd entry -> deny by default.
-    pwline="$(getent passwd "$(/usr/bin/id -u)")" || pwline=
-    IFS=: read -r _ _ _ _ _ home _ <<<"$pwline"
-    if [[ -n ${home:-} ]]; then
-        export HOME="$home"
-        export CLAUDE_PLUGIN_ROOT="$root"
-    else
-        bad=1
+elif [ -n "${PIIGATE_TEST_ETC:-}" ] && [ -f "$PIIGATE_TEST_ETC/config.json" ]; then
+    # tests only: it may ADD system mode, never for the installed copy (run.bash applies the same rule)
+    system=1
+    root="$(cd -P -- "$dir/.." && pwd -P)" || root=
+    physopt="$(cd -P -- "$optdir" 2>/dev/null && pwd -P)" || physopt=
+    case $root in "$optdir"/*) system= ;; esac
+    if [ -n "$physopt" ]; then
+        case $root in "$physopt"/*) system= ;; esac
     fi
 fi
-input="$(cat)"
-limit=170
-[[ $mode == gate ]] && limit=140  # > the consent password window (120 s), < the PreToolUse timeout (150 s)
-if [[ -z $bad ]] && output="$(printf '%s' "$input" | "$timeout_bin" "$limit" "$python" -I "$root/lib/hook.py" "$mode")"; then
-    [[ -n $output ]] && printf '%s\n' "$output"
-    exit 0
+if [ -n "$system" ]; then
+    PATH=/usr/bin:/bin
+    export PATH
+    if [ -x /bin/bash ] && [ -r "$dir/run.bash" ]; then
+        exec /bin/bash -p "$dir/run.bash" "$@"
+    fi
+elif command -v bash >/dev/null 2>&1 && [ -r "$dir/run.bash" ]; then
+    exec bash -p "$dir/run.bash" "$@"
 fi
+input="$(cat)"
 message='[piigate] Output hidden — the filter failed to start or timed out (deny by default). The original was NOT shown. Diagnosis: piigate status.'
-if [[ $mode == gate ]]; then
+if [ "$mode" = gate ]; then
     printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \
         "piigate: the gate failed to start or timed out — call blocked (deny by default). Diagnosis: piigate status."
     exit 0
