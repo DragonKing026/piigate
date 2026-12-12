@@ -255,9 +255,20 @@ def checks(root_prefix: Path = Path("/")) -> list[Check]:
         _file_check(root / WRAPPER_FILE, "/" + WRAPPER_FILE, stat.S_ISREG, 0o755),
         _file_check(root / ICON_FILE, "icon: /" + ICON_FILE, stat.S_ISREG, 0o644),
     ]
+    out.append(_gui_check())
     if (overlay := _overlay_check()) is not None:
         out.append(overlay)
     return out
+
+
+def _gui_check() -> Check:
+    ok = _gui_ok()
+    return Check(ok, _t("biblioteki okna ustawień (GTK 4, libadwaita, python3-gi)", "GUI libraries (GTK 4, libadwaita, python3-gi)")
+                 if ok else _t(
+        "brak bibliotek okna ustawień (GTK 4, libadwaita, python3-gi) — uruchom `piigate system update <zainstalowana wersja> <sha256>` "
+        f"albo doinstaluj pakiety: {GUI_PACKAGES_HELP}",
+        "GUI libraries (GTK 4, libadwaita, python3-gi) are missing — run `piigate system update <installed version> <sha256>` "
+        f"as a repair, or install the packages: {GUI_PACKAGES_HELP}"))  # fmt: skip
 
 
 # --- installer (root; `install/system.sh` → `lib/system_main.py`) --------------------------------------------------
@@ -271,6 +282,8 @@ def checks(root_prefix: Path = Path("/")) -> list[Check]:
 
 RELEASE_URL = "https://github.com/DragonKing026/piigate/archive/refs/tags/v{version}.tar.gz"
 ROOTWHY_URL = "https://github.com/DragonKing026/rootwhy/releases/download/v{version}/{name}"
+# The rootwhy release the installer fetches when none is installed and none is given on the command line.
+ROOTWHY_DEFAULT = "3.0.1"
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_ARCHIVE_FILES = 5000
 MAX_USER_CONFIG = 1024 * 1024
@@ -288,6 +301,23 @@ DESKTOP_FILE = f"usr/share/applications/{APP_ID}.desktop"
 OLD_DESKTOP_FILE = "usr/share/applications/piigate-settings.desktop"  # 1.1.1 and earlier: not matched by the window's app id
 ICON_FILE = f"usr/share/icons/hicolor/scalable/apps/{APP_ID}.svg"
 BACKUP_NAME = "config.json.przed-438"
+# What the settings window needs (lib/piigate/gui: GTK 4 and libadwaita through PyGObject). The first package manager
+# found, in this order: (binary, argv, extra env). `_install_gui_deps` runs it; nothing here goes through a shell.
+GUI_PROBE = (
+    "import gi\n"
+    "gi.require_version('Gtk', '4.0')\n"
+    "gi.require_version('Adw', '1')\n"
+    "from gi.repository import Gtk, Adw\n"
+)
+GUI_PACKAGES = (
+    ("/usr/bin/apt-get", ["/usr/bin/apt-get", "install", "-y", "--no-install-recommends", "python3-gi", "gir1.2-gtk-4.0", "gir1.2-adw-1"],
+     {"DEBIAN_FRONTEND": "noninteractive"}),
+    ("/usr/bin/dnf", ["/usr/bin/dnf", "install", "-y", "python3-gobject", "gtk4", "libadwaita"], {}),
+    ("/usr/bin/pacman", ["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "python-gobject", "gtk4", "libadwaita"], {}),
+    ("/usr/bin/zypper", ["/usr/bin/zypper", "--non-interactive", "install", "python3-gobject", "typelib-1_0-Gtk-4_0", "typelib-1_0-Adw-1"], {}),
+)  # fmt: skip
+GUI_PACKAGES_HELP = ("Debian/Ubuntu: python3-gi gir1.2-gtk-4.0 gir1.2-adw-1; Fedora: python3-gobject gtk4 libadwaita; "
+                     "Arch: python-gobject gtk4 libadwaita; openSUSE: python3-gobject typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1")
 # What `uninstall` leaves at /opt/piigate/current: Claude Code sessions started in system mode have this plugin's hooks
 # loaded (the gate fails closed), and they run ${CLAUDE_PLUGIN_ROOT}/<file> on every tool call. With the directory gone
 # every call is refused until /reload-plugins; so a stub with the same files, which allow and do nothing, stays.
@@ -638,6 +668,50 @@ def _refresh_caches() -> None:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                timeout=30, check=False)  # fmt: skip
+
+
+def _real_root(root: Path) -> bool:
+    """Only the real root gets the package manager; tests build a fake tree elsewhere."""
+    return str(root) == "/"
+
+
+def _gui_ok() -> bool:
+    """True when the system Python can import GTK 4 and libadwaita. Imports only: it never opens a display."""
+    import subprocess
+
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    try:
+        done = subprocess.run(["/usr/bin/python3", "-I", "-c", GUI_PROBE], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=60, check=False)  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def _install_gui_deps() -> None:
+    """The settings window needs GTK 4, libadwaita and PyGObject. Installs them through the system package manager when
+    they are missing (the output goes to the terminal), so the owner needs no second step. Raises InstallError — before
+    anything of piigate is written — when it cannot."""
+    import subprocess
+
+    if _gui_ok():
+        return
+    manual = f"install the packages by hand ({GUI_PACKAGES_HELP}) and run the installer again"
+    for binary, argv, extra in GUI_PACKAGES:
+        if not os.path.exists(binary):
+            continue
+        _say(f"installing the libraries of the settings window: {' '.join(argv)}")
+        env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", **extra}
+        try:
+            done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=900, check=False)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise InstallError(f"{os.path.basename(binary)} failed ({type(e).__name__}), nothing installed — {manual}") from None
+        if done.returncode != 0:
+            raise InstallError(f"{os.path.basename(binary)} exited with {done.returncode}, nothing installed — {manual}")
+        if not _gui_ok():
+            raise InstallError(f"GTK 4 and libadwaita are still not importable after {os.path.basename(binary)}, nothing installed — {manual}")
+        return
+    raise InstallError(f"no known package manager (apt-get, dnf, pacman, zypper), nothing installed — {manual}")
 
 
 def _managed_bytes() -> bytes:
@@ -1004,10 +1078,10 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
         if documents and user is None:
             raise InstallError("--documents needs a user (run through sudo)")
         need_rootwhy = not _rootwhy_ok(root)
-        if need_rootwhy and not rootwhy_version:
-            raise InstallError("rootwhy is not installed: give its release version as the last argument")
         tree = _release(version, sha256, source, workdir)
-        rootwhy = _fetch_rootwhy(rootwhy_version) if need_rootwhy else {}
+        rootwhy = _fetch_rootwhy(rootwhy_version or ROOTWHY_DEFAULT) if need_rootwhy else {}
+        if _real_root(root):
+            _install_gui_deps()
         report: list[str] = []
         # everything that can fail on the user's data is read and checked before the first change
         cfg, raw = {}, None
@@ -1108,6 +1182,8 @@ def update(version: str, sha256: str, root_prefix: Path = Path("/"), *, source: 
         if not os.path.lexists(root / "etc/piigate/config.json"):
             raise InstallError("system mode is not installed — run install/system.sh install from a fresh clone of the release tag")
         old = _current_version(root)
+        if _real_root(root):
+            _install_gui_deps()  # also the repair path: `status` points here
         with _system_dir(root):
             if old == version:
                 dest = root / "opt/piigate" / version

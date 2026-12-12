@@ -198,9 +198,16 @@ sudo install/system.sh install 1.1.2 <sha256> [<rootwhy-version>] [--documents <
 ```
 
 `system.sh` is the only code of the checkout that root runs: it downloads the tag's archive, checks it against the
-`sha256` and runs the installer from the archive, not from your checkout. `<rootwhy-version>` (optional; a
-[rootwhy](https://github.com/DragonKing026/rootwhy) release) is needed only when `/usr/local/bin/rootwhy` is not
-installed yet; the password dialog of the window and of `piigate system` uses it. `--documents` (install only, optional) sets `{documents}`
+`sha256` and runs the installer from the archive, not from your checkout. The installer brings what the settings
+window needs, so there is no second step: when `/usr/local/bin/rootwhy` is missing it downloads a
+[rootwhy](https://github.com/DragonKing026/rootwhy) release (verified against that release's `SHA256SUMS`; the
+password dialog of the window and of `piigate system` uses it), and when GTK 4, libadwaita or PyGObject are missing it
+installs them with `apt-get`, `dnf`, `pacman` or `zypper` (Debian/Ubuntu: `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`;
+Fedora: `python3-gobject gtk4 libadwaita`; Arch: `python-gobject gtk4 libadwaita`; openSUSE:
+`python3-gobject typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1`) before anything of piigate is written. If that fails nothing is
+installed and the message names the packages. `<rootwhy-version>` (optional) only overrides the default rootwhy
+release (3.0.1). `piigate system update` makes the same check, so `piigate status` points there when the libraries
+are missing. `--documents` (install only, optional) sets `{documents}`
 (for example `~/Dokumenty` on a Polish desktop); without it `~/Documents` is used if it exists.
 
 **Migration.** The installer copies the values of your `~/.config/piigate/config.json` that do not loosen protection into
@@ -235,7 +242,8 @@ several smaller saves in the window (or `piigate-admin set` calls). Texts are Po
   outside the window until your next save in the window records them;
 - `piigate system uninstall` renames `/etc/piigate` to `/etc/piigate.uninstalled-<time>` (history kept), gives the
   configuration back to you (when you have no file of your own), and removes the installed versions, the polkit policy,
-  the project-add wrapper, the desktop entry, its icon and the managed entry. rootwhy stays.
+  the project-add wrapper, the desktop entry, its icon and the managed entry. rootwhy and the GUI libraries (shared
+  system packages) stay.
   `/opt/piigate` stays with an empty stub plugin (`current` → `removed`, hooks that only exit 0): Claude Code sessions
   opened while system mode was on have its hooks loaded and would refuse every tool call without it. Run `/reload-plugins`
   in them (or restart them), then `sudo rm -r /opt/piigate`. Your settings from before the installation stay in

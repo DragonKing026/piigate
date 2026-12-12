@@ -1,6 +1,8 @@
 #!/bin/bash -p
 # piigate system mode: install | update | uninstall (root). Usage:
 #   install <version> <sha256-of-the-release-tarball> [<rootwhy-version>] [--documents <dir>]
+#     (rootwhy is fetched when missing: the optional <rootwhy-version> overrides the installer's default release;
+#     the libraries of the settings window — GTK 4, libadwaita, python3-gi — are installed through the system package manager)
 #   update <version> <sha256>        uninstall
 # Run `install` from a fresh clone of the release tag (SECURITY.md): this short script is the only code from the checkout
 # that root executes. It downloads the tag's tarball into a root-owned private directory, checks it against the sha256

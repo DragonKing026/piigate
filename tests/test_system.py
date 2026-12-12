@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,9 @@ class SystemChecks(unittest.TestCase):
         q = unittest.mock.patch.object(config, "system_mode", lambda: False)  # the real /etc is not under test
         q.start()
         self.addCleanup(q.stop)
+        g = unittest.mock.patch.object(system, "_gui_ok", lambda: True)  # the host's GTK is not under test
+        g.start()
+        self.addCleanup(g.stop)
         etc = self.root / "etc/piigate"
         etc.mkdir(parents=True)
         os.chmod(etc, 0o755)
@@ -335,6 +339,7 @@ class Installer(unittest.TestCase):
             unittest.mock.patch.object(system, "ROOT_UID", UID),
             unittest.mock.patch.object(config, "system_mode", lambda: False),
             unittest.mock.patch.object(system, "_download", self.download),
+            unittest.mock.patch.object(system, "_gui_ok", lambda: True),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -492,9 +497,16 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.install(), 1)
         self.assertEqual(os.listdir(self.root), [])
 
-    def test_rootwhy_version_needed_when_absent(self):
-        self.assertEqual(system.install(self.VERSION, self.sha(), "", self.root, user=self.user), 1)
-        self.assertEqual(os.listdir(self.root), [])
+    def test_rootwhy_default_version_when_none_given(self):
+        with unittest.mock.patch.object(system, "_fetch_rootwhy", return_value={}) as fetch:
+            self.assertEqual(system.install(self.VERSION, self.sha(), "", self.root, user=self.user), 0)
+        fetch.assert_called_once_with(system.ROOTWHY_DEFAULT)
+        self.assertEqual(system.ROOTWHY_DEFAULT, "3.0.1")
+
+    def test_rootwhy_explicit_version_overrides_default(self):
+        with unittest.mock.patch.object(system, "_fetch_rootwhy", return_value={}) as fetch:
+            self.assertEqual(system.install(self.VERSION, self.sha(), "2.0.0", self.root, user=self.user), 0)
+        fetch.assert_called_once_with("2.0.0")
 
     def test_existing_root_owned_rootwhy_is_kept(self):
         put(self.root / "usr/local/bin/rootwhy", b"mine", 0o755)
@@ -502,6 +514,52 @@ class Installer(unittest.TestCase):
         self.assertEqual(system.install(self.VERSION, self.sha(), "", self.root, user=self.user), 0)
         self.assertEqual((self.root / "usr/local/bin/rootwhy").read_bytes(), b"mine")
         self.assertFalse((self.root / "usr/local/bin/rootwhy-gtk").exists())
+
+    def test_gui_deps_not_touched_with_a_fake_root(self):
+        with (
+            unittest.mock.patch.object(system, "_gui_ok", side_effect=AssertionError("probed")),
+            unittest.mock.patch.object(subprocess, "run", side_effect=AssertionError("ran")),
+        ):
+            self.assertEqual(self.install(), 0)
+            self.assertEqual(system.update(self.VERSION, self.sha(), self.root), 0)  # the repair path
+
+    def test_gui_deps_run_before_any_change_and_failure_aborts(self):
+        with (
+            unittest.mock.patch.object(system, "_real_root", lambda root: True),
+            unittest.mock.patch.object(system, "_install_gui_deps", side_effect=system.InstallError("no GUI")) as deps,
+        ):
+            self.assertEqual(self.install(), 1)
+        deps.assert_called_once_with()
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_gui_deps_run_for_install_update_and_repair(self):
+        with (
+            unittest.mock.patch.object(system, "_real_root", lambda root: True),
+            unittest.mock.patch.object(system, "_install_gui_deps") as deps,
+        ):
+            self.assertEqual(self.install(), 0)
+            self.assertEqual(deps.call_count, 1)
+            self.assertEqual(system.update(self.VERSION, self.sha(), self.root), 0)  # repair
+            self.assertEqual(system.update("9.9.10", self.sha("9.9.10"), self.root), 0)  # new version
+            self.assertEqual(deps.call_count, 3)
+
+    def test_update_aborts_without_gui_libraries(self):
+        self.assertEqual(self.install(), 0)
+        before = sorted(os.listdir(self.root / "opt/piigate"))
+        with (
+            unittest.mock.patch.object(system, "_real_root", lambda root: True),
+            unittest.mock.patch.object(system, "_install_gui_deps", side_effect=system.InstallError("no GUI")),
+        ):
+            self.assertEqual(system.update("9.9.10", self.sha("9.9.10"), self.root), 1)
+        self.assertEqual(sorted(os.listdir(self.root / "opt/piigate")), before)
+
+    def test_checks_report_the_gui(self):
+        self.assertEqual(self.install(), 0)
+        for answer in (True, False):
+            with unittest.mock.patch.object(system, "_gui_ok", lambda a=answer: a):
+                gui = [c for c in system.checks(self.root) if "GUI libraries" in c.text["en"]]
+            self.assertEqual([c.ok for c in gui], [answer])
+        self.assertIn("piigate system update", gui[0].text["en"])
 
     def test_install_twice_is_refused(self):
         self.assertEqual(self.install(), 0)
@@ -1027,6 +1085,103 @@ class Installer(unittest.TestCase):
         self.assertIn("/reload-plugins", text)
         self.assertIn("sudo rm -r /opt/piigate", text)
         self.assertIn(system.BACKUP_NAME, text)
+
+
+class GuiDeps(unittest.TestCase):
+    """The GUI libraries: probe, package manager table, wiring (never a real package manager)."""
+
+    def run_deps(self, probes, managers=("/usr/bin/apt-get",), result=None):
+        """probes: the successive answers of the probe; result: what the package command returns (or raises)."""
+        answers = iter(probes)
+        calls: list[tuple] = []
+
+        def fake_run(argv, **kw):
+            calls.append((argv, kw))
+            if isinstance(result, BaseException):
+                raise result
+            return subprocess.CompletedProcess(argv, result if result is not None else 0)
+
+        with (
+            unittest.mock.patch.object(system, "_gui_ok", lambda: next(answers)),
+            unittest.mock.patch.object(os.path, "exists", lambda p: p in managers),
+            unittest.mock.patch.object(subprocess, "run", fake_run),
+            unittest.mock.patch.object(system, "_say", lambda t: None),
+        ):
+            try:
+                system._install_gui_deps()
+            finally:
+                self.calls = calls
+
+    def test_already_ok_runs_nothing(self):
+        self.run_deps([True])
+        self.assertEqual(self.calls, [])
+
+    def test_each_manager(self):
+        expected = {
+            "/usr/bin/apt-get": (["/usr/bin/apt-get", "install", "-y", "--no-install-recommends", "python3-gi", "gir1.2-gtk-4.0", "gir1.2-adw-1"],
+                                 {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}),
+            "/usr/bin/dnf": (["/usr/bin/dnf", "install", "-y", "python3-gobject", "gtk4", "libadwaita"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}),
+            "/usr/bin/pacman": (["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "python-gobject", "gtk4", "libadwaita"],
+                                {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}),
+            "/usr/bin/zypper": (["/usr/bin/zypper", "--non-interactive", "install", "python3-gobject", "typelib-1_0-Gtk-4_0", "typelib-1_0-Adw-1"],
+                                {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}),
+        }  # fmt: skip
+        for binary, (argv, env) in expected.items():
+            with self.subTest(binary):
+                self.run_deps([False, True], managers=(binary,))
+                self.assertEqual(len(self.calls), 1)
+                got_argv, kw = self.calls[0]
+                self.assertEqual(got_argv, argv)
+                self.assertEqual(kw["env"], env)
+                self.assertEqual(kw["timeout"], 900)
+                self.assertIs(kw["stdin"], subprocess.DEVNULL)
+                self.assertNotIn("capture_output", kw)
+                self.assertNotIn("stdout", kw)
+                self.assertFalse(kw.get("shell", False))
+
+    def test_order_apt_first(self):
+        self.run_deps([False, True], managers=("/usr/bin/dnf", "/usr/bin/apt-get"))
+        self.assertEqual(self.calls[0][0][0], "/usr/bin/apt-get")
+
+    def test_manager_failure_raises(self):
+        for result in (100, subprocess.TimeoutExpired("x", 900), OSError(2, "gone")):
+            with self.subTest(result=repr(result)), self.assertRaises(system.InstallError) as cm:
+                self.run_deps([False], result=result)
+            self.assertIn("gir1.2-adw-1", str(cm.exception))
+
+    def test_still_missing_after_install_raises(self):
+        with self.assertRaises(system.InstallError) as cm:
+            self.run_deps([False, False])
+        self.assertIn("still not importable", str(cm.exception))
+        self.assertIn("libadwaita", str(cm.exception))
+
+    def test_no_known_manager_raises_with_packages(self):
+        with self.assertRaises(system.InstallError) as cm:
+            self.run_deps([False], managers=())
+        self.assertEqual(self.calls, [])
+        for name in ("python3-gi", "gir1.2-adw-1", "python3-gobject", "libadwaita", "python-gobject", "typelib-1_0-Adw-1"):
+            self.assertIn(name, str(cm.exception))
+
+    def test_probe_command(self):
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen.update(argv=argv, **kw)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with unittest.mock.patch.object(subprocess, "run", fake_run):
+            self.assertTrue(system._gui_ok())
+        self.assertEqual(seen["argv"][:3], ["/usr/bin/python3", "-I", "-c"])
+        self.assertEqual(seen["env"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        self.assertEqual(seen["timeout"], 60)
+        self.assertIn("Adw", seen["argv"][3])
+        self.assertNotIn("init", seen["argv"][3])  # no display
+        for bad in (subprocess.CompletedProcess([], 1),):
+            with unittest.mock.patch.object(subprocess, "run", return_value=bad):
+                self.assertFalse(system._gui_ok())
+        for exc in (OSError(2, "no python"), subprocess.TimeoutExpired("x", 60)):
+            with unittest.mock.patch.object(subprocess, "run", side_effect=exc):
+                self.assertFalse(system._gui_ok())
 
 
 class SystemMain(unittest.TestCase):
