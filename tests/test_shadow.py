@@ -6,6 +6,7 @@ command. Everything here is synthetic."""
 import fcntl
 import json
 import os
+import shutil
 import statistics
 import sys
 import tempfile
@@ -399,6 +400,10 @@ class TestShadow(unittest.TestCase):
         Path(shadow.path()).write_text("{not json", encoding="utf-8")
         self.watch("ls")
         self.assertEqual(self.counts().get("same-allow"), 1)
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":

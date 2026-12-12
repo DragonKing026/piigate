@@ -7,6 +7,7 @@ import ast
 import fcntl
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -3173,6 +3174,10 @@ class TestRound9(Base):
         ):
             with self.subTest(command):
                 self.allow(command)
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":

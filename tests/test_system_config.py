@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -688,6 +689,10 @@ class TestSystemSnapshots(unittest.TestCase):
         self.assertEqual(calls[0][:7], ["/usr/bin/sudo", "-k", "-A", "--", project.ADMIN, "set", "shell_shadow=true"])
         self.assertEqual(calls[0][7], "--opis")
         self.assertFalse((self.home / ".config" / "piigate" / "config.json").exists())  # nothing written locally
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ GTK 4 / libadwaita or a display."""
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -39,6 +40,7 @@ class TestWindow(unittest.TestCase):
 
     def setUp(self):
         self.system = Path(tempfile.mkdtemp(prefix="piigate-gui-smoke-")) / "piigate"
+        self.addCleanup(shutil.rmtree, self.system.parent, ignore_errors=True)
         (self.system / "historia").mkdir(parents=True)
         os.chmod(self.system, 0o755)
         os.chmod(self.system / "historia", 0o755)

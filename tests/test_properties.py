@@ -11,6 +11,7 @@ fuzz targets: tests/fuzz_properties.py hands them to Atheris (coverage-guided fu
 
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -28,6 +29,7 @@ try:
     from hypothesis import HealthCheck, given, settings, strategies as st
 except ImportError:  # the plain suites run without hypothesis
     print("hypothesis not installed — property tests skipped", file=sys.stderr)
+    shutil.rmtree(TMP, ignore_errors=True)
     sys.exit(0)
 
 from piigate import config, gate, rules, text, verdict
@@ -233,6 +235,10 @@ class TestGateParsing(unittest.TestCase):
         cfg = config.load()
         cfg["sources"]["only_phi_projects"] = False
         cls.gate = gate.Gate(cfg, str(TMP))
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ Synthetic data only; SYSTEM_DIR is a temporary directory."""
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -110,6 +111,7 @@ class TestEditor(unittest.TestCase):
 class TestSystemFiles(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="piigate-gui-test-"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.system = self.dir / "piigate"
         (self.system / "historia").mkdir(parents=True)
         for p in (self.system, self.system / "historia"):

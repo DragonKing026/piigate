@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -708,6 +709,10 @@ class TestTrustedTree(unittest.TestCase):  # A
                 unittest.mock.patch.object(config, "SYSTEM_DIR", empty), unittest.mock.patch.object(sys, "argv", ["x", "history"]), \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(admin_main.main(), 0)  # not root: no tree check, history just works
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":

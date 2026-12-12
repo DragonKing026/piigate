@@ -9,6 +9,7 @@ nothing; these tests fail instead. Everything here is synthetic.
 import ast
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -394,6 +395,10 @@ class TestRecording(World):
         self.assertEqual(day["reasons"]["old-allow-new-deny"], {"stdin-receiver": 1})
         self.assertEqual(day["causes"], {"human-only-precise": 1})
         self.assertEqual(day["reasons"]["old-deny-new-allow"], {"human-only": 1})
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":

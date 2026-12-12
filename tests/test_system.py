@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -1235,6 +1236,10 @@ class SystemCommand(unittest.TestCase):
         with unittest.mock.patch.object(cli, "_agent", lambda: False), unittest.mock.patch.object(config, "system_mode", lambda: False):
             self.assertEqual(cli.main(["system", "uninstall"]), 1)
 
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -420,5 +420,9 @@ class TestStorage(unittest.TestCase):
         self.assertIsNotNone(g.bash(f"cat {self.path()}"))
 
 
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
