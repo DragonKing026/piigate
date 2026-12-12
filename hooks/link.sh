@@ -2,8 +2,9 @@
 # piigate hook (SessionStart): a POSIX trampoline to hooks/link.bash, which keeps ~/.local/bin/piigate pointing at the
 # current version. Why a trampoline and why every name is unset first: hooks/run.sh. System mode (the test of
 # config.system_mode()) → /bin/bash -p with PATH=/usr/bin:/bin; user mode → `bash -p` from PATH. Nothing that fails
-# here interrupts the session.
-unset -f '[' test command 2>/dev/null
+# here interrupts the session: an exec that fails just ends the hook, which only maintains a symlink. The installed system
+# copy starts as `#!/bin/bash -p` (the installer rewrites the first line; see hooks/run.sh).
+unset -f '[' test command bash 2>/dev/null
 unset CDPATH
 sysetc=/etc/piigate
 src=$0

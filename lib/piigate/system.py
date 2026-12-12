@@ -183,6 +183,26 @@ def _current_check(root: Path) -> Check:
     return Check(True, _t(f"/opt/piigate/current → {real.name}", f"/opt/piigate/current -> {real.name}"))
 
 
+def _shebang_check(root: Path) -> Check | None:
+    """The installed entry points start exactly with `#!/bin/bash -p` (see PINNED_SHEBANG). None when `current` itself
+    is not usable — `_current_check` reports that."""
+    if not _current_check(root).ok:
+        return None
+    real = root / "opt/piigate" / os.path.basename(os.readlink(root / "opt/piigate/current"))
+    bad = []
+    for rel in ENTRY_POINTS:
+        try:
+            if not _read(real / rel)[: len(PINNED_SHEBANG)] == PINNED_SHEBANG:
+                bad.append(rel)
+        except OSError:
+            bad.append(rel)
+    if bad:
+        items = ", ".join(bad)
+        return Check(False, _t(f"skrypty startowe bez #!/bin/bash -p: {items} (napraw: piigate system update tej samej wersji)",
+                               f"entry points without #!/bin/bash -p: {items} (repair: piigate system update to the same version)"))  # fmt: skip
+    return Check(True, _t("skrypty startowe: #!/bin/bash -p", "entry points start with #!/bin/bash -p"))
+
+
 def _overlay_check() -> Check | None:
     """What the user's overlay did on the last load (only in system mode, where it may just tighten)."""
     if not config.system_mode():
@@ -220,6 +240,7 @@ def checks(root_prefix: Path = Path("/")) -> list[Check]:
         _documents_check(root),
         _managed_check(root),
         _current_check(root),
+        *filter(None, [_shebang_check(root)]),
         _file_check(root / "usr/local/bin/rootwhy", "/usr/local/bin/rootwhy", stat.S_ISREG, ROOTWHY_MODE),
         _file_check(root / "etc/piigate/projekty", "/etc/piigate/projekty", stat.S_ISDIR),
         _file_check(root / POLICY_FILE, "polkit: /" + POLICY_FILE, stat.S_ISREG, 0o644),
@@ -256,7 +277,12 @@ WRAPPER_DIR = "usr/local/libexec/piigate"
 WRAPPER_FILE = f"{WRAPPER_DIR}/project-add"
 DESKTOP_FILE = "usr/share/applications/piigate-settings.desktop"
 BACKUP_NAME = "config.json.przed-438"
-REQUIRED = (".claude-plugin/marketplace.json", "bin/piigate-admin", "lib/admin_main.py", "lib/system_main.py", "config.json",
+# The entry points: POSIX trampolines in the repository (user mode starts them through any /bin/sh), but in the installed
+# copy they start as `#!/bin/bash -p` — a /bin/sh would honour SHELLOPTS/PS4 from the user's environment before the
+# trampoline can do anything (`noexec` = a hook that prints nothing). System mode needs /bin/bash anyway.
+PINNED_SHEBANG = b"#!/bin/bash -p\n"
+ENTRY_POINTS = ("hooks/run.sh", "hooks/link.sh", "bin/piigate")
+REQUIRED = (*ENTRY_POINTS, ".claude-plugin/marketplace.json", "bin/piigate-admin", "lib/admin_main.py", "lib/system_main.py", "config.json",
             "install/system.sh", "install/piigate.policy", "install/project-add", "install/piigate-settings.desktop")  # fmt: skip
 IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".claude", ".superpowers")
 
@@ -451,6 +477,30 @@ def _is_executable(rel: PurePosixPath) -> bool:
     return parts[:1] in (("hooks",), ("install",)) and (rel.suffix == ".sh" or rel.name == "project-add")
 
 
+def _pinned(data: bytes) -> bytes:
+    """`data` with its first line replaced by PINNED_SHEBANG (a script without a `#!` line gets it prepended)."""
+    if data.startswith(b"#!"):
+        data = data.split(b"\n", 1)[1] if b"\n" in data else b""
+    return PINNED_SHEBANG + data
+
+
+def _pin_shebangs(tree: Path) -> list[str]:
+    """The installed entry points start as `/bin/bash -p` (PINNED_SHEBANG); returns the ones rewritten. Written through
+    a temp file and rename (never through a symlink), 0755, root-owned."""
+    from . import admin
+
+    fixed = []
+    for rel in ENTRY_POINTS:
+        path = tree / rel
+        data = _read_root(path, MAX_SMALL)
+        if data.startswith(PINNED_SHEBANG):
+            continue
+        admin._atomic_write(path.parent, path.name, _pinned(data), 0o755)
+        _chown(path)
+        fixed.append(rel)
+    return fixed
+
+
 def _install_tree(src: Path, root: Path, version: str) -> Path:
     """Copies the verified tree to opt/piigate/<version> (a plain copy, root-owned, directories 0755, files 0644,
     programs 0755), checks the result and moves it into place."""
@@ -467,6 +517,7 @@ def _install_tree(src: Path, root: Path, version: str) -> Path:
                 os.chmod(p, 0o755 if _is_executable(rel) else 0o644)
                 _chown(p)
             dirnames.sort()
+        _pin_shebangs(tmp)
         if problems := check_tree(tmp, owner=ROOT_UID):
             raise InstallError("the installed copy is not trustworthy: " + "; ".join(problems[:5]))
         dest = base / version
@@ -982,7 +1033,8 @@ def update(version: str, sha256: str, root_prefix: Path = Path("/"), *, source: 
                 dest = root / "opt/piigate" / version
                 if problems := check_tree(dest, owner=ROOT_UID):
                     raise InstallError("the installed copy is not trustworthy: " + "; ".join(problems[:5]))
-                fixed = _install_support_files(root, dest)
+                fixed = [f"opt/piigate/{version}/{rel}" for rel in _pin_shebangs(dest)]
+                fixed += _install_support_files(root, dest)
                 if _sync(root, MANAGED_FILE, _managed_bytes(), 0o644):
                     fixed.append(MANAGED_FILE)
                 _say(f"piigate {version} is already installed" + (f" — repaired: {', '.join(fixed)}" if fixed else " — nothing to repair"))

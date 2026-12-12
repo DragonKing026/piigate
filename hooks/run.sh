@@ -4,13 +4,16 @@
 # - system mode (the test of config.system_mode(): /etc/piigate/config.json exists or is a symlink, or /etc/piigate cannot
 #   be searched) → /bin/bash -p with PATH=/usr/bin:/bin: nothing is looked up in the agent's PATH;
 # - user mode → `bash` from PATH, as in 1.0.27, with -p (no BASH_ENV, SHELLOPTS or imported functions in the script).
+# The installed system copy (/opt/piigate/<version>) has `#!/bin/bash -p` instead of `#!/bin/sh` (the installer rewrites
+# it): a /bin/sh would honour SHELLOPTS/PS4 from the environment before this script runs a single line.
 # A /bin/sh that is bash imports functions from the environment (BASH_FUNC_*), even in POSIX mode: every name used below is
-# unset first (`unset` is a special builtin, a function cannot shadow it). An exported SHELLOPTS would act here before -p
-# does: the system install pins it empty (SECURITY.md). Deny by default: when bash or run.bash cannot be started, the gate
-# denies and the filter hides the output — the same answers as run.bash.
-unset -f '[' test command cd pwd cat head grep sed printf 2>/dev/null
+# unset first (`unset` is a special builtin, a function cannot shadow it). Deny by default: run.bash runs as a child, not
+# through exec, so that when bash or run.bash cannot start, or the child dies without answering, the gate still denies
+# and the filter still hides the output — the same answers as run.bash.
+unset -f '[' test command bash cd pwd cat head grep sed printf 2>/dev/null
 unset CDPATH
 mode="${1:-}"
+input="$(cat)"
 sysetc=/etc/piigate
 optdir=/opt/piigate
 src=$0
@@ -29,16 +32,19 @@ elif [ -n "${PIIGATE_TEST_ETC:-}" ] && [ -f "$PIIGATE_TEST_ETC/config.json" ]; t
         case $root in "$physopt"/*) system= ;; esac
     fi
 fi
+bash=
 if [ -n "$system" ]; then
     PATH=/usr/bin:/bin
     export PATH
-    if [ -x /bin/bash ] && [ -r "$dir/run.bash" ]; then
-        exec /bin/bash -p "$dir/run.bash" "$@"
-    fi
-elif command -v bash >/dev/null 2>&1 && [ -r "$dir/run.bash" ]; then
-    exec bash -p "$dir/run.bash" "$@"
+    [ -x /bin/bash ] && bash=/bin/bash
+elif command -v bash >/dev/null 2>&1; then
+    bash=bash
 fi
-input="$(cat)"
+# run.bash always answers and exits 0 (it denies by itself when Python fails); a non-zero status means it did not run
+if [ -n "$bash" ] && [ -r "$dir/run.bash" ] && output="$(printf '%s' "$input" | "$bash" -p "$dir/run.bash" "$@")"; then
+    [ -n "$output" ] && printf '%s\n' "$output"
+    exit 0
+fi
 message='[piigate] Output hidden — the filter failed to start or timed out (deny by default). The original was NOT shown. Diagnosis: piigate status.'
 if [ "$mode" = gate ]; then
     printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \

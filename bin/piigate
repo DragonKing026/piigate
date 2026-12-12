@@ -1,8 +1,10 @@
 #!/bin/sh
 # piigate — sensitive data through the filter (piigate plugin). Usage: piigate help, the plugin's README.md.
 # A POSIX trampoline to bin/piigate.bash (why: hooks/run.sh). System mode (the test of config.system_mode()) →
-# /bin/bash -p with PATH=/usr/bin:/bin, like the hooks; user mode → `bash` from PATH, as in 1.0.27.
-unset -f '[' test command readlink 2>/dev/null
+# /bin/bash -p with PATH=/usr/bin:/bin, like the hooks; user mode → `bash` from PATH, as in 1.0.27. The installed
+# system copy starts as `#!/bin/bash -p` itself (the installer rewrites the first line). A failed exec ends the command
+# with an error, which is all a command line needs.
+unset -f '[' test command bash readlink 2>/dev/null
 unset CDPATH
 sysetc=/etc/piigate
 if [ -e "$sysetc/config.json" ] || [ -L "$sysetc/config.json" ] || { [ -d "$sysetc" ] && ! [ -x "$sysetc" ]; }; then

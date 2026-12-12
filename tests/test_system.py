@@ -45,6 +45,8 @@ class SystemChecks(unittest.TestCase):
         (self.root / "opt/piigate/1.0.28").mkdir(parents=True)
         os.chmod(self.root / "opt/piigate/1.0.28", 0o755)
         os.symlink("/opt/piigate/1.0.28", self.root / "opt/piigate/current")
+        for rel in system.ENTRY_POINTS:
+            put(self.root / "opt/piigate/1.0.28" / rel, "#!/bin/bash -p\n# body\n", 0o755)
         put(self.root / "usr/local/bin/rootwhy", "#!/bin/sh\n", 0o755)
         put(self.root / system.POLICY_FILE, "<policyconfig/>\n", 0o644)
         put(self.root / system.WRAPPER_FILE, "#!/bin/bash -p\n", 0o755)
@@ -144,6 +146,21 @@ class SystemChecks(unittest.TestCase):
     def test_current_version_writable(self):
         os.chmod(self.root / "opt/piigate/1.0.28", 0o775)
         self.assertEqual(len(self.failed()), 1)
+
+    def test_entry_points_must_start_as_bash_p(self):
+        """N1: an installed run.sh/link.sh/piigate that starts as /bin/sh (SHELLOPTS/PS4 act before the script) is flagged."""
+        for rel in system.ENTRY_POINTS:
+            with self.subTest(rel=rel):
+                path = self.root / "opt/piigate/1.0.28" / rel
+                for bad in ("#!/bin/sh\n# body\n", "#!/bin/bash -p -x\n", "#!/bin/bash\n", ""):
+                    put(path, bad, 0o755)
+                    failed = self.failed()
+                    self.assertEqual(len(failed), 1, (bad, failed))
+                    self.assertIn(rel, failed[0])
+                path.unlink()
+                self.assertIn(rel, self.failed()[0])
+                put(path, "#!/bin/bash -p\n# body\n", 0o755)
+        self.assertEqual(self.failed(), [])
 
     def test_polkit_wrapper_and_snapshot_directory(self):
         """M4: the polkit policy, the project-add wrapper (and its directory) and /etc/piigate/projekty are checked."""
@@ -262,12 +279,13 @@ def release_tar(version: str, extra: dict | None = None) -> bytes:
     files = {
         ".claude-plugin/marketplace.json": "{}",
         "bin/piigate-admin": "#!/bin/bash\n",
-        "bin/piigate": "#!/bin/sh\n",
+        "bin/piigate": "#!/bin/sh\n# piigate\n",
         "bin/piigate.bash": "# shellcheck shell=bash\n",
         "lib/admin_main.py": "",
         "lib/system_main.py": "",
         "lib/piigate/__init__.py": "",
-        "hooks/run.sh": "#!/bin/sh\n",
+        "hooks/run.sh": "#!/bin/sh\n# run\n",
+        "hooks/link.sh": "#!/bin/sh\n# link\n",
         "hooks/run.bash": "# shellcheck shell=bash\n",
         "config.json": "{}",
         "install/system.sh": "#!/bin/bash\n",
@@ -400,6 +418,8 @@ class Installer(unittest.TestCase):
         self.assertEqual(json.loads((r / system.MANAGED_FILE).read_text()), system.managed_settings())
         self.assertEqual(os.stat(r / "opt/piigate/9.9.9/bin/piigate-admin").st_mode & 0o777, 0o755)
         self.assertEqual(os.stat(r / "opt/piigate/9.9.9/lib/admin_main.py").st_mode & 0o777, 0o644)
+        for rel in system.ENTRY_POINTS:  # N1: the installed entry points start as /bin/bash -p, the rest is kept
+            self.assertEqual((r / "opt/piigate/9.9.9" / rel).read_text(), f"#!/bin/bash -p\n# {Path(rel).stem}\n", rel)
         for rel, mode in (("bin/piigate", 0o755), ("hooks/run.sh", 0o755), ("bin/piigate.bash", 0o644), ("hooks/run.bash", 0o644)):
             self.assertEqual(os.stat(r / "opt/piigate/9.9.9" / rel).st_mode & 0o777, mode, rel)  # .bash: run through bash only
         self.assertEqual(os.stat(r / system.WRAPPER_FILE).st_mode & 0o777, 0o755)
@@ -798,6 +818,20 @@ class Installer(unittest.TestCase):
                 self.assertIn("nothing changed", err.getvalue())
                 self.assertEqual(os.readlink(self.root / "opt/piigate/current"), "9.9.9")
                 self.assertEqual(sorted(os.listdir(self.root / "opt/piigate")), ["9.9.9", "current"])
+
+    def test_update_and_repair_pin_the_entry_point_shebangs(self):
+        """N1: update installs the pinned shebangs; a repair (same version) rewrites a copy that lost it."""
+        self.assertEqual(self.install(), 0)
+        self.assertEqual(system.update("9.9.10", self.sha("9.9.10"), self.root), 0)
+        new = self.root / "opt/piigate/9.9.10"
+        for rel in system.ENTRY_POINTS:
+            self.assertTrue((new / rel).read_bytes().startswith(system.PINNED_SHEBANG), rel)
+        put(new / "hooks/run.sh", "#!/bin/sh\n# run\n", 0o755)
+        self.assertTrue(any("entry points" in c.text["en"] and not c.ok for c in system.checks(self.root)))
+        self.assertEqual(system.update("9.9.10", self.sha("9.9.10"), self.root), 0)
+        self.assertEqual((new / "hooks/run.sh").read_text(), "#!/bin/bash -p\n# run\n")
+        self.assertEqual(os.stat(new / "hooks/run.sh").st_mode & 0o777, 0o755)
+        self.assertFalse(any("entry points" in c.text["en"] and not c.ok for c in system.checks(self.root)))
 
     def test_update_rewrites_a_changed_managed_entry(self):
         self.assertEqual(self.install(), 0)

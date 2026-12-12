@@ -805,8 +805,8 @@ class TestHookScripts(unittest.TestCase):
         for path in (ROOT / "hooks/run.sh", ROOT / "hooks/link.sh", ROOT / "bin/piigate"):
             text = path.read_text()
             self.assertEqual(text.splitlines()[0], "#!/bin/sh", path)
-            self.assertIn("unset -f '[' test command", text, path)
-            self.assertIn("exec /bin/bash -p ", text, path)
+            self.assertIn("unset -f '[' test command bash", text, path)
+            self.assertIn("/bin/bash -p ", text, path)
             self.assertTrue((path.parent / f"{path.name.removesuffix('.sh')}.bash").is_file(), path)
             self.assertTrue(os.access(path, os.X_OK), path)
         for path in (ROOT / "hooks/run.bash", ROOT / "hooks/link.bash", ROOT / "bin/piigate.bash"):
@@ -830,6 +830,42 @@ class TestHookScripts(unittest.TestCase):
         self.run_hook({"PATH": f"{d}:{os.environ['PATH']}"}, self.empty_etc)  # control: user mode takes bash from PATH
         self.assertTrue(marker.exists())
 
+    def installed_run_sh(self, name: str) -> Path:
+        """hooks/run.sh as the installer leaves it under /opt/piigate/<version> (first line `#!/bin/bash -p`), with its
+        run.bash, in a tree without lib/ (Python fails, so run.bash answers with its denial)."""
+        from piigate import system
+
+        tree = self.base / name
+        shutil.rmtree(tree, ignore_errors=True)
+        (tree / "hooks").mkdir(parents=True)
+        copy = tree / "hooks/run.sh"
+        copy.write_bytes(system._pinned(HOOK.read_bytes()))
+        copy.chmod(0o755)
+        shutil.copy2(ROOT / "hooks/run.bash", tree / "hooks/run.bash")
+        return copy
+
+    def test_installed_copy_ignores_shellopts_and_ps4(self):
+        """N1: the installed run.sh starts as `/bin/bash -p` (emulated: the kernel would exec its first line), so
+        SHELLOPTS=noexec cannot silence it and xtrace with a PS4 command substitution runs nothing."""
+        copy = self.installed_run_sh("installed-shellopts")
+        self.assertEqual(copy.read_text().splitlines()[0], "#!/bin/bash -p")
+        marker = self.base / "ps4-ran"
+        marker.unlink(missing_ok=True)
+        base_env = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV")}
+        base_env["PIIGATE_TEST_ETC"] = str(self.etc)
+        for extra in ({"SHELLOPTS": "noexec"}, {"SHELLOPTS": "xtrace", "PS4": f"$(touch {marker})"}):
+            with self.subTest(extra=extra):
+                for mode, check in (("gate", lambda o: o["hookSpecificOutput"]["permissionDecision"] == "deny"),
+                                    ("filter", lambda o: "Output hidden" in o["hookSpecificOutput"]["updatedToolOutput"]["stdout"])):
+                    r = subprocess.run(["/bin/bash", "-p", str(copy), mode], input='{"tool_name":"Bash","tool_response":{}}',
+                                       env={**base_env, **extra}, capture_output=True, text=True, timeout=60, check=False)
+                    self.assertTrue(check(json.loads(r.stdout)), (mode, r.stdout, r.stderr))
+        self.assertFalse(marker.exists(), "PS4 ran a command substitution")
+        if os.path.realpath("/bin/sh").endswith("/bash"):  # control: the same file through a bash-as-sh is silenced
+            r = subprocess.run(["/bin/sh", str(copy), "gate"], input="{}", env={**base_env, "SHELLOPTS": "noexec"},
+                               capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(r.stdout, "")
+
     def test_trampoline_denies_when_bash_cannot_start(self):
         """Deny by default also in the sh part: no `bash` on PATH (user mode) or no run.bash → the gate denies and the
         filter hides the output, as run.bash does when Python fails."""
@@ -844,7 +880,11 @@ class TestHookScripts(unittest.TestCase):
         lone = self.base / "lone" / "hooks"
         lone.mkdir(parents=True, exist_ok=True)
         shutil.copy2(HOOK, lone / "run.sh")  # without run.bash
-        for script, path in ((HOOK, str(tools)), (lone / "run.sh", os.environ["PATH"])):
+        failing = self.base / "failing-bash"  # a bash that dies before answering (exit status 1, no output)
+        failing.mkdir(exist_ok=True)
+        (failing / "bash").write_text("#!/bin/sh\nexit 1\n")
+        (failing / "bash").chmod(0o755)
+        for script, path in ((HOOK, str(tools)), (lone / "run.sh", os.environ["PATH"]), (HOOK, f"{failing}:{tools}")):
             with self.subTest(script=str(script)):
                 env["PATH"] = path
                 gate = subprocess.run(["/bin/sh", str(script), "gate"], input='{"tool_name":"Bash"}', env=env,
@@ -878,11 +918,11 @@ class TestHookScripts(unittest.TestCase):
         d, marker = self.fake_python("fake-cli-python")
         env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "LD_LIBRARY_PATH": "/nonexistent", "LD_AUDIT": "",
                "PYTHONINSPECT": "1", "PYTHONSAFEPATH": "1"}
-        subprocess.run([str(tree / "bin/piigate"), "status"], env=env, capture_output=True, timeout=60, check=False)
+        subprocess.run([str(tree / "bin/piigate"), "status"], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
         self.assertTrue(marker.exists(), "user mode: python3 from PATH, as in 1.0.27")
         marker.unlink()
         (etc / "config.json").write_text("{}\n")
-        subprocess.run([str(tree / "bin/piigate"), "status"], env=env, capture_output=True, timeout=60, check=False)
+        subprocess.run([str(tree / "bin/piigate"), "status"], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
         self.assertFalse(marker.exists())
         seen = dict(line.split("=", 1) for line in dump.read_text().splitlines() if "=" in line)
         self.assertEqual(seen["PATH"], "/usr/bin:/bin")
