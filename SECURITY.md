@@ -36,24 +36,56 @@ The [system install](README.md#system-install) assumes an AI agent that runs und
 that account controls: files in your home directory, environment variables (also through the `env` block of
 `~/.claude/settings.json`), symlinks and FIFOs, and it may race the hooks. It does not know the root password.
 
-What is out of its reach there: the code (`/opt/piigate`), the hooks, the settings (`/etc/piigate/config.json`), whether
-the plugin is enabled (Claude Code managed settings), and the project snapshots (the polkit action adds a project's
-filters without a password in an active local session; removals need the password). Your `~/.config/piigate/config.json` can only tighten.
+What is out of its reach there:
+
+- the code (`/opt/piigate`) and with it the hook scripts;
+- the settings (`/etc/piigate/config.json`) and the history of their changes;
+- the project snapshots (`/etc/piigate/projekty`): the polkit action adds a project's filters without a password in an
+  active local session — only additions, only for a project that you own — and removals need the password;
+- whether the plugin is enabled: the managed entry forces it on. **To be verified at the trial install:** whether
+  `disableAllHooks` or `"enabledPlugins": {"piigate@piigate": false}` in your own Claude Code settings can switch off a
+  plugin that managed settings force on (the same open question as `claude --bare` below). Until then, do not count on
+  the hooks being out of the agent's reach.
+
+Your `~/.config/piigate/config.json` can only tighten. Everything else piigate uses — the engine, the MCP server, the
+pseudonym map, the consent grants and the verdict cache — stays on your account; see the limitations below.
 
 Hardening you can rely on:
 
-- the hooks run with `PATH=/usr/bin:/bin` and `/usr/bin/python3 -I`; `HOME` comes from the passwd entry of `id -u`, not
-  from `$HOME` or `$EUID`;
+- the hooks and the `piigate` command start as small `/bin/sh` scripts that first remove functions imported from the
+  environment and then, in system mode, run `/bin/bash -p` with `PATH=/usr/bin:/bin` and `/usr/bin/python3 -I`; the
+  hooks take `HOME` from the passwd entry of `id -u`, not from `$HOME` or `$EUID`, and `piigate` drops `LD_PRELOAD`,
+  `LD_LIBRARY_PATH`, `LD_AUDIT` and every `PYTHON*` variable;
 - the managed entry sets `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`,
-  `BASH_ENV` and `ENV` to empty values;
+  `BASH_ENV`, `ENV`, `SHELLOPTS` and `BASHOPTS` to empty values (`SHELLOPTS` reaches the `/bin/sh` part before `-p`
+  does: `noexec` there would silence a hook);
 - the root helper checks its own code tree (owner, modes, no symlinks) before it runs; settings changes
-  (`set`, `restore`, `project-approve`) refuse `pkexec`, and `project-add` runs only through `pkexec`;
+  (`set`, `restore`, `project-approve`) refuse `pkexec`, and `project-add` runs only through `pkexec` and only for a
+  project directory, `.claude` and `piigate.json` owned by the caller;
 - configuration files are read bounded and without blocking (no FIFO or huge file can hang a hook).
 
 Accepted limitations — these are not vulnerabilities:
 
-- **The pseudonym map, the engine and its socket stay on your account.** The agent can read or disturb them. A disturbed
-  engine fails closed (text filtering refuses).
+- **The engine and piigate's MCP server run from your account, so a disturbed engine does not fail closed.** The MCP
+  server is started as `uv run … server.py` (`.mcp.json`), and `uv` is looked up in `PATH`, which the managed entry does
+  not pin: the agent can set `PATH` (also through the `env` block of `~/.claude/settings.json`), plant its own `uv`,
+  poison `~/.cache/uv` or set `UV_*` variables. The engine, its socket and the pseudonym map are on your account too, so
+  the agent can read or replace them. A replaced MCP server answers its tools however it likes; a replaced engine can
+  answer "nothing found", and then mail results and the output of consented calls pass without pseudonyms. Only what
+  the hooks themselves recognise is still masked: the PESEL, account and card sensors and the project patterns.
+- **Decision state is on your account.** The consent grants (`~/.local/share/piigate/consents/…`) and the verdict cache
+  (`~/.local/share/piigate/verdicts.json`) are files the agent's own processes can write, even though the gate denies
+  tool calls that touch them. A forged grant allows that one call (its output is still filtered); a forged "clean"
+  verdict lets the gate allow reading a file whose content was to be checked — the Read result still goes through the
+  sensors. `"consent": false` in the system settings removes the consent path (the strict choice); see also "Consent
+  instead of a denial" below — consent is not a security boundary.
+- **`piigate system update` trusts the GitHub repository.** An agent with your `gh` token or SSH key could publish a
+  tag and a matching `SHA256SUMS`. The password dialog shows only the version and the `sha256`: compare the `sha256` with
+  the release page on another device, and check who made the tag.
+- **Your own session is in reach.** Shell startup files, `~/.config/environment.d` and `systemctl --user
+  set-environment` let the agent change the environment of the `claude` and the settings window that you start (the
+  managed entry pins only the variables listed above). The real password dialog is rootwhy and shows the exact command:
+  read it before you type the password.
 - **A nested `claude` started by the agent**, with its own environment or flags, still gets the managed settings, but
   anything outside Claude Code is outside piigate's control.
 - **A fake password window.** The agent can draw a look-alike dialog. The real one is rootwhy and shows the exact command:

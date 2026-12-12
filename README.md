@@ -205,7 +205,9 @@ installed yet; the password dialog of the window and of `piigate system` uses it
 
 **Migration.** The installer copies the values of your `~/.config/piigate/config.json` that do not loosen protection into
 `/etc/piigate/config.json` and prints a report. Values that loosen protection and unknown keys are not migrated: they are
-listed — apply the loosening ones again in the settings window (password and a visible diff). Your whole original file,
+listed — apply the loosening ones again in the settings window (password and a visible diff). A list that only adds
+protection (`protected`, `sources.directories`, `sources.extensions` and the like) is migrated as the defaults plus your
+own entries; only the default entries your list left out are reported as loosening. Your whole original file,
 not only those values, is kept as `~/.config/piigate/config.json.przed-438`, and `config.json` itself is removed. An invalid value aborts the install before anything is changed. Project snapshots
 (`.claude/piigate.json` approvals) of the user install are copied, as a union, to `/etc/piigate/projekty`.
 
@@ -219,10 +221,17 @@ several smaller saves in the window (or `piigate-admin set` calls). Texts are Po
 
 **Check and maintain:**
 
-- `piigate status` has a "system install:" section (files, owners, modes, the managed entry, polkit, rootwhy);
+- `piigate status` has a "system install:" section (files, owners, modes, the managed entry, the polkit policy, the
+  project-add wrapper, `/etc/piigate/projekty`, rootwhy);
 - `piigate system update <version> <sha256>` installs another release (network; the previous version stays for rollback).
-  The same version is a repair: a missing managed file, polkit policy, wrapper or desktop entry is recreated from the
-  installed copy;
+  It first checks the current `/etc/piigate/config.json` against the new version's settings and stops, with nothing
+  changed, when the new version would reject it. The same version is a repair: a missing managed file, polkit policy,
+  wrapper or desktop entry is recreated from the installed copy;
+- a damaged `/etc/piigate/config.json` (the gate denies everything; `piigate status` says the system settings are broken):
+  as root, copy a saved state back — `cp /etc/piigate/historia/<id>.json /etc/piigate/config.json` (each copy is named
+  by the date and time of a change and holds the configuration as it was before that change; the journal
+  `historia/dziennik.jsonl` says what each change was) — then run `piigate status`. It reports the settings as changed
+  outside the window until your next save in the window records them;
 - `piigate system uninstall` renames `/etc/piigate` to `/etc/piigate.uninstalled-<time>` (history kept), gives the
   configuration back to you (when you have no file of your own), and removes `/opt/piigate`, the polkit policy, the
   project-add wrapper, the desktop entry and the managed entry.
@@ -232,8 +241,9 @@ several smaller saves in the window (or `piigate-admin set` calls). Texts are Po
 
 - Update the plugin before you add settings keys that a newer version introduces: a system configuration with a key
   the installed version does not know makes the gate deny everything (fail closed).
-- In system mode the hooks run with `PATH=/usr/bin:/bin`. A tool installed only in `~/.cargo/bin` or `~/.local/bin`
-  (`rg`, an `analysis.agent_command`) is not found — install it system-wide.
+- In system mode the hooks and the `piigate` command run with `PATH=/usr/bin:/bin`. A tool installed only in
+  `~/.cargo/bin` or `~/.local/bin` (`rg`, an `analysis.agent_command`) is not found — install it system-wide; behind
+  `piigate mcp-wrap --` give the full path of a program outside `/usr/bin` and `/bin`.
 - If `/usr/local/bin/rootwhy` goes missing, reinstall it by hand from the rootwhy release: the window and
   `piigate system` need it for the password dialog.
 
