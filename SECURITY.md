@@ -30,6 +30,40 @@ or `PATH`, transformed literals; the Bash gate stops accidental reads, and the o
 `reverse`/`project approve` cover the rest), a file created or replaced in the same line and read through a pattern, code the shell evaluates in places the text does not show as code (array subscripts, glob qualifiers, `trap` bodies), programs that load configuration, a pager or modules from the working directory, nicknames, names written in lower case, data inside images. Reports that show a cheap way to
 close one of them are still welcome as regular issues.
 
+## System install: threat model and limits
+
+The [system install](README.md#system-install) assumes an AI agent that runs under your Unix account and controls what
+that account controls: files in your home directory, environment variables (also through the `env` block of
+`~/.claude/settings.json`), symlinks and FIFOs, and it may race the hooks. It does not know the root password.
+
+What is out of its reach there: the code (`/opt/piigate`), the hooks, the settings (`/etc/piigate/config.json`), whether
+the plugin is enabled (Claude Code managed settings), and the project snapshots (the polkit action adds a project's
+filters without a password; removals need the password). Your `~/.config/piigate/config.json` can only tighten.
+
+Hardening you can rely on:
+
+- the hooks run with `PATH=/usr/bin:/bin` and `/usr/bin/python3 -I`; `HOME` comes from the passwd entry of `id -u`, not
+  from `$HOME` or `$EUID`;
+- the managed entry sets `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`,
+  `BASH_ENV` and `ENV` to empty values;
+- the root helper checks its own code tree (owner, modes, no symlinks) before it runs, and refuses to run through
+  `pkexec`;
+- configuration files are read bounded and without blocking (no FIFO or huge file can hang a hook).
+
+Accepted limitations — these are not vulnerabilities:
+
+- **The pseudonym map, the engine and its socket stay on your account.** The agent can read or disturb them. A disturbed
+  engine fails closed (text filtering refuses).
+- **A nested `claude` started by the agent**, with its own environment or flags, still gets the managed settings, but
+  anything outside Claude Code is outside piigate's control.
+- **A fake password window.** The agent can draw a look-alike dialog. The real one is rootwhy and shows the exact command:
+  read it before you type the password.
+- **The first install runs `install/system.sh` from a checkout the agent could have edited.** Use a fresh clone of the
+  release tag, check that `git status` is clean, and compare the `sha256` with the release page.
+- **`claude --bare`:** to be verified at the trial install.
+- **The history is world-readable.** The copies in `/etc/piigate/historia` and the journal there are old versions of
+  `config.json`, which is readable too: do not put secrets in the configuration.
+
 ## Consent instead of a denial
 
 Where the gate would deny an ordinary case it can ask the human (README, "Consent instead of a denial"). What this does

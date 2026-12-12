@@ -172,6 +172,67 @@ In Claude Code `/plugin` should list `piigate@piigate` as enabled and `/mcp` the
 `~/.config/piigate/`, the models and the pseudonym map in `~/.local/share/piigate/` — remove them by hand only if you
 no longer need to reverse pseudonyms in earlier reports.
 
+## System install
+
+An optional mode for a computer where the agent runs under your own Unix account. In the user install above the
+configuration, the code and the plugin settings are all files that account can write — so can the agent. The system
+install moves them out of its reach:
+
+- settings: `/etc/piigate/config.json` (root; changed only through the settings window or `piigate-admin`);
+- code: `/opt/piigate/<version>`, `/opt/piigate/current` (root);
+- the plugin is forced on by `/etc/claude-code/managed-settings.d/50-piigate.json` (Claude Code managed settings) and
+  its hooks run from the system path with a pinned environment;
+- `~/.config/piigate/config.json` stays as an **overlay that may only tighten** protection; a loosening value in it is
+  ignored.
+
+Without `/etc/piigate/config.json` nothing changes: the user install behaves as described elsewhere in this README.
+[SECURITY.md](SECURITY.md) lists what the mode does and does not protect.
+
+**First install.** Use a fresh clone of the release tag (`git status` clean) and the `sha256` of the tag's archive from
+the release's `SHA256SUMS`:
+
+```bash
+git clone --branch v1.1.0 https://github.com/DragonKing026/piigate && cd piigate
+sudo install/system.sh install 1.1.0 <sha256> <rootwhy-version> [--documents <dir>]
+```
+
+`system.sh` is the only code of the checkout that root runs: it downloads the tag's archive, checks it against the
+`sha256` and runs the installer from the archive, not from your checkout. `<rootwhy-version>` (a
+[rootwhy](https://github.com/DragonKing026/rootwhy) release) is needed only when `/usr/local/bin/rootwhy` is not
+installed yet; the password dialog of the window and of `piigate system` uses it. `--documents` sets `{documents}`
+(for example `~/Dokumenty` on a Polish desktop); without it `~/Documents` is used if it exists.
+
+**Migration.** The installer copies the values of your `~/.config/piigate/config.json` that do not loosen protection into
+`/etc/piigate/config.json` and prints a report. Values that loosen protection and unknown keys are not migrated: they are
+listed and stay in `~/.config/piigate/config.json.przed-438` — apply the loosening ones again in the settings window
+(password and a visible diff). An invalid value aborts the install before anything is changed. Project snapshots
+(`.claude/piigate.json` approvals) of the user install are copied, as a union, to `/etc/piigate/projekty`.
+
+**Settings window** — `piigate settings` or the desktop entry "piigate settings" (GTK 4 + libadwaita; human only, the
+agent is refused). Changes are collected and shown in a preview, loosening ones in red. Saving asks for your password in
+the rootwhy dialog, which shows the exact `piigate-admin` command. The window also has the history of saved
+configurations with *Restore*, and the status block. One save or restore is at most 24 operations: save in parts, or for
+a bigger restore run `piigate-admin restore` step by step. Texts are Polish or English by locale.
+
+**Check and maintain:**
+
+- `piigate status` has a "system install:" section (files, owners, modes, the managed entry, polkit, rootwhy);
+- `piigate system update <version> <sha256>` installs another release (network; the previous version stays for rollback).
+  The same version is a repair: a missing managed file, polkit policy, wrapper or desktop entry is recreated from the
+  installed copy;
+- `piigate system uninstall` renames `/etc/piigate` to `/etc/piigate.uninstalled-<time>` (history kept), gives the
+  configuration back to you (when you have none), and removes `/opt/piigate`, the polkit policy and the managed entry.
+  rootwhy stays.
+
+**Good to know:**
+
+- Update the plugin before you add settings keys that a newer version introduces: a system configuration with a key
+  the installed version does not know makes the gate deny everything (fail closed).
+- In system mode the hooks run with `PATH=/usr/bin:/bin`. A tool installed only in `~/.cargo/bin` or `~/.local/bin`
+  (`rg`, an `analysis.agent_command`) is not found — install it system-wide.
+- If `/usr/local/bin/rootwhy` goes missing, reinstall it by hand from the rootwhy release: the window and
+  `piigate system` need it for the password dialog.
+
 ## Engines
 
 | Mode | What runs | When |
