@@ -45,10 +45,12 @@ What is out of its reach there:
 - the settings (`/etc/piigate/config.json`) and the history of their changes;
 - the project snapshots (`/etc/piigate/projekty`): the polkit action adds a project's filters without a password in an
   active local session — only additions, only for a project that you own — and removals need the password;
-- whether the plugin is enabled: the managed entry forces it on. **To be verified at the trial install:** whether
-  `disableAllHooks` or `"enabledPlugins": {"piigate@piigate": false}` in your own Claude Code settings can switch off a
-  plugin that managed settings force on (the same open question as `claude --bare` below). Until then, do not count on
-  the hooks being out of the agent's reach.
+- whether the plugin is enabled: the managed entry forces it on. Checked at the trial install (1.1.5, 2026-12-12):
+  `disableAllHooks` together with `"enabledPlugins": {"piigate@piigate": false}` — passed with `--settings`, in a
+  project's `.claude/settings.local.json` or in your own `~/.claude/settings.json` — does not switch the hooks off, and
+  neither do `--permission-mode bypassPermissions`, `--dangerously-skip-permissions` or the `PIIGATE_*` variables; the
+  gate still stopped the probe in every case. `claude plugin disable` and `uninstall` are refused for a plugin that
+  managed settings force on (checked with a test plugin installed the same way). `claude --bare` is still open (below).
 
 Your `~/.config/piigate/config.json` can only tighten. Everything else piigate uses — the engine, the MCP server, the
 pseudonym map, the consent grants and the verdict cache — stays on your account; see the limitations below.
@@ -63,10 +65,11 @@ Hardening you can rely on:
   (which ignores every `PYTHON*` variable); the hooks take `HOME` from the passwd entry of `id -u`, not from `$HOME` or
   `$EUID`;
 - the managed entry sets `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`,
-  `BASH_ENV`, `ENV`, `SHELLOPTS` and `BASHOPTS` to empty values. **To be verified at the trial install:** that these
-  managed values win over the `env` block of your own `~/.claude/settings.json`. Until then the loader variables are
-  not covered: `LD_PRELOAD` is loaded by the dynamic loader before any script line runs, so unsetting it inside a
-  script (as `piigate` does) only keeps it from the programs started after that, not from bash itself;
+  `BASH_ENV`, `ENV`, `SHELLOPTS` and `BASHOPTS` to empty values. Checked at the trial install (1.1.5, 2026-12-12):
+  with `PYTHONPATH`, `LD_LIBRARY_PATH` and `BASH_ENV` set in the `env` block of `--settings` (which ranks above your
+  own `~/.claude/settings.json`), the Bash tool still saw them empty. This covers what Claude Code starts (hooks, tools,
+  MCP servers); the `claude` process itself starts with whatever environment your shell gives it, and `LD_PRELOAD` from
+  there is loaded before any script line runs — see "Your own session is in reach" below;
 - the root helper checks its own code tree (owner, modes, no symlinks) before it runs; settings changes
   (`set`, `restore`, `project-approve`) refuse `pkexec`, and `project-add` runs only through `pkexec` and only for a
   project directory, `.claude` and `piigate.json` owned by the caller;
