@@ -9,7 +9,8 @@ Commands (exit 0 ok, 1 refused or failed, 2 usage):
 
     set <key>=<value> | <list>+=<item> | <list>-=<item> … [--opis <text>]
     restore <id> <expected> … [--opis <text>]
-    project-add <dir>                        (via pkexec: PKEXEC_UID only; additions only, otherwise refused)
+    project-add <dir>                        (via pkexec: PKEXEC_UID only, who must own the directory, .claude and
+                                              the file; additions only, otherwise refused)
     project-approve <dir> <expected> …       (via sudo: SUDO_UID only)
     history                                  (prints both journals; via sudo)
 
@@ -266,12 +267,14 @@ def _ensure_dir(path, mode: int) -> None:
         raise AdminError(f"{path}: must be owned by root and not writable by group or others")
 
 
-def _read_nofollow(path, limit: int, dir_fd: int | None = None) -> bytes:
+def _read_nofollow(path, limit: int, dir_fd: int | None = None, owner: int | None = None) -> bytes:
+    """`owner`: when given, the opened file must belong to this uid (fstat on the descriptor, not the name)."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)  # NONBLOCK: a FIFO must not hang root
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise AdminError(f"{path}: not a regular file")
+        _require_owner(st, owner, path)
         if st.st_size > limit:
             raise AdminError(f"{path}: larger than {limit} bytes")
         data = os.read(fd, limit + 1)
@@ -539,21 +542,30 @@ def _open_dir_chain(root: str) -> int:
     return fd
 
 
-def _read_project_file(project_dir: str) -> tuple[str, dict]:
-    """(canonical root, validated current project data). Every component is opened without following symlinks."""
+def _require_owner(st: os.stat_result, owner: int | None, path) -> None:
+    if owner is not None and st.st_uid != owner:
+        raise AdminError(f"{path}: not owned by the caller (uid {owner}) — refused")
+
+
+def _read_project_file(project_dir: str, owner: int | None = None) -> tuple[str, dict]:
+    """(canonical root, validated current project data). Every component is opened without following symlinks.
+    `owner` (project-add, the passwordless pkexec path): the project directory, `.claude` and the file must belong to
+    this uid — checked with fstat on the opened descriptors, so root never reads another user's project for them."""
     root = _canonical(project_dir)
     try:
         root_fd = _open_dir_chain(root)
     except OSError as e:
         raise AdminError(f"{root}: cannot open the directory ({e.strerror})") from None
     try:
+        _require_owner(os.fstat(root_fd), owner, root)
         try:
             claude_fd = os.open(".claude", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
         except OSError as e:
             raise AdminError(f"{root}/.claude: not a plain directory ({e.strerror})") from None
         try:
+            _require_owner(os.fstat(claude_fd), owner, f"{root}/.claude")
             try:
-                raw = _read_nofollow("piigate.json", MAX_PROJECT_FILE, dir_fd=claude_fd)
+                raw = _read_nofollow("piigate.json", MAX_PROJECT_FILE, dir_fd=claude_fd, owner=owner)
             except OSError as e:
                 raise AdminError(f"{root}/.claude/piigate.json: cannot be read ({e.strerror}); symlinks are refused") from None
         finally:
@@ -649,7 +661,7 @@ def project_add(project_dir: str, uid: int = 0) -> None:
     """The project file becomes (part of) the approved snapshot — additions only; a removal or change is refused. It runs
     without a password, so the journal gets only counts per field and a digest of the added entries."""
     _require_installed()
-    root, current = _read_project_file(project_dir)
+    root, current = _read_project_file(project_dir, owner=uid)
     with _locked():
         snapshot = _read_snapshot(root)
         if snapshot is None and _project_count() >= MAX_PROJECTS:

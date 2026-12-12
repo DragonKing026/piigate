@@ -31,11 +31,16 @@ ROOT_UID = 0  # the owner of every file the checks look at; tests override it
 MAX_READ = 4 * 1024 * 1024
 MANAGED_FILE = "etc/claude-code/managed-settings.d/50-piigate.json"
 # Variables that would let the user (or the model) run code inside the hooks' interpreter, pinned empty by the managed entry.
-PINNED_ENV = ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "BASH_ENV", "ENV")
+# SHELLOPTS/BASHOPTS: the hooks start as /bin/sh trampolines, which (unlike `bash -p`) honour them — `noexec` there would
+# make a hook print nothing, and a PostToolUse hook without output shows the original.
+PINNED_ENV = ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "BASH_ENV", "ENV",
+              "SHELLOPTS", "BASHOPTS")  # fmt: skip
 
 
 # Directories whose write access would let someone replace the installed files.
 PARENT_DIRS = ("opt/piigate", "etc/claude-code/managed-settings.d", "usr/local/bin")
+# rootwhy is trusted only as root's regular file with exactly this mode — here and in consent.askpass() (ASKPASS_MODE).
+ROOTWHY_MODE = 0o755
 
 
 @dataclass
@@ -215,7 +220,11 @@ def checks(root_prefix: Path = Path("/")) -> list[Check]:
         _documents_check(root),
         _managed_check(root),
         _current_check(root),
-        _file_check(root / "usr/local/bin/rootwhy", "/usr/local/bin/rootwhy", stat.S_ISREG, 0o755),
+        _file_check(root / "usr/local/bin/rootwhy", "/usr/local/bin/rootwhy", stat.S_ISREG, ROOTWHY_MODE),
+        _file_check(root / "etc/piigate/projekty", "/etc/piigate/projekty", stat.S_ISDIR),
+        _file_check(root / POLICY_FILE, "polkit: /" + POLICY_FILE, stat.S_ISREG, 0o644),
+        _file_check(root / WRAPPER_DIR, "/" + WRAPPER_DIR, stat.S_ISDIR),
+        _file_check(root / WRAPPER_FILE, "/" + WRAPPER_FILE, stat.S_ISREG, 0o755),
     ]
     if (overlay := _overlay_check()) is not None:
         out.append(overlay)
@@ -243,7 +252,8 @@ SHA_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 SNAPSHOT_NAME_RE = re.compile(r"([0-9a-f]{16})\.json", re.ASCII)
 UID_RE = re.compile(r"\d{1,10}", re.ASCII)
 POLICY_FILE = "usr/share/polkit-1/actions/io.github.dragonking026.piigate.project-add.policy"
-WRAPPER_FILE = "usr/local/libexec/piigate/project-add"
+WRAPPER_DIR = "usr/local/libexec/piigate"
+WRAPPER_FILE = f"{WRAPPER_DIR}/project-add"
 DESKTOP_FILE = "usr/share/applications/piigate-settings.desktop"
 BACKUP_NAME = "config.json.przed-438"
 REQUIRED = (".claude-plugin/marketplace.json", "bin/piigate-admin", "lib/admin_main.py", "lib/system_main.py", "config.json",
@@ -431,7 +441,11 @@ def _system_dir(root: Path):
 
 
 def _is_executable(rel: PurePosixPath) -> bool:
+    """Programs get 0755. A `.bash` file is started by its POSIX trampoline through bash, never executed itself: it stays
+    0644, so it is not found as a command (Claude Code puts the plugin's bin/ in the Bash tool's PATH)."""
     parts = rel.parts
+    if rel.suffix == ".bash":
+        return False
     if parts[:1] == ("bin",):
         return True
     return parts[:1] in (("hooks",), ("install",)) and (rel.suffix == ".sh" or rel.name == "project-add")
@@ -510,7 +524,7 @@ def _managed_bytes() -> bytes:
 
 def _rootwhy_ok(root: Path) -> bool:
     """An existing rootwhy stays (it is a shared tool) when it passes the very check `status` runs: root's regular 0755 file."""
-    return _owned(root / "usr/local/bin/rootwhy", stat.S_ISREG, 0o755) is None
+    return _owned(root / "usr/local/bin/rootwhy", stat.S_ISREG, ROOTWHY_MODE) is None
 
 
 def _fetch_rootwhy(version: str) -> dict[str, bytes]:
@@ -676,15 +690,26 @@ def _split_unknown(cfg: dict, prefix: str = "") -> tuple[dict, list[str]]:
 
 def _split_loosening(known: dict) -> tuple[dict, list[str]]:
     """(the settings that do not loosen protection against the shipped defaults, the others as `key = value` lines).
-    Fail-closed through `schema.is_loosening`; values equal to the default are simply not needed."""
+    Fail-closed through `schema.is_loosening`; values equal to the default are simply not needed. A list that only adds
+    (`adds`) is migrated as defaults ∪ the user's list (defaults first, as `config.tighten` merges an overlay): the user's
+    own entries are kept, and only the default entries the user had removed are reported."""
     from . import schema
 
     defaults = json.loads(config.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    known_keys = schema.by_key()
     kept: dict = {}
     loosening = []
     for key, value in schema._flatten(known):
         old = schema.get(defaults, key)
         if value == old:
+            continue
+        s = known_keys.get(key)
+        if s is not None and s.direction == "adds" and isinstance(old, list) and isinstance(value, list):
+            merged = list(old) + [x for x in value if x not in old]
+            if merged != old:
+                kept = schema.set_(kept, key, merged)
+            if removed := [x for x in old if x not in value]:
+                loosening.append(f"{key}: removes default entries {json.dumps(removed, ensure_ascii=False)[:120]}")
             continue
         if schema.is_loosening(key, old, value):
             loosening.append(f"{key} = {json.dumps(value, ensure_ascii=False)[:120]}")
@@ -703,25 +728,11 @@ def _parse_user_config(raw: bytes) -> dict:
     return data
 
 
-def migrate(user_cfg: Path) -> tuple[dict, list[str]]:
-    """The user's configuration file → (its content, a report). Opened O_NOFOLLOW|O_NONBLOCK (a symlink is refused, a FIFO
-    cannot hang root), regular file, ≤ 1 MiB. Keys unknown to the schema stay in the returned content and are reported
-    (nothing is lost; `install` keeps them out of the system file, which the schema would refuse, and in the backup)."""
-    user_cfg = Path(user_cfg)
-    try:
-        dir_fd = os.open(user_cfg.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return {}, ["no user configuration"]
-    try:
-        raw = _read_fd_file(user_cfg.name, dir_fd, MAX_USER_CONFIG, user_cfg.name)
-    except FileNotFoundError:
-        return {}, ["no user configuration"]
-    finally:
-        os.close(dir_fd)
-    return _migrate_bytes(raw)
-
-
 def _migrate_bytes(raw: bytes) -> tuple[dict, list[str]]:
+    """The user's configuration (read by `install` through `_read_user_file`: O_NOFOLLOW on every component, regular file,
+    owned by the user, ≤ 1 MiB) → (its content, a report). Keys unknown to the schema stay in the returned content and are
+    reported (nothing is lost: `install` keeps them out of the system file, which the schema would refuse, and in the
+    backup)."""
     cfg = _parse_user_config(raw)
     _, unknown = _split_unknown(cfg)
     return cfg, [f"unknown setting (kept in {BACKUP_NAME}, not in the system file): {k}" for k in unknown]
@@ -933,6 +944,26 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _check_config_for(root: Path, version: str) -> None:
+    """update: the current /etc/piigate/config.json must be valid for the version being installed — this process IS that
+    version's installer (system.sh runs lib/system_main.py from the verified release), so its schema is the new one. A
+    configuration it rejects would make every hook deny; refuse before anything is copied or `current` moves."""
+    from . import schema
+
+    try:
+        data = json.loads(_read_root(root / "etc/piigate/config.json", MAX_USER_CONFIG).decode("utf-8"))
+        errors = schema.validate(data, probe=False) if isinstance(data, dict) else ["a JSON object expected"]
+    except (OSError, InstallError) as e:
+        errors = [f"unreadable: {type(e).__name__}" if isinstance(e, OSError) else str(e)]
+    except (ValueError, RecursionError):
+        errors = ["not valid JSON"]
+    if errors:
+        raise InstallError(
+            f"/etc/piigate/config.json is not valid for piigate {version} ({'; '.join(errors[:3])}) — nothing changed. "
+            "Fix it in the settings window or restore a history copy (README, System install), then update again"
+        )
+
+
 def update(version: str, sha256: str, root_prefix: Path = Path("/"), *, source: Path | None = None) -> int:
     """A new version: copy, check, flip `current` atomically, refresh the managed entry and support files only when they
     differ. The previous version stays (rollback); older ones go. No migration, no rootwhy. The same version as the
@@ -956,6 +987,7 @@ def update(version: str, sha256: str, root_prefix: Path = Path("/"), *, source: 
                     fixed.append(MANAGED_FILE)
                 _say(f"piigate {version} is already installed" + (f" — repaired: {', '.join(fixed)}" if fixed else " — nothing to repair"))
                 return 0
+            _check_config_for(root, version)
             tree = _release(version, sha256, source, workdir)
             dest = _install_tree(tree, root, version)
             _install_support_files(root, dest)
@@ -1027,7 +1059,7 @@ def uninstall(root_prefix: Path = Path("/"), *, user: User | None = None) -> int
         for rel in (POLICY_FILE, WRAPPER_FILE, DESKTOP_FILE):
             Path(root / rel).unlink(missing_ok=True)
         with contextlib.suppress(OSError):
-            os.rmdir(root / "usr/local/libexec/piigate")
+            os.rmdir(root / WRAPPER_DIR)
         if os.path.lexists(base):
             shutil.rmtree(base)
         _say("piigate system mode removed (rootwhy stays).")

@@ -311,7 +311,7 @@ def system_cmd(arg) -> int:
             return 2
         what = f"update the system installation to piigate {rest[0]} (release sha256 {rest[1]})."
     elif sub == "uninstall" and not rest:
-        what = "remove the system installation (the settings go back to your own configuration file)."
+        what = "remove the system installation (the settings go back to your own configuration file, only if you have none)."
     else:
         print(
             "usage: piigate system update VERSION SHA256 | uninstall\n"

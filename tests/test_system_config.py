@@ -371,6 +371,17 @@ class TestSystemSnapshots(unittest.TestCase):
         self.rootwhy.unlink()
         self.assertIsNone(consent.askpass())  # missing
 
+    def test_askpass_needs_the_mode_status_checks(self):
+        """M4: askpass trusts rootwhy only under the rule `piigate status` checks: root's regular file, exactly 0755."""
+        from piigate import system
+
+        self.assertEqual(consent.ASKPASS_MODE, system.ROOTWHY_MODE)
+        for mode in (0o750, 0o555, 0o4755):
+            self.rootwhy.chmod(mode)
+            self.assertIsNone(consent.askpass(), oct(mode))
+        self.rootwhy.chmod(0o755)
+        self.assertEqual(consent.askpass(), str(self.rootwhy))
+
     def test_askpass_user_mode_unchanged(self):
         (self.system / "config.json").unlink()
         with unittest.mock.patch("shutil.which", return_value="/somewhere/rootwhy") as which:
@@ -508,6 +519,30 @@ class TestSystemSnapshots(unittest.TestCase):
         self.assertEqual(project.find(str(other)), str(other))
         self.assertIn("not a plain directory", project.state(str(other))["error"])
         self.assertEqual(admin.MAX_LIST_ENTRIES, project.MAX_LIST_ENTRIES)
+
+    def test_system_load_current_fifo_does_not_hang(self):
+        """M1: a FIFO as the project file is refused at once (O_NONBLOCK + S_ISREG), it does not block the hook."""
+        import threading
+
+        fifo = self.proj / ".claude" / "piigate.json"
+        os.mkfifo(fifo)
+        result: list = []
+
+        def read():
+            try:
+                project.load_current(str(self.proj))
+                result.append("returned")
+            except Exception as e:  # noqa: BLE001
+                result.append(str(e))
+
+        t = threading.Thread(target=read, daemon=True)
+        t.start()
+        t.join(10)
+        if t.is_alive():  # unblock the reader so the test process can finish, then fail
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            t.join(10)
+            self.fail("load_current blocked on a FIFO")
+        self.assertIn("not a regular file", result[0])
 
     # user-mode (cache) snapshots are not read in system mode
 

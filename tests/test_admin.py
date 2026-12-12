@@ -451,6 +451,33 @@ class TestProjects(AdminCase):
         (self.proj / ".claude" / "piigate.json").write_text("x" * (admin.MAX_PROJECT_FILE + 1))
         self.assertEqual(run("project-add", str(self.proj))[0], 1)
 
+    def test_project_add_requires_the_caller_to_own_the_project(self):
+        """M2: the passwordless pkexec path reads only the caller's own project: the directory, `.claude` and the file
+        must belong to PKEXEC_UID (checked with fstat on the opened descriptors)."""
+        self.write({"directories": ["/a"]})
+        code, _, err = run("project-add", str(self.proj), env={"PKEXEC_UID": str(UID + 1)})
+        self.assertEqual(code, 1)
+        self.assertIn("not owned by the caller", err)
+        self.assertFalse((self.system / "projekty").exists() and any((self.system / "projekty").iterdir()))
+        # each component on its own: a foreign directory, `.claude` or file inside an otherwise own project is refused
+        real_fstat = os.fstat
+        for victim in (self.proj, self.proj / ".claude", self.proj / ".claude" / "piigate.json"):
+            ino = os.lstat(victim).st_ino
+
+            def fake_fstat(fd, ino=ino):
+                st = real_fstat(fd)
+                if st.st_ino != ino:
+                    return st
+                values = list(st)
+                values[stat.ST_UID] = UID + 1
+                return os.stat_result(values)
+
+            with unittest.mock.patch.object(admin.os, "fstat", fake_fstat):
+                code, _, err = run("project-add", str(self.proj))
+            self.assertEqual(code, 1, victim)
+            self.assertIn("not owned by the caller", err)
+        self.assertEqual(run("project-add", str(self.proj))[0], 0)  # control: the caller's own project is added
+
     def test_project_add_symlink_refused(self):
         outside = TMP / "outside.json"
         outside.write_text(json.dumps({"directories": ["/evil"]}), encoding="utf-8")

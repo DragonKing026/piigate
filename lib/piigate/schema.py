@@ -507,13 +507,19 @@ def _check(s: Setting, v, run_probe: bool = True) -> str | None:
     return None
 
 
+_GROUPS = frozenset(s.key.rsplit(".", n)[0] for s in SETTINGS for n in range(1, s.key.count(".") + 1))
+
+
 def _flatten(node: dict, prefix: str = "") -> list[tuple[str, Any]]:
+    """(dotted key, value) pairs. An object is walked only where no setting has that name: a setting's value is always a
+    leaf (`{"consent": {}}` is an invalid value, not an empty subtree), and so is an empty object outside every group
+    (an unknown key)."""
     found = []
     for k, v in node.items():
         if k.startswith("_"):
             continue
         key = f"{prefix}{k}"
-        if isinstance(v, dict) and not (key in _BY_KEY and _BY_KEY[key].kind == "dict"):
+        if isinstance(v, dict) and key not in _BY_KEY and (v or key in _GROUPS):
             found += _flatten(v, key + ".")
         else:
             found.append((key, v))

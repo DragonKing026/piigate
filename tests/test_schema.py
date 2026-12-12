@@ -84,6 +84,19 @@ class TestSchema(unittest.TestCase):
             self.assertTrue(errors, patch)
             self.assertTrue(any(key in e for e in errors), (patch, errors))
 
+    def test_validate_rejects_an_object_for_a_scalar_key(self):
+        """M7: `{}` (or any object) where a setting expects a value is an error, not an empty subtree."""
+        for patch, key in (
+            ({"consent": {}}, "consent"),
+            ({"sources": {"content_check": {"limit_mb": {}}}}, "sources.content_check.limit_mb"),
+            ({"protected": {}}, "protected"),
+            ({"engine": {"threshold": {"x": 1}}}, "engine.threshold"),
+            ({"no_such_group": {}}, "no_such_group"),
+        ):
+            errors = schema.validate(patch)
+            self.assertTrue(any(e.startswith(key + ":") for e in errors), (patch, errors))
+        self.assertEqual(schema.validate({"sources": {}, "text": {"labels": {}}}), [])  # an empty group / a dict setting
+
     def test_validate_rejects_non_finite_numbers(self):
         for bad in (float("nan"), float("inf"), float("-inf")):
             self.assertTrue(schema.validate({"engine": {"threshold": bad}}), bad)

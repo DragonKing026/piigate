@@ -242,7 +242,8 @@ def _verified(digest: str, patterns: list[str]) -> str | None:
 
 def _read_strict(root: str) -> str | None:
     """System mode: `<root>/.claude/piigate.json` as the helper reads it — no symlink in the last two components, a
-    regular file up to MAX_FILE_SIZE. None when it does not exist."""
+    regular file up to MAX_FILE_SIZE (opened O_NONBLOCK: a FIFO is refused, it cannot hang the hook). None when it does
+    not exist."""
     file = Path(root) / FILE
     try:
         dfd = os.open(Path(root) / ".claude", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -251,7 +252,7 @@ def _read_strict(root: str) -> str | None:
     except OSError as e:
         raise FilterError(f"{file.parent}: not a plain directory ({e.strerror})") from None
     try:
-        fd = os.open("piigate.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+        fd = os.open("piigate.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
     except FileNotFoundError:
         return None
     except OSError as e:

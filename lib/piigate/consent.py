@@ -127,6 +127,7 @@ def have_display() -> bool:
 ASKPASS_SYSTEM = "/usr/local/bin/rootwhy"
 ASKPASS_DIRS = ("/usr/local/bin", "/usr/local")  # root-owned and not group/other-writable too
 ASKPASS_OWNER_UID = 0
+ASKPASS_MODE = 0o755  # exactly the rule `piigate status` checks (system.ROOTWHY_MODE)
 NO_ROOT_ROOTWHY = "root-owned rootwhy not installed"
 _ENV_KEEP = (  # what a dialog needs to appear on the user's screen; nothing else is inherited in system mode
     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "LANG", "LC_ALL", "TERM",
@@ -139,12 +140,14 @@ def _trusted(st: os.stat_result, kind) -> bool:
 
 def askpass() -> str | None:
     """The askpass program. User mode: `rootwhy` from PATH (as before). System mode: only `ASKPASS_SYSTEM`, and only when
-    it is a regular file (not a symlink) owned by root and not group/other-writable, in root-owned directories; anything
-    else → None (denied): a program the agent can replace would show the human a dialog of its choosing."""
+    it is a regular file (not a symlink) owned by root with mode exactly 0755 (the rule `piigate status` checks), in
+    root-owned directories that are not group/other-writable; anything else → None (denied): a program the agent can
+    replace would show the human a dialog of its choosing."""
     if not config.system_mode():
         return shutil.which("rootwhy")
     try:
-        if not _trusted(os.lstat(ASKPASS_SYSTEM), stat.S_ISREG):
+        st = os.lstat(ASKPASS_SYSTEM)
+        if not _trusted(st, stat.S_ISREG) or stat.S_IMODE(st.st_mode) != ASKPASS_MODE:
             return None
         if not all(_trusted(os.stat(d), stat.S_ISDIR) for d in ASKPASS_DIRS):
             return None

@@ -46,6 +46,11 @@ class SystemChecks(unittest.TestCase):
         os.chmod(self.root / "opt/piigate/1.0.28", 0o755)
         os.symlink("/opt/piigate/1.0.28", self.root / "opt/piigate/current")
         put(self.root / "usr/local/bin/rootwhy", "#!/bin/sh\n", 0o755)
+        put(self.root / system.POLICY_FILE, "<policyconfig/>\n", 0o644)
+        put(self.root / system.WRAPPER_FILE, "#!/bin/bash -p\n", 0o755)
+        os.chmod(self.root / "usr/local/libexec/piigate", 0o755)
+        (etc / "projekty").mkdir()
+        os.chmod(etc / "projekty", 0o755)
 
     def log(self, entry: dict, mode: int = 0o644) -> None:
         with open(self.journal, "a", encoding="utf-8") as f:
@@ -68,7 +73,8 @@ class SystemChecks(unittest.TestCase):
             {
                 "extraKnownMarketplaces": {"piigate": {"source": {"source": "directory", "path": "/opt/piigate/current"}}},
                 "enabledPlugins": {"piigate@piigate": True},
-                "env": {k: "" for k in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "BASH_ENV", "ENV")},
+                "env": {k: "" for k in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "BASH_ENV", "ENV",
+                                        "SHELLOPTS", "BASHOPTS")},
             },
         )
 
@@ -137,6 +143,29 @@ class SystemChecks(unittest.TestCase):
 
     def test_current_version_writable(self):
         os.chmod(self.root / "opt/piigate/1.0.28", 0o775)
+        self.assertEqual(len(self.failed()), 1)
+
+    def test_polkit_wrapper_and_snapshot_directory(self):
+        """M4: the polkit policy, the project-add wrapper (and its directory) and /etc/piigate/projekty are checked."""
+        cases = (
+            (system.POLICY_FILE, 0o664, "polkit"),
+            (system.WRAPPER_FILE, 0o775, "project-add"),
+            (system.WRAPPER_FILE, 0o700, "project-add"),  # the exact mode, like rootwhy
+            ("usr/local/libexec/piigate", 0o777, "libexec"),
+            ("etc/piigate/projekty", 0o777, "projekty"),
+        )
+        for rel, mode, word in cases:
+            with self.subTest(rel=rel, mode=oct(mode)):
+                path = self.root / rel
+                old = os.stat(path).st_mode & 0o777
+                os.chmod(path, mode)
+                try:
+                    failed = self.failed()
+                    self.assertEqual(len(failed), 1, failed)
+                    self.assertIn(word, failed[0])
+                finally:
+                    os.chmod(path, old)
+        (self.root / system.POLICY_FILE).unlink()
         self.assertEqual(len(self.failed()), 1)
 
     def test_rootwhy_mode(self):
@@ -233,11 +262,13 @@ def release_tar(version: str, extra: dict | None = None) -> bytes:
     files = {
         ".claude-plugin/marketplace.json": "{}",
         "bin/piigate-admin": "#!/bin/bash\n",
-        "bin/piigate": "#!/bin/bash\n",
+        "bin/piigate": "#!/bin/sh\n",
+        "bin/piigate.bash": "# shellcheck shell=bash\n",
         "lib/admin_main.py": "",
         "lib/system_main.py": "",
         "lib/piigate/__init__.py": "",
-        "hooks/run.sh": "#!/bin/bash\n",
+        "hooks/run.sh": "#!/bin/sh\n",
+        "hooks/run.bash": "# shellcheck shell=bash\n",
         "config.json": "{}",
         "install/system.sh": "#!/bin/bash\n",
         "install/piigate.policy": "<policyconfig/>",
@@ -369,6 +400,8 @@ class Installer(unittest.TestCase):
         self.assertEqual(json.loads((r / system.MANAGED_FILE).read_text()), system.managed_settings())
         self.assertEqual(os.stat(r / "opt/piigate/9.9.9/bin/piigate-admin").st_mode & 0o777, 0o755)
         self.assertEqual(os.stat(r / "opt/piigate/9.9.9/lib/admin_main.py").st_mode & 0o777, 0o644)
+        for rel, mode in (("bin/piigate", 0o755), ("hooks/run.sh", 0o755), ("bin/piigate.bash", 0o644), ("hooks/run.bash", 0o644)):
+            self.assertEqual(os.stat(r / "opt/piigate/9.9.9" / rel).st_mode & 0o777, mode, rel)  # .bash: run through bash only
         self.assertEqual(os.stat(r / system.WRAPPER_FILE).st_mode & 0o777, 0o755)
         self.assertEqual(os.stat(r / "usr/local/bin/rootwhy").st_mode & 0o777, 0o755)
         # config.json (system mode on) before the managed entry, which is the very last write
@@ -435,12 +468,15 @@ class Installer(unittest.TestCase):
 
     # -- migration
     def test_migrate_unknown_key_kept(self):
-        path = self.user_file("c.json", json.dumps({"consent": True, "from_the_future": 7, "nested": {"x": 1}}))
-        cfg, report = system.migrate(path)
-        self.assertEqual(cfg["from_the_future"], 7)
-        self.assertEqual(cfg["nested"], {"x": 1})
-        self.assertTrue(any("from_the_future" in line for line in report))
-        self.assertTrue(any("nested.x" in line for line in report))
+        """Through the install path (M8: no public migrate helper): unknown keys are reported and kept in the backup."""
+        original = {"consent": True, "from_the_future": 7, "nested": {"x": 1}}
+        migrated, report = self.install_reporting(original)
+        self.assertNotIn("from_the_future", migrated)
+        self.assertNotIn("nested", migrated)
+        self.assertIn("unknown setting (kept in config.json.przed-438, not in the system file): from_the_future", report)
+        self.assertIn("unknown setting (kept in config.json.przed-438, not in the system file): nested.x", report)
+        self.assertEqual(json.loads((self.home / ".config/piigate" / system.BACKUP_NAME).read_text()), original)
+        self.assertFalse(hasattr(system, "migrate"))
 
     def test_unknown_key_survives_in_the_backup_not_in_the_system_file(self):
         original = json.dumps({"from_the_future": 7, "consent": {"enabled": True}})
@@ -451,11 +487,12 @@ class Installer(unittest.TestCase):
         self.assertFalse((self.home / ".config/piigate/config.json").exists())
 
     def test_migrate_symlink_refused(self):
-        target = self.user_file("real.json", "{}")
-        link = self.home / "link.json"
-        os.symlink(target, link)
-        with self.assertRaises(system.InstallError):
-            system.migrate(link)
+        target = self.user_file("real.json", json.dumps({"protected": ["~/x"]}))
+        (self.home / ".config/piigate").mkdir(parents=True)
+        os.symlink(target, self.home / ".config/piigate/config.json")
+        self.assertEqual(self.install(), 1)
+        self.assertEqual(os.listdir(self.root), [])  # nothing installed
+        self.assertTrue((self.home / ".config/piigate/config.json").is_symlink())
 
     def test_install_refuses_a_symlinked_user_config(self):
         target = self.user_file("elsewhere.json", "{}")
@@ -588,6 +625,35 @@ class Installer(unittest.TestCase):
         self.assertIn("shell_shadow = true", err.getvalue())  # root-only keys: any change is loosening
         self.assertEqual(json.loads((self.home / ".config/piigate" / system.BACKUP_NAME).read_text()), original)
 
+    def install_reporting(self, user_cfg: dict) -> tuple[dict, str]:
+        import io
+        from contextlib import redirect_stderr
+
+        self.user_file(".config/piigate/config.json", json.dumps(user_cfg))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.install(), 0)
+        return json.loads((self.root / "etc/piigate/config.json").read_text()), err.getvalue()
+
+    def test_adds_list_missing_defaults_keeps_the_additions(self):
+        """F1: a user list without every default entry keeps its own additions; only the dropped defaults are reported."""
+        defaults = json.loads(config.DEFAULT_CONFIG.read_text())
+        migrated, report = self.install_reporting({"protected": ["~/x"], "sources": {"directories": ["~/Klienci"]}})
+        self.assertEqual(migrated["protected"], [*defaults["protected"], "~/x"])
+        self.assertEqual(migrated["sources"]["directories"], [*defaults["sources"]["directories"], "~/Klienci"])
+        self.assertIn("not migrated", report)
+        removed = [line for line in report.splitlines() if "removes default entries" in line]
+        self.assertEqual(len(removed), 2, report)
+        self.assertIn(json.dumps(defaults["protected"]), report)
+        self.assertNotIn("~/x", "".join(removed))  # the user's own entry is migrated, not reported as loosening
+
+    def test_adds_list_with_all_defaults_and_extra_is_migrated_without_loosening(self):
+        defaults = json.loads(config.DEFAULT_CONFIG.read_text())
+        wanted = [*defaults["protected"], "~/extra"]
+        migrated, report = self.install_reporting({"protected": wanted})
+        self.assertEqual(migrated["protected"], wanted)
+        self.assertNotIn("not migrated", report)
+
     # -- hostile files in the home
     def test_hard_linked_user_config_is_refused(self):
         secret = self.user_file("secret.json", "{}")
@@ -714,6 +780,24 @@ class Installer(unittest.TestCase):
         self.assertEqual(system.update("9.9.10", "f" * 64, self.root), 1)
         self.assertEqual(os.readlink(self.root / "opt/piigate/current"), "9.9.9")
         self.assertEqual(sorted(os.listdir(self.root / "opt/piigate")), ["9.9.9", "current"])
+
+    def test_update_refuses_a_configuration_the_new_version_rejects(self):
+        """M5: the current /etc/piigate/config.json is validated with the new version's schema before `current` moves;
+        a configuration it would reject (the gate would deny everything) aborts the update with nothing flipped."""
+        import io
+        from contextlib import redirect_stderr
+
+        self.assertEqual(self.install(), 0)
+        for bad in (b'{"from_the_future": 1}\n', b'{"consent": {}}\n', b"{broken\n", b"[]\n"):
+            with self.subTest(bad=bad):
+                put(self.root / "etc/piigate/config.json", bad, 0o644)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(system.update("9.9.10", self.sha("9.9.10"), self.root), 1)
+                self.assertIn("/etc/piigate/config.json", err.getvalue())
+                self.assertIn("nothing changed", err.getvalue())
+                self.assertEqual(os.readlink(self.root / "opt/piigate/current"), "9.9.9")
+                self.assertEqual(sorted(os.listdir(self.root / "opt/piigate")), ["9.9.9", "current"])
 
     def test_update_rewrites_a_changed_managed_entry(self):
         self.assertEqual(self.install(), 0)
