@@ -193,8 +193,8 @@ Without `/etc/piigate/config.json` nothing changes: the user install behaves as 
 the release's `SHA256SUMS`:
 
 ```bash
-git clone --branch v1.1.4 https://github.com/DragonKing026/piigate && cd piigate
-sudo install/system.sh install 1.1.4 <sha256> [<rootwhy-version>] [--documents <dir>]
+git clone --branch v1.1.5 https://github.com/DragonKing026/piigate && cd piigate
+sudo install/system.sh install 1.1.5 <sha256> [<rootwhy-version>] [--documents <dir>]
 ```
 
 `system.sh` is the only code of the checkout that root runs: it downloads the tag's archive, checks it against the
