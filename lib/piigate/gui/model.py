@@ -5,9 +5,10 @@ the gate does: bounded, non-blocking, a regular root-owned file. The window neve
 import copy
 import json
 import os
+import re
 import stat
 
-from piigate import admin, config, project, schema
+from piigate import admin, config, consent, project, schema
 
 MAX_BYTES = 2 * 1024 * 1024  # a journal may exceed admin.MAX_JOURNAL by one line
 SUDO = "/usr/bin/sudo"
@@ -20,12 +21,12 @@ TEXTS: dict[str, dict[str, str]] = {
     "saves": {"pl": "Zapisy", "en": "Saves"},
     "state": {"pl": "Stan", "en": "Status"},
     "search": {"pl": "Szukaj ustawienia…", "en": "Search settings…"},
-    "unsaved": {"pl": "Niezapisane zmiany: {n}", "en": "Unsaved changes: {n}"},
+    "unsaved": {"pl": "Niezapisane zmiany: {n}", "en": "Unsaved changes: {n}"},  # {n} = "3 settings"
     "show_diff": {"pl": "Pokaż różnice", "en": "Show differences"},
     "discard": {"pl": "Odrzuć", "en": "Discard"},
     "save": {"pl": "Zapisz… 🔑", "en": "Save… 🔑"},
     "cancel": {"pl": "Anuluj", "en": "Cancel"},
-    "save_n": {"pl": "Zapisać {n} zm.?", "en": "Save {n} change(s)?"},
+    "save_n": {"pl": "Zapisać zmiany: {n}?", "en": "Save changes: {n}?"},  # {n} = "3 settings"
     "note": {"pl": "Opis zmiany (do historii, opcjonalnie)", "en": "Change note (for the history, optional)"},
     "loosens": {"pl": "Zmiana luzuje ochronę", "en": "This change weakens protection"},
     "pw_info": {"pl": "Potem pojawi się okienko rootwhy z hasłem i poleceniem pomocnika.",
@@ -42,18 +43,21 @@ TEXTS: dict[str, dict[str, str]] = {
                    "en": "piigate is not installed in system mode — run the installer (see README)"},
     "no_askpass": {"pl": "Brak zaufanego okienka rootwhy — zapis niemożliwy (zob. README)",
                    "en": "No trusted rootwhy dialog — saving is not possible (see README)"},
-    "too_many": {"pl": "Za dużo zmian na jeden zapis (najwyżej {n}) — zapisz część z nich najpierw",
-                 "en": "Too many changes for one save (at most {n}) — save some of them first"},
+    "too_many": {"pl": "Za dużo zmian na jeden zapis (najwyżej {n} operacji) — zapisz część z nich najpierw",
+                 "en": "Too many changes for one save (at most {n} operations) — save some of them first"},
     "too_long": {"pl": "Zmiany są za długie na jeden zapis — zapisz część z nich najpierw",
                  "en": "The changes are too long for one save — save some of them first"},
-    "failed": {"pl": "Nie zapisano. Odpowiedź pomocnika:", "en": "Not saved. The helper said:"},
+    "failed": {"pl": "Nie zapisano.", "en": "Not saved."},
+    "exit_code": {"pl": "kod wyjścia", "en": "exit code"},
+    "close_q": {"pl": "Odrzucić niezapisane zmiany?", "en": "Discard unsaved changes?"},
+    "close_body": {"pl": "Zamknięcie okna usunie zmiany, których nie zapisano.", "en": "Closing the window drops the changes you have not saved."},
+    "keep_editing": {"pl": "Wróć", "en": "Keep editing"},
     "cancelled": {"pl": "Anulowano — nic nie zapisano", "en": "Cancelled — nothing was saved"},
     "broken": {"pl": "Nie można wczytać ustawień systemowych:", "en": "Cannot load the system settings:"},
     "add": {"pl": "Dodaj", "en": "Add"},
     "none": {"pl": "brak", "en": "none"},
     "no_history": {"pl": "Brak zapisów", "en": "No saves yet"},
-    "changes": {"pl": "zm.", "en": "change(s)"},
-    "overlay": {"pl": "Twoja nakładka", "en": "Your overlay"},
+        "overlay": {"pl": "Twoja nakładka", "en": "Your overlay"},
     "edit_value": {"pl": "Wartość", "en": "Value"},
     "bad_value": {"pl": "Niepoprawna wartość", "en": "Invalid value"},
     "restore_from": {"pl": "Przywrócenie z zapisu", "en": "Restored from save"},
@@ -67,10 +71,36 @@ _EFFECTS = {
     "adds": {"pl": "Mniej wpisów jest chronionych.", "en": "Fewer entries are protected."},
     "lower_stricter": {"pl": "Wyższy limit — przepuszcza więcej.", "en": "A higher limit lets more through."},
     "higher_stricter": {"pl": "Niższy limit — przepuszcza więcej.", "en": "A lower limit lets more through."},
-    "false_stricter": {"pl": "Wyłącza zabezpieczenie.", "en": "Switches a protection off."},
+    "false_stricter": {"pl": "Przepuszcza więcej niż dotąd.", "en": "Lets more through than before."},
     "true_stricter": {"pl": "Wyłącza zabezpieczenie.", "en": "Switches a protection off."},
     "root_only": {"pl": "Zmienia ustawienie zaufania — sprawdź uważnie.", "en": "Changes a trust setting — check it carefully."},
 }
+# the three false_stricter keys: loosening is false -> true
+_KEY_EFFECTS = {
+    "consent": {"pl": "Odmowa zamienia się w pytanie — możesz zezwolić na to, co było blokowane.",
+                "en": "A denial becomes a question — you can allow what was blocked."},
+    "sources.only_phi_projects": {"pl": "Treść sprawdzana tylko w projektach PHI — inne nie.",
+                                  "en": "Content is checked only in PHI projects — not in others."},
+    "sources.content_check.enabled": {"pl": "Pliki bez wykrytych danych są przepuszczane zamiast odrzucane.",
+                                      "en": "Files without detected data are let through instead of denied."},
+}
+
+
+def plural(n: int, pl: tuple[str, str, str], en: tuple[str, str]) -> str:
+    """`n` with its noun: Polish 1 / 2–4 / 5+ (12–14 are 5+ forms), English 1 / many."""
+    if lang() == "pl":
+        form = pl[0] if n == 1 else pl[1] if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else pl[2]
+        return f"{n} {form}"
+    return f"{n} {en[0] if n == 1 else en[1]}"
+
+
+def n_settings(n: int) -> str:
+    return plural(n, ("ustawienie", "ustawienia", "ustawień"), ("setting", "settings"))
+
+
+def op_keys(ops: list[str]) -> int:
+    """How many settings a journal entry touched (its ops are `key=…`, `key+=…`, `key-=…`)."""
+    return len({re.split(r"[+-]?=", o, maxsplit=1)[0] for o in ops})
 
 
 def lang() -> str:
@@ -86,8 +116,8 @@ def tr(key: str, **kw) -> str:
 
 
 def effect(setting: schema.Setting) -> dict:
-    """One line about what a loosening change of this setting means."""
-    return _EFFECTS.get(setting.direction, _EFFECTS["root_only"])
+    """One line about what a LOOSENING change of this setting means (false -> true for a false_stricter key)."""
+    return _KEY_EFFECTS.get(setting.key) or _EFFECTS.get(setting.direction, _EFFECTS["root_only"])
 
 
 # --- edit state ----------------------------------------------------------------------------------------------
@@ -328,3 +358,12 @@ def diff_lines(d: dict) -> list[str]:
 def matches(s: schema.Setting, query: str) -> bool:
     q = query.casefold().strip()
     return bool(q) and any(q in text.casefold() for text in (s.key, *s.title.values(), *s.help.values()))
+
+
+def run_guarded(call):
+    """The worker body: `call()` returns the privileged run's outcome; any exception becomes an "unavailable" outcome, so
+    the window never stays busy."""
+    try:
+        return call()
+    except Exception as e:  # noqa: BLE001 — whatever happens, the window must hear back
+        return consent.Outcome("unavailable", f"{type(e).__name__}: {str(e)[:200]}")

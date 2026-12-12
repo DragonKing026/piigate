@@ -18,8 +18,7 @@ def build(entries: list[dict], on_restore, read_only: bool) -> Adw.PreferencesPa
     page = Adw.PreferencesPage()
     saves = Adw.PreferencesGroup(title=model.tr("saves"))
     for e in entries[:MAX_SHOWN]:
-        n = len(e["ops"])
-        row = Adw.ActionRow(title=f"{model.short_time(e['time'])} · {n} {model.tr('changes')}")
+        row = Adw.ActionRow(title=f"{model.short_time(e['time'])} · {model.n_settings(model.op_keys(e['ops']))}")
         row.set_use_markup(False)
         if e["restored"]:
             subtitle = f"{model.tr('restore_from')} {e['restored']}"

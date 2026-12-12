@@ -239,7 +239,7 @@ def run_privileged(
         try:
             done = subprocess.run(
                 argv, env=env, stdin=subprocess.DEVNULL, timeout=timeout_s, check=False,
-                stderr=subprocess.PIPE if capture_stderr else None, text=capture_stderr or None,
+                stderr=subprocess.PIPE if capture_stderr else None, text=capture_stderr or None, errors="replace" if capture_stderr else None,
             )  # fmt: skip
             code, err = done.returncode, (done.stderr or "") if capture_stderr else ""
         except (subprocess.TimeoutExpired, OSError):
@@ -254,7 +254,8 @@ def run_privileged(
         return Outcome("granted")
     if cancelled:
         return Outcome("cancelled")
-    return Outcome("refused", "\n".join(err.strip().splitlines()[-4:])[:600])
+    tail = "\n".join(err.strip().splitlines()[-4:])[:600]
+    return Outcome("refused", tail or (f"exit code {code}" if capture_stderr else ""))
 
 
 def confirm_password(

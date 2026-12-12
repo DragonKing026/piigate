@@ -181,6 +181,13 @@ class TestSet(AdminCase):
         self.assertEqual(mode(hist / "dziennik.jsonl"), 0o644)
         self.assertEqual(mode(next(hist.glob("2*.json"))), 0o644)
 
+    def test_unrepairable_copy_does_not_block_set(self):
+        run("set", "consent=false")
+        (self.system / "historia" / "20200101-000000.json").mkdir()  # not a regular file: skipped
+        os.symlink("/nonexistent", self.system / "historia" / "20200101-000001.json")
+        code, _, err = run("set", "consent=true")
+        self.assertEqual((code, err), (0, ""))
+
     def test_journal_entries_carry_the_config_digest(self):
         import hashlib
 

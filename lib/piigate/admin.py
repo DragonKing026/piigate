@@ -332,18 +332,23 @@ def _history_dir():
         os.fchmod(fd, 0o755)
     finally:
         os.close(fd)
-    for name in os.listdir(path):
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return path
+    for name in names:
         if not name.endswith(".json") or not ID_RE.fullmatch(name[:-5]):
             continue
-        try:
+        try:  # a failing repair of an old copy must never block set/restore
             fd = os.open(os.path.join(path, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) != 0o644:
+                    os.fchmod(fd, 0o644)
+            finally:
+                os.close(fd)
         except OSError:
             continue
-        try:
-            if stat.S_ISREG(os.fstat(fd).st_mode):
-                os.fchmod(fd, 0o644)
-        finally:
-            os.close(fd)
     return path
 
 

@@ -43,8 +43,24 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.toasts.set_child(split)
         self.set_content(self.toasts)
 
+        self.force_close = False
+        self.connect("close-request", self._close_requested)
         self.reload()
         self.select(self.current or schema.GROUPS[0][0])
+
+    def _close_requested(self, _win) -> bool:
+        """With unsaved edits: ask (discard / keep editing); there is no save from here. True stops the close."""
+        if self.force_close or self.read_only or not self.editor.changed():
+            return False
+        dialog = Adw.AlertDialog(heading=model.tr("close_q"), body=model.tr("close_body"))
+        dialog.add_response("keep", model.tr("keep_editing"))
+        dialog.add_response("discard", model.tr("discard"))
+        dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("keep")
+        dialog.set_close_response("keep")
+        dialog.connect("response", lambda _d, r: r == "discard" and (setattr(self, "force_close", True), self.close()))
+        dialog.present(self)
+        return True
 
     # --- structure ---------------------------------------------------------------------------------------
 
@@ -83,6 +99,7 @@ class SettingsWindow(Adw.ApplicationWindow):
     def reload(self) -> None:
         """Reads the system configuration and the history again; edits are dropped."""
         self.banner.set_revealed(False)
+        self.read_only = not self.system  # a broken configuration that loads fine again makes the window editable again
         try:
             self.state = model.load_state() if self.system else {"effective": model._defaults()}
         except ValueError as e:
@@ -104,7 +121,7 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def update_bar(self) -> None:
         n = len(self.editor.changed())
-        self.bar_label.set_text(model.tr("unsaved", n=n))
+        self.bar_label.set_text(model.tr("unsaved", n=model.n_settings(n)))
         self.bar.set_revealed(n > 0 and not self.read_only)
         self.save_button.set_sensitive(not self.busy)
 
@@ -184,7 +201,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         if msg := model.too_big(len(ops), argv):
             self.show_banner(msg)
             return
-        self._dialog(model.tr("save_n", n=len(ops)), model.tr("save"), diff, lambda note: self.admin_argv(ops, note), model.tr("saved"), len(ops))
+        self._dialog(model.tr("save_n", n=model.n_settings(len(self.editor.changed()))), model.tr("save"), diff, lambda note: self.admin_argv(ops, note), model.tr("saved"), len(ops))
 
     def restore_preview(self, entry_id: str) -> None:
         if self.busy:
@@ -240,30 +257,37 @@ class SettingsWindow(Adw.ApplicationWindow):
         page.add(extra)
         view.set_content(page)
         dialog.set_child(view)
-        ok.connect("clicked", lambda _b: (self._start(make_argv(note.get_text().strip()), note.get_text().strip(), done_text), dialog.close()))
+        ok.connect("clicked", lambda _b: (self._start(make_argv(note.get_text().strip()), note.get_text().strip(), done_text, n_ops), dialog.close()))
         dialog.present(self)
 
-    def _start(self, argv: list, note: str, done_text: str) -> None:
+    def _start(self, argv: list, note: str, done_text: str, n_ops: int) -> None:
         if problem := model.description_problem(note):
             self.show_banner(problem)
+            return
+        if msg := model.too_big(n_ops, argv):  # again, now with the note
+            self.show_banner(msg)
             return
         if consent.askpass() is None:
             self.show_banner(model.tr("no_askpass"))
             return
         self.busy = True
+        self.content.set_sensitive(False)  # edits made while the helper runs would be wiped by the reload
         self.banner.set_revealed(False)
         self.toasts.add_toast(Adw.Toast(title=model.tr("saving"), timeout=2))
         self.update_bar()
         reason = f"piigate settings: {note or 'change settings'}"
 
         def work() -> None:
-            outcome = consent.run_privileged(argv, reason, self.explain, need_display=False, capture_stderr=True)
+            outcome = model.run_guarded(
+                lambda: consent.run_privileged(argv, reason, self.explain, need_display=False, capture_stderr=True)
+            )
             GLib.idle_add(self._finished, outcome, done_text)
 
         threading.Thread(target=work, daemon=True).start()
 
     def _finished(self, outcome, done_text: str) -> bool:
         self.busy = False
+        self.content.set_sensitive(True)
         if outcome == "granted":
             self.reload()
             self.select(self.current or schema.GROUPS[0][0])
@@ -272,7 +296,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.show_banner(model.tr("cancelled"))
         else:
             detail = getattr(outcome, "detail", "") or ""
-            self.show_banner(f"{model.tr('failed')} {detail}".strip())
+            self.show_banner(f"{model.tr('failed')} {detail or model.tr('exit_code')}".strip())
         self.update_bar()
         return False  # GLib.idle_add: once
 

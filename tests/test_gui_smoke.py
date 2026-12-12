@@ -96,6 +96,24 @@ class TestWindow(unittest.TestCase):
         self.assertEqual((n, [d["key"] for d in diff]), (1, ["consent"]))
         self.assertEqual(make_argv("back")[4:], ["restore", "20261211-210200", "consent=true", "--opis", "back"])
 
+    def test_close_asks_only_with_unsaved_edits(self):
+        win = self.window()
+        self.assertFalse(win._close_requested(win))
+        win.editor.set("consent", True)
+        with unittest.mock.patch.object(Adw.AlertDialog, "present") as present:
+            self.assertTrue(win._close_requested(win))
+        present.assert_called_once()
+        win.force_close = True
+        self.assertFalse(win._close_requested(win))
+
+    def test_edits_are_locked_while_saving(self):
+        win = self.window()
+        win.editor.set("consent", True)
+        with unittest.mock.patch("piigate.consent.askpass", return_value="/x"), unittest.mock.patch("threading.Thread"):
+            win._start(["a", "b", "c", "d", "set", "consent=true"], "", "ok", 1)
+        self.assertTrue(win.busy)
+        self.assertFalse(win.content.get_sensitive())
+
     def test_too_many_changes_do_not_call_sudo(self):
         win = self.window()
         win.editor.set("sources.directories", [f"/d{i}" for i in range(40)])

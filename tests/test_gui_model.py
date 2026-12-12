@@ -234,6 +234,48 @@ class TestTexts(unittest.TestCase):
             self.assertTrue(model.effect(s)["en"])
 
 
+class TestCountsAndEffects(unittest.TestCase):
+    def pl(self, n):
+        with unittest.mock.patch.dict(os.environ, {"LC_ALL": "pl_PL.UTF-8"}):
+            return model.n_settings(n)
+
+    def test_polish_plural(self):
+        got = {n: self.pl(n) for n in (1, 2, 4, 5, 12, 14, 22, 25)}
+        self.assertEqual(got, {1: "1 ustawienie", 2: "2 ustawienia", 4: "4 ustawienia", 5: "5 ustawień",
+                               12: "12 ustawień", 14: "14 ustawień", 22: "22 ustawienia", 25: "25 ustawień"})  # fmt: skip
+
+    def test_english_plural(self):
+        with unittest.mock.patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8"}):
+            self.assertEqual((model.n_settings(1), model.n_settings(3)), ("1 setting", "3 settings"))
+
+    def test_history_counts_settings_not_ops(self):
+        self.assertEqual(model.op_keys(["a.b-=x", "a.b+=y", "consent=true"]), 2)
+
+    def test_effect_texts_are_true(self):
+        by = schema.by_key()
+        with unittest.mock.patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8"}):
+            consent = model.effect(by["consent"])["en"]  # loosening: false -> true
+            self.assertNotIn("off", consent)
+            self.assertIn("question", consent)
+            self.assertEqual(model.effect(by["text.drugs"])["en"], "Switches a protection off.")  # true -> false
+            self.assertNotIn("off", model.effect(by["sources.only_phi_projects"])["en"])
+            self.assertNotIn("off", model.effect(by["sources.content_check.enabled"])["en"])
+
+    def test_limit_message_mentions_operations(self):
+        argv = ["sudo", "-k", "-A", "admin", "set"] + ["x=1"] * 30
+        with unittest.mock.patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8"}):
+            self.assertIn("operations", model.too_big(30, argv))
+
+    def test_worker_survives_exceptions(self):
+        def boom():
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+
+        out = model.run_guarded(boom)
+        self.assertEqual(out, "unavailable")
+        self.assertIn("UnicodeDecodeError", out.detail)
+        self.assertEqual(model.run_guarded(lambda: "granted"), "granted")
+
+
 class TestCli(unittest.TestCase):
     def test_agent_is_refused_before_gi_is_imported(self):
         import io
