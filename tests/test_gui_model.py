@@ -306,5 +306,23 @@ class TestCli(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), "False")
 
 
+class TestRenderer(unittest.TestCase):
+    """The window draws text with cairo (no glyph atlas: stray pixels of other glyphs in GTK 4.22), unless overridden."""
+
+    def _renderer(self, env):
+        import subprocess
+
+        code = f"import os, sys; sys.path.insert(0, {str(ROOT / 'lib')!r}); import piigate.gui; print(os.environ['GSK_RENDERER'])"
+        clean = {k: v for k, v in os.environ.items() if k != "GSK_RENDERER"}
+        out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, check=True, env={**clean, **env})
+        return out.stdout.strip()
+
+    def test_cairo_by_default(self):
+        self.assertEqual(self._renderer({}), "cairo")
+
+    def test_explicit_renderer_wins(self):
+        self.assertEqual(self._renderer({"GSK_RENDERER": "vulkan"}), "vulkan")
+
+
 if __name__ == "__main__":
     unittest.main()
