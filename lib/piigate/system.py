@@ -480,12 +480,25 @@ def _current_version(root: Path) -> str | None:
         return None
 
 
-def _install_support_files(root: Path, tree: Path) -> None:
+def _sync(root: Path, rel: str, data: bytes, mode: int) -> bool:
+    """Writes `rel` unless it already has exactly this content and mode; True when it wrote."""
+    path = root / rel
+    try:
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == ROOT_UID and stat.S_IMODE(st.st_mode) == mode and _read_root(path, MAX_SMALL) == data:
+            return False
+    except (OSError, InstallError):
+        pass
+    _write(root, rel, data, mode)
+    return True
+
+
+def _install_support_files(root: Path, tree: Path) -> list[str]:
     """polkit policy, the root-owned wrapper polkit is pointed at (a stable regular file: not a path through `current`)
-    and the settings launcher — all from the verified copy."""
-    _write(root, POLICY_FILE, _read_root(tree / "install/piigate.policy", MAX_SMALL), 0o644)
-    _write(root, WRAPPER_FILE, _read_root(tree / "install/project-add", MAX_SMALL), 0o755)
-    _write(root, DESKTOP_FILE, _read_root(tree / "install/piigate-settings.desktop", MAX_SMALL), 0o644)
+    and the settings launcher — all from the verified copy. Only what is missing or differs is written; returns those."""
+    items = ((POLICY_FILE, "install/piigate.policy", 0o644), (WRAPPER_FILE, "install/project-add", 0o755),
+             (DESKTOP_FILE, "install/piigate-settings.desktop", 0o644))  # fmt: skip
+    return [rel for rel, src, mode in items if _sync(root, rel, _read_root(tree / src, MAX_SMALL), mode)]
 
 
 def _managed_bytes() -> bytes:
@@ -496,8 +509,8 @@ def _managed_bytes() -> bytes:
 
 
 def _rootwhy_ok(root: Path) -> bool:
-    """An existing rootwhy that only root can change stays (it is a shared tool)."""
-    return _owned(root / "usr/local/bin/rootwhy", stat.S_ISREG) is None
+    """An existing rootwhy stays (it is a shared tool) when it passes the very check `status` runs: root's regular 0755 file."""
+    return _owned(root / "usr/local/bin/rootwhy", stat.S_ISREG, 0o755) is None
 
 
 def _fetch_rootwhy(version: str) -> dict[str, bytes]:
@@ -562,7 +575,7 @@ def _open_user_dir(user: User, parts: tuple[str, ...], create: bool = False) -> 
     return fd
 
 
-def _read_fd_file(name: str, dir_fd: int, limit: int, what: str) -> bytes:
+def _read_fd_file(name: str, dir_fd: int, limit: int, what: str, uid: int | None = None) -> bytes:
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     except OSError as e:
@@ -573,6 +586,10 @@ def _read_fd_file(name: str, dir_fd: int, limit: int, what: str) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise InstallError(f"{what}: not a regular file")
+        if st.st_nlink != 1:
+            raise InstallError(f"{what}: has several hard links — refused (it could be a root-only file under another name)")
+        if uid is not None and st.st_uid != uid:
+            raise InstallError(f"{what}: not owned by the user — refused")
         if st.st_size > limit:
             raise InstallError(f"{what}: larger than {limit} bytes")
         data = os.read(fd, limit + 1)
@@ -594,7 +611,7 @@ def _read_user_file(user: User, parts: tuple[str, ...], limit: int, what: str) -
             raise InstallError(f"{what}: a symlink or not a directory on the way — refused") from None
         raise
     try:
-        return _read_fd_file(parts[-1], dir_fd, limit, what)
+        return _read_fd_file(parts[-1], dir_fd, limit, what, user.uid)
     except FileNotFoundError:
         return None
     finally:
@@ -612,29 +629,18 @@ def _user_dir_exists(user: User, parts: tuple[str, ...]) -> bool:
         os.close(fd)
 
 
-def resolve_documents(user: User) -> str:
-    """`paths.documents` for system mode, from the user's `~/.config/user-dirs.dirs` — used only when it names an
-    existing directory inside the home owned by the user (anything else: ~/Documents when it exists, else "")."""
+def resolve_documents(user: User, requested: str = "") -> str:
+    """`paths.documents` for system mode. `requested` (argv `--documents`, shown in the password dialog) must be an absolute
+    path inside the user's home (no `..`, no symlink on the way) naming a directory the user owns — else InstallError.
+    Without it: `<home>/Documents` when that is such a directory, else "". Never read from files in the user's home."""
     home = user.home.rstrip("/")
-    candidates = []
-    try:
-        raw = _read_user_file(user, (".config", "user-dirs.dirs"), MAX_SMALL, "user-dirs.dirs")
-    except (InstallError, OSError):
-        raw = None
-    if raw and (m := re.search(r'^\s*XDG_DOCUMENTS_DIR\s*=\s*"?([^"\n]*)"?\s*$', raw.decode("utf-8", "replace"), re.M)):
-        value = m.group(1)
-        if value.startswith("$HOME"):
-            value = home + value[len("$HOME") :]
-        candidates.append(value)
-    candidates.append(home + "/Documents")
-    for value in candidates:
-        if not os.path.isabs(value) or os.path.normpath(value) != value.rstrip("/") or "\0" in value:
-            continue
-        if not value.startswith(home + "/") or any(c in value for c in "\n\r"):
-            continue
-        parts = tuple(PurePosixPath(value[len(home) + 1 :]).parts)
-        if parts and _user_dir_exists(user, parts):
-            return value
+    value = requested or home + "/Documents"
+    sane = os.path.isabs(value) and os.path.normpath(value) == value.rstrip("/") and "\0" not in value and "\n" not in value
+    parts = tuple(PurePosixPath(value[len(home) + 1 :]).parts) if value.startswith(home + "/") else ()
+    if sane and parts and _user_dir_exists(user, parts):
+        return value
+    if requested:
+        raise InstallError(f"--documents {requested!r}: must be an existing directory of yours inside {home}, without symlinks or `..`")
     return ""
 
 
@@ -666,6 +672,25 @@ def _split_unknown(cfg: dict, prefix: str = "") -> tuple[dict, list[str]]:
         else:
             kept[k] = v
     return kept, unknown
+
+
+def _split_loosening(known: dict) -> tuple[dict, list[str]]:
+    """(the settings that do not loosen protection against the shipped defaults, the others as `key = value` lines).
+    Fail-closed through `schema.is_loosening`; values equal to the default are simply not needed."""
+    from . import schema
+
+    defaults = json.loads(config.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    kept: dict = {}
+    loosening = []
+    for key, value in schema._flatten(known):
+        old = schema.get(defaults, key)
+        if value == old:
+            continue
+        if schema.is_loosening(key, old, value):
+            loosening.append(f"{key} = {json.dumps(value, ensure_ascii=False)[:120]}")
+        else:
+            kept = schema.set_(kept, key, value)
+    return kept, loosening
 
 
 def _parse_user_config(raw: bytes) -> dict:
@@ -723,7 +748,7 @@ def _legacy_snapshots(user: User) -> tuple[list[tuple[str, dict]], list[str]]:
                     report.append(f"snapshot {name[:40]!r}: not a project key — skipped")
                 continue
             try:
-                data = json.loads(_read_fd_file(name, dir_fd, MAX_SMALL, name).decode("utf-8"))
+                data = json.loads(_read_fd_file(name, dir_fd, MAX_SMALL, name, user.uid).decode("utf-8"))
                 path = data["path"]
                 if not isinstance(path, str) or not os.path.isabs(path) or project._key(path) != m.group(1):
                     raise ValueError("the key does not match the project path")
@@ -824,9 +849,10 @@ def _release(version: str, sha256: str, source: Path | None, workdir: Path) -> P
 
 
 def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: Path = Path("/"), *,
-            source: Path | None = None, user: User | None = None) -> int:  # fmt: skip
+            source: Path | None = None, user: User | None = None, documents: str = "") -> int:  # fmt: skip
     """First installation. `source`: an already verified, unpacked release (system.sh gives it); else it is downloaded and
-    compared with `sha256`. `user`: the human whose configuration is migrated (default: SUDO_UID)."""
+    compared with `sha256`. `user`: the human whose configuration is migrated (default: SUDO_UID). `documents`: the value
+    of `paths.documents` (argv `--documents`)."""
     root = Path(root_prefix)
     workdir = Path(tempfile.mkdtemp(prefix="piigate-install-"))
     try:
@@ -835,7 +861,9 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
         if user is None:
             user = _current_user()
         if os.path.lexists(root / "etc/piigate/config.json"):
-            raise InstallError("system mode is already installed — use `piigate system update`")
+            raise InstallError("system mode is already installed — use `piigate system update` (the same version repairs a damaged installation)")
+        if documents and user is None:
+            raise InstallError("--documents needs a user (run through sudo)")
         need_rootwhy = not _rootwhy_ok(root)
         if need_rootwhy and not rootwhy_version:
             raise InstallError("rootwhy is not installed: give its release version as the last argument")
@@ -850,7 +878,8 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
                 cfg, notes = _migrate_bytes(raw)
                 report += notes
         known, _ = _split_unknown(cfg)
-        documents = resolve_documents(user) if user is not None else ""
+        known, loosening = _split_loosening(known)
+        documents = resolve_documents(user, documents) if user is not None else ""
         if documents:
             known.setdefault("paths", {})["documents"] = documents
         from . import admin, schema
@@ -861,7 +890,7 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
             raise InstallError(f"the user configuration is invalid, nothing installed: {e}") from None
         snapshots, snapshot_notes = _legacy_snapshots(user) if user is not None else ([], [])
         report += snapshot_notes
-        # changes: code, rootwhy, polkit, current, snapshots, config.json (system mode on), managed settings (last)
+        # changes: code, rootwhy, polkit, current, snapshots, config.json (system mode on) and AT ONCE the managed entry
         with _system_dir(root):
             dest = _install_tree(tree, root, version)
             if need_rootwhy:
@@ -877,12 +906,19 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
                 report.append(f"your configuration is kept as ~/.config/piigate/{_write_user_config_backup(user, raw)}")
             migrated = sum(1 for _ in schema._flatten(known))
             _write_system_config(known, user.uid if user else 0, f"installation: {migrated} setting(s) migrated")
+            _write(root, MANAGED_FILE, _managed_bytes(), 0o644)  # nothing may fail between these two writes except the writes
             if raw is not None and user is not None:
-                _remove_user_config(user)
-            _write(root, MANAGED_FILE, _managed_bytes(), 0o644)
+                try:  # last, and never fatal: the installation is complete without it
+                    _remove_user_config(user)
+                except (OSError, InstallError) as e:
+                    report.append(f"could not retire ~/.config/piigate/config.json ({type(e).__name__}): remove or rename it yourself")
         _say(f"piigate {version} installed. paths.documents = {documents or '(empty: ~/Documents)'}")
         for key, value in schema._flatten(known):
             _say(f"  migrated: {key} = {json.dumps(value, ensure_ascii=False)[:120]}")
+        if loosening:
+            _say("  not migrated — loosen protection; re-apply in the settings window (they stay in the .przed-438 copy):")
+            for line in loosening:
+                _say(f"    {line}")
         for line in report:
             _say(f"  {line}")
         return 0
@@ -893,33 +929,34 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def update(version: str, sha256: str, rootwhy_version: str = "", root_prefix: Path = Path("/"), *,
-           source: Path | None = None) -> int:  # fmt: skip
-    """A new version: copy, check, flip `current` atomically, refresh the managed entry only when it differs. The previous
-    version stays (rollback); older ones go. No migration."""
+def update(version: str, sha256: str, root_prefix: Path = Path("/"), *, source: Path | None = None) -> int:
+    """A new version: copy, check, flip `current` atomically, refresh the managed entry and support files only when they
+    differ. The previous version stays (rollback); older ones go. No migration, no rootwhy. The same version as the
+    installed one is a REPAIR: nothing is downloaded; the managed entry, polkit policy, wrapper and launcher are recreated
+    from the installed copy when missing or different."""
     root = Path(root_prefix)
     workdir = Path(tempfile.mkdtemp(prefix="piigate-update-"))
     try:
         _require_root()
-        _check_args(version, sha256, rootwhy_version)
+        _check_args(version, sha256)
         if not os.path.lexists(root / "etc/piigate/config.json"):
             raise InstallError("system mode is not installed — run install/system.sh install from a fresh clone of the release tag")
         old = _current_version(root)
-        if old == version:
-            _say(f"piigate {version} is already installed — nothing to do")
-            return 0
-        tree = _release(version, sha256, source, workdir)
         with _system_dir(root):
+            if old == version:
+                dest = root / "opt/piigate" / version
+                if problems := check_tree(dest, owner=ROOT_UID):
+                    raise InstallError("the installed copy is not trustworthy: " + "; ".join(problems[:5]))
+                fixed = _install_support_files(root, dest)
+                if _sync(root, MANAGED_FILE, _managed_bytes(), 0o644):
+                    fixed.append(MANAGED_FILE)
+                _say(f"piigate {version} is already installed" + (f" — repaired: {', '.join(fixed)}" if fixed else " — nothing to repair"))
+                return 0
+            tree = _release(version, sha256, source, workdir)
             dest = _install_tree(tree, root, version)
             _install_support_files(root, dest)
             _flip_current(root, version)
-            managed = root / MANAGED_FILE
-            try:
-                same = _read_root(managed, MAX_SMALL) == _managed_bytes()
-            except (OSError, InstallError):
-                same = False
-            if not same:
-                _write(root, MANAGED_FILE, _managed_bytes(), 0o644)
+            _sync(root, MANAGED_FILE, _managed_bytes(), 0o644)
         base = root / "opt/piigate"
         for entry in sorted(os.listdir(base)):
             if entry in (version, old, "current") or not VERSION_RE.fullmatch(entry):

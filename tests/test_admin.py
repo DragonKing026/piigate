@@ -422,6 +422,14 @@ class TestProjects(AdminCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.system / "projekty").st_mode), 0o755)
         self.no_tmp()
 
+    def test_project_add_refuses_extra_arguments_and_needs_an_installation(self):
+        self.assertEqual(run("project-add", str(self.proj), "extra")[0], 1)  # the pkexec path passes exactly <dir>
+        self.assertEqual(run("project-add")[0], 1)
+        (self.system / "config.json").unlink()  # not installed: like set/restore, nothing is written
+        code, _, err = run("project-add", str(self.proj))
+        self.assertEqual(code, 1)
+        self.assertIn("not installed", err)
+
     def test_project_add_patterns_and_consent(self):
         self.write({"patterns": [{"pattern": "ID[0-9]{1,8}", "label": "PATIENT_ID"}], "consent": False})
         self.assertEqual(run("project-add", str(self.proj))[0], 0)

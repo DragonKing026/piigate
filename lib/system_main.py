@@ -2,7 +2,8 @@
 verified, or from the root-owned /opt/piigate/current for `uninstall`). The library is added by hand (-I: the script
 directory is not on sys.path), and only the library next to this very script is ever imported.
 
-    system_main.py [--source <unpacked release>] install|update <version> <sha256> [<rootwhy-version>]
+    system_main.py --source <unpacked release> [--documents <dir>] install <version> <sha256> [<rootwhy-version>]
+    system_main.py --source <unpacked release> update <version> <sha256>
     system_main.py uninstall
 """
 
@@ -17,20 +18,27 @@ def main(argv: list[str]) -> int:
     sys.path.insert(0, str(HERE))
     from piigate import system
 
-    source = None
-    if argv[:1] == ["--source"] and len(argv) >= 2:
-        source = Path(argv[1])
-        if os.path.realpath(source) != os.path.realpath(HERE.parent):
-            print("piigate system: --source must be the release this script belongs to", file=sys.stderr)
-            return 2
+    source, documents = None, ""
+    while argv[:1] in (["--source"], ["--documents"]) and len(argv) >= 2:
+        if argv[0] == "--source":
+            source = Path(argv[1])
+        else:
+            documents = argv[1]
         argv = argv[2:]
+    if source is not None and os.path.realpath(source) != os.path.realpath(HERE.parent):
+        print("piigate system: --source must be the release this script belongs to", file=sys.stderr)
+        return 2
     command, args = (argv[0], argv[1:]) if argv else ("", [])
-    if command == "uninstall" and not args and source is None:
+    if command == "uninstall" and not args and source is None and not documents:
         return system.uninstall()
-    if command in ("install", "update") and 2 <= len(args) <= 3:
-        fn = system.install if command == "install" else system.update
-        return fn(args[0], args[1], args[2] if len(args) > 2 else "", source=source)
-    print("usage: system_main.py [--source DIR] install|update <version> <sha256> [<rootwhy-version>] | uninstall", file=sys.stderr)
+    if command in ("install", "update") and source is None:
+        print("piigate system: install and update need --source <the unpacked, verified release> (use install/system.sh)", file=sys.stderr)
+        return 2
+    if command == "install" and 2 <= len(args) <= 3:
+        return system.install(args[0], args[1], args[2] if len(args) > 2 else "", source=source, documents=documents)
+    if command == "update" and len(args) == 2 and not documents:
+        return system.update(args[0], args[1], source=source)
+    print("usage: system_main.py --source DIR [--documents DIR] install <version> <sha256> [<rootwhy-version>] | update <version> <sha256> | uninstall", file=sys.stderr)
     return 2
 
 

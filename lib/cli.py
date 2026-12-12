@@ -290,7 +290,7 @@ SYSTEM_EXPLAIN = {SYSTEM_SH: "the piigate installer: it replaces or removes the 
 
 
 def system_cmd(arg) -> int:
-    """`piigate system update VERSION SHA256 [ROOTWHY] | uninstall` — through sudo, the root-owned installer of the installed
+    """`piigate system update VERSION SHA256 | uninstall` — through sudo, the root-owned installer of the installed
     copy. The first installation is `install/system.sh install …` from a fresh clone of the release tag (SECURITY.md)."""
     if _agent():
         print(
@@ -301,9 +301,9 @@ def system_cmd(arg) -> int:
         return 4
     sub = arg.file or ""
     rest = list(arg.rest)
-    if sub == "update" and 2 <= len(rest) <= 3:
+    if sub == "update" and len(rest) == 2:
         try:
-            system._check_args(rest[0], rest[1], rest[2] if len(rest) > 2 else "")
+            system._check_args(rest[0], rest[1])
         except system.InstallError as e:
             print(f"piigate system: {e}", file=sys.stderr)
             return 2
@@ -312,7 +312,7 @@ def system_cmd(arg) -> int:
         what = "remove the system installation (the settings go back to your own configuration file)."
     else:
         print(
-            "usage: piigate system update VERSION SHA256 [ROOTWHY-VERSION] | uninstall\n"
+            "usage: piigate system update VERSION SHA256 | uninstall\n"
             "first installation: run install/system.sh install VERSION SHA256 ROOTWHY-VERSION from a fresh clone of the release tag",
             file=sys.stderr,
         )
@@ -440,6 +440,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if arg.command == "system":
         return system_cmd(arg)
+    if arg.rest:
+        print(f"[piigate] unexpected argument: {arg.rest[0]!r} (piigate help)", file=sys.stderr)
+        return 2
     try:
         cfg = config.load(os.getcwd())
         if arg.command not in ("status", "project", "shadow", "shadow-on", "shadow-off", "shadow-reset"):

@@ -630,6 +630,7 @@ def _project_count() -> int:
 def project_add(project_dir: str, uid: int = 0) -> None:
     """The project file becomes (part of) the approved snapshot — additions only; a removal or change is refused. It runs
     without a password, so the journal gets only counts per field and a digest of the added entries."""
+    _require_installed()
     root, current = _read_project_file(project_dir)
     with _locked():
         snapshot = _read_snapshot(root)
@@ -651,6 +652,7 @@ def project_add(project_dir: str, uid: int = 0) -> None:
 
 def project_approve(project_dir: str, expected: list[str], uid: int = 0) -> None:
     """The current project file becomes the snapshot (removals take effect) — only when `expected` is the exact diff."""
+    _require_installed()
     root, current = _read_project_file(project_dir)
     with _locked():
         snapshot = _read_snapshot(root)
