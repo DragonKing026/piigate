@@ -49,6 +49,7 @@ class SystemChecks(unittest.TestCase):
             put(self.root / "opt/piigate/1.0.28" / rel, "#!/bin/bash -p\n# body\n", 0o755)
         put(self.root / "usr/local/bin/rootwhy", "#!/bin/sh\n", 0o755)
         put(self.root / system.POLICY_FILE, "<policyconfig/>\n", 0o644)
+        put(self.root / system.ICON_FILE, "<svg/>", 0o644)
         put(self.root / system.WRAPPER_FILE, "#!/bin/bash -p\n", 0o755)
         os.chmod(self.root / "usr/local/libexec/piigate", 0o755)
         (etc / "projekty").mkdir()
@@ -291,7 +292,8 @@ def release_tar(version: str, extra: dict | None = None) -> bytes:
         "install/system.sh": "#!/bin/bash\n",
         "install/piigate.policy": "<policyconfig/>",
         "install/project-add": "#!/bin/bash -p\n",
-        "install/piigate-settings.desktop": "[Desktop Entry]\n",
+        "install/io.github.dragonking026.piigate.settings.desktop": "[Desktop Entry]\nIcon=io.github.dragonking026.piigate.settings\nStartupWMClass=io.github.dragonking026.piigate.settings\n",
+        "logo.svg": "<svg/>",
         **(extra or {}),
     }
     buf = io.BytesIO()
@@ -415,7 +417,7 @@ class Installer(unittest.TestCase):
         r = self.root
         for rel in ("opt/piigate/9.9.9/bin/piigate-admin", "opt/piigate/9.9.9/lib/piigate/__init__.py", "etc/piigate/config.json",
                     "etc/piigate/historia/dziennik.jsonl", "usr/local/bin/rootwhy", "usr/local/bin/rootwhy-gtk",
-                    system.POLICY_FILE, system.WRAPPER_FILE, system.DESKTOP_FILE, system.MANAGED_FILE):  # fmt: skip
+                    system.POLICY_FILE, system.WRAPPER_FILE, system.DESKTOP_FILE, system.ICON_FILE, system.MANAGED_FILE):  # fmt: skip
             self.assertTrue(os.path.isfile(r / rel), rel)
         self.assertEqual(os.readlink(r / "opt/piigate/current"), "9.9.9")
         self.assertEqual(json.loads((r / system.MANAGED_FILE).read_text()), system.managed_settings())
@@ -781,6 +783,44 @@ class Installer(unittest.TestCase):
         self.assertEqual((self.root / system.POLICY_FILE).read_bytes(), (tree / "piigate.policy").read_bytes())
         self.assertTrue((self.root / system.MANAGED_FILE).is_file())
 
+    def test_desktop_entry_has_the_app_id_name_icon_and_wm_class(self):
+        self.assertEqual(self.install(), 0)
+        app_id = "io.github.dragonking026.piigate.settings"
+        self.assertEqual(system.DESKTOP_FILE, f"usr/share/applications/{app_id}.desktop")
+        text = (self.root / system.DESKTOP_FILE).read_text()
+        self.assertIn(f"Icon={app_id}\n", text)
+        self.assertIn(f"StartupWMClass={app_id}\n", text)
+        icon = self.root / f"usr/share/icons/hicolor/scalable/apps/{app_id}.svg"
+        self.assertEqual(icon.read_bytes(), b"<svg/>")
+        self.assertEqual(os.stat(icon).st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(icon.parent).st_mode & 0o777, 0o755)
+        self.assertTrue(any("icon:" in c.text["en"] and c.ok for c in system.checks(self.root)))
+
+    def test_checks_report_a_missing_icon(self):
+        self.assertEqual(self.install(), 0)
+        (self.root / system.ICON_FILE).unlink()
+        self.assertTrue(any("icon:" in c.text["en"] and not c.ok for c in system.checks(self.root)))
+
+    def test_update_removes_the_old_desktop_file_but_not_a_symlink(self):
+        self.assertEqual(self.install(), 0)
+        old = self.root / system.OLD_DESKTOP_FILE
+        put(old, b"[Desktop Entry]\n", 0o644)
+        self.assertEqual(system.update(self.VERSION, self.sha(), self.root), 0)
+        self.assertFalse(os.path.lexists(old))
+        target = self.root / "victim"
+        target.write_text("keep")
+        os.symlink(target, old)
+        self.assertEqual(system.update(self.VERSION, self.sha(), self.root), 0)
+        self.assertTrue(os.path.islink(old))
+        self.assertEqual(target.read_text(), "keep")
+
+    def test_uninstall_removes_the_icon_and_the_old_desktop_file(self):
+        self.assertEqual(self.install(), 0)
+        put(self.root / system.OLD_DESKTOP_FILE, b"x", 0o644)
+        self.assertEqual(system.uninstall(self.root, user=self.user), 0)
+        for rel in (system.ICON_FILE, system.DESKTOP_FILE, system.OLD_DESKTOP_FILE):
+            self.assertFalse(os.path.lexists(self.root / rel), rel)
+
     def test_repair_refuses_a_tampered_installed_copy(self):
         self.assertEqual(self.install(), 0)
         os.symlink("/etc/passwd", self.root / "opt/piigate/9.9.9/lib/evil.py")
@@ -888,7 +928,7 @@ class Installer(unittest.TestCase):
         self.assertEqual(restored, json.loads((next(r.glob("etc/piigate.uninstalled-*")) / "config.json").read_text()))
         self.assertFalse((r / "etc/piigate").exists())
         self.assertTrue((next(r.glob("etc/piigate.uninstalled-*")) / "historia/dziennik.jsonl").is_file())
-        for rel in (system.MANAGED_FILE, system.POLICY_FILE, system.WRAPPER_FILE, system.DESKTOP_FILE, "opt/piigate"):
+        for rel in (system.MANAGED_FILE, system.POLICY_FILE, system.WRAPPER_FILE, system.DESKTOP_FILE, system.OLD_DESKTOP_FILE, system.ICON_FILE, "opt/piigate"):
             self.assertFalse(os.path.lexists(r / rel), rel)
         self.assertTrue((r / "usr/local/bin/rootwhy").is_file())  # shared tool stays
 

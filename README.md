@@ -227,7 +227,7 @@ several smaller saves in the window (or `piigate-admin set` calls). Texts are Po
 - `piigate system update <version> <sha256>` installs another release (network; the previous version stays for rollback).
   It first checks the current `/etc/piigate/config.json` against the new version's settings and stops, with nothing
   changed, when the new version would reject it. The same version is a repair: a missing managed file, polkit policy,
-  wrapper or desktop entry is recreated from the installed copy;
+  wrapper, desktop entry or icon is recreated from the installed copy (an update from 1.1.1 also removes its old desktop file name);
 - a damaged `/etc/piigate/config.json` (the gate denies everything; `piigate status` says the system settings are broken):
   as root, copy a saved state back — `cp /etc/piigate/historia/<id>.json /etc/piigate/config.json` (each copy is named
   by the date and time of a change and holds the configuration as it was before that change; the journal
@@ -235,7 +235,7 @@ several smaller saves in the window (or `piigate-admin set` calls). Texts are Po
   outside the window until your next save in the window records them;
 - `piigate system uninstall` renames `/etc/piigate` to `/etc/piigate.uninstalled-<time>` (history kept), gives the
   configuration back to you (when you have no file of your own), and removes `/opt/piigate`, the polkit policy, the
-  project-add wrapper, the desktop entry and the managed entry.
+  project-add wrapper, the desktop entry, its icon and the managed entry.
   rootwhy stays.
 
 **Good to know:**

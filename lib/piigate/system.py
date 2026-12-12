@@ -246,6 +246,7 @@ def checks(root_prefix: Path = Path("/")) -> list[Check]:
         _file_check(root / POLICY_FILE, "polkit: /" + POLICY_FILE, stat.S_ISREG, 0o644),
         _file_check(root / WRAPPER_DIR, "/" + WRAPPER_DIR, stat.S_ISDIR),
         _file_check(root / WRAPPER_FILE, "/" + WRAPPER_FILE, stat.S_ISREG, 0o755),
+        _file_check(root / ICON_FILE, "icon: /" + ICON_FILE, stat.S_ISREG, 0o644),
     ]
     if (overlay := _overlay_check()) is not None:
         out.append(overlay)
@@ -275,7 +276,10 @@ UID_RE = re.compile(r"\d{1,10}", re.ASCII)
 POLICY_FILE = "usr/share/polkit-1/actions/io.github.dragonking026.piigate.project-add.policy"
 WRAPPER_DIR = "usr/local/libexec/piigate"
 WRAPPER_FILE = f"{WRAPPER_DIR}/project-add"
-DESKTOP_FILE = "usr/share/applications/piigate-settings.desktop"
+APP_ID = "io.github.dragonking026.piigate.settings"
+DESKTOP_FILE = f"usr/share/applications/{APP_ID}.desktop"
+OLD_DESKTOP_FILE = "usr/share/applications/piigate-settings.desktop"  # 1.1.1 and earlier: not matched by the window's app id
+ICON_FILE = f"usr/share/icons/hicolor/scalable/apps/{APP_ID}.svg"
 BACKUP_NAME = "config.json.przed-438"
 # The entry points: POSIX trampolines in the repository (user mode starts them through any /bin/sh), but in the installed
 # copy they start as `#!/bin/bash -p` — a /bin/sh would honour SHELLOPTS/PS4 from the user's environment before the
@@ -283,7 +287,7 @@ BACKUP_NAME = "config.json.przed-438"
 PINNED_SHEBANG = b"#!/bin/bash -p\n"
 ENTRY_POINTS = ("hooks/run.sh", "hooks/link.sh", "bin/piigate")
 REQUIRED = (*ENTRY_POINTS, ".claude-plugin/marketplace.json", "bin/piigate-admin", "lib/admin_main.py", "lib/system_main.py", "config.json",
-            "install/system.sh", "install/piigate.policy", "install/project-add", "install/piigate-settings.desktop")  # fmt: skip
+            "install/system.sh", "install/piigate.policy", "install/project-add", f"install/{APP_ID}.desktop", "logo.svg")  # fmt: skip
 IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".claude", ".superpowers")
 
 
@@ -559,11 +563,43 @@ def _sync(root: Path, rel: str, data: bytes, mode: int) -> bool:
 
 
 def _install_support_files(root: Path, tree: Path) -> list[str]:
-    """polkit policy, the root-owned wrapper polkit is pointed at (a stable regular file: not a path through `current`)
-    and the settings launcher — all from the verified copy. Only what is missing or differs is written; returns those."""
+    """polkit policy, the root-owned wrapper polkit is pointed at (a stable regular file: not a path through `current`),
+    the settings launcher and its icon — all from the verified copy. Only what is missing or differs is written; returns
+    those. The launcher of 1.1.1 (an old name) is removed when it is a root-owned regular file."""
     items = ((POLICY_FILE, "install/piigate.policy", 0o644), (WRAPPER_FILE, "install/project-add", 0o755),
-             (DESKTOP_FILE, "install/piigate-settings.desktop", 0o644))  # fmt: skip
-    return [rel for rel, src, mode in items if _sync(root, rel, _read_root(tree / src, MAX_SMALL), mode)]
+             (DESKTOP_FILE, f"install/{APP_ID}.desktop", 0o644), (ICON_FILE, "logo.svg", 0o644))  # fmt: skip
+    written = [rel for rel, src, mode in items if _sync(root, rel, _read_root(tree / src, MAX_SMALL), mode)]
+    if _remove_old_desktop(root):
+        written.append(OLD_DESKTOP_FILE)
+    if written and str(root) == "/":
+        _refresh_caches()
+    return written
+
+
+def _remove_old_desktop(root: Path) -> bool:
+    """Removes the 1.1.1 launcher; only a root-owned regular file (a symlink or anything else is left alone)."""
+    path = root / OLD_DESKTOP_FILE
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != ROOT_UID:
+            return False
+        os.unlink(path)
+    except OSError:
+        return False
+    return True
+
+
+def _refresh_caches() -> None:
+    """Best effort, never fatal: icon and desktop caches, fixed paths and PATH, no shell."""
+    import subprocess
+
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    for argv in (["/usr/bin/gtk-update-icon-cache", "-q", "-t", "-f", "/usr/share/icons/hicolor"],
+                 ["/usr/bin/update-desktop-database", "-q", "/usr/share/applications"]):  # fmt: skip
+        if os.path.exists(argv[0]):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=30, check=False)  # fmt: skip
 
 
 def _managed_bytes() -> bytes:
@@ -1111,7 +1147,7 @@ def uninstall(root_prefix: Path = Path("/"), *, user: User | None = None) -> int
                 n += 1
                 kept = root / f"etc/piigate.uninstalled-{stamp}-{n}"
             os.rename(etc, kept)
-        for rel in (POLICY_FILE, WRAPPER_FILE, DESKTOP_FILE):
+        for rel in (POLICY_FILE, WRAPPER_FILE, DESKTOP_FILE, OLD_DESKTOP_FILE, ICON_FILE):
             Path(root / rel).unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             os.rmdir(root / WRAPPER_DIR)
