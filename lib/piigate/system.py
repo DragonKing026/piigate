@@ -878,16 +878,20 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
                 cfg, notes = _migrate_bytes(raw)
                 report += notes
         known, _ = _split_unknown(cfg)
+        from . import admin, schema
+
+        try:  # types and values first: an invalid one aborts here; it is never mistaken for a loosening and dropped
+            admin._check_config(known)  # schema (with the ReDoS probe) and the helper's path rules
+        except admin.AdminError as e:
+            raise InstallError(f"the user configuration is invalid, nothing installed: {e}") from None
         known, loosening = _split_loosening(known)
         documents = resolve_documents(user, documents) if user is not None else ""
         if documents:
             known.setdefault("paths", {})["documents"] = documents
-        from . import admin, schema
-
         try:
-            admin._check_config(known)  # schema (with the ReDoS probe) and the helper's path rules
+            admin._check_config(known)
         except admin.AdminError as e:
-            raise InstallError(f"the user configuration is invalid, nothing installed: {e}") from None
+            raise InstallError(f"the migrated configuration is invalid, nothing installed: {e}") from None
         snapshots, snapshot_notes = _legacy_snapshots(user) if user is not None else ([], [])
         report += snapshot_notes
         # changes: code, rootwhy, polkit, current, snapshots, config.json (system mode on) and AT ONCE the managed entry

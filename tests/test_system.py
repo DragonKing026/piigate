@@ -485,6 +485,9 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.install(), 1)
         self.user_file(".config/piigate/config.json", json.dumps({"sources": {"content_check": {"limit_mb": 5.5}}}))
         self.assertEqual(self.install(), 1)
+        for bad in ({"consent": "yes"}, {"text": {"drugs": 1}}, {"sources": {"content_check": {"limit_mb": "5"}}}):
+            self.user_file(".config/piigate/config.json", json.dumps(bad))
+            self.assertEqual(self.install(), 1, bad)
         self.assertEqual(os.listdir(self.root), [])
 
     def test_sudo_uid_must_be_a_plain_integer(self):
