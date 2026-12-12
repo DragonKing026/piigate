@@ -132,7 +132,7 @@ def _scalar(setting: schema.Setting, value) -> str:
         return "true" if value else "false"
     if setting.kind in ("int", "float"):
         return json.dumps(value)
-    if setting.kind in ("dict", "argv"):
+    if setting.kind in ("dict", "argv", "tool_list"):
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return str(value)
 

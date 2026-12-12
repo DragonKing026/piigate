@@ -344,7 +344,7 @@ Defaults: [config.json](config.json). Yours (merged; lists replace): `~/.config/
 | `text.dates`, `text.drugs`, `text.organizations`, `text.plain_words`, `text.labels` | text filter options |
 | `ollama.*` | optional second pass by a local model (`enabled`, `url` — loopback only, `model`, `sources`) |
 | `analysis.agent_command` | command for `piigate_analyze` (argv; see below) |
-| `unfiltered_tools` | tools whose output bypasses the filter (e.g. a local LLM subagent): denied on sensitive directories |
+| `unfiltered_tools` | tools whose output bypasses the filter (e.g. a local LLM subagent): denied on sensitive directories. A list of objects with the fields `name`, `commands` (Bash command names, required), `mcp_tools` (regex of MCP tool names), `dir_option` (Bash option naming the directory), `dir_param` (the MCP parameter) and `deny_options` (`{option: [denied values]}`); root-owned configuration only |
 | `mail_mcp` | regexes of mail MCP tool names whose output is pseudonymized (a list in your config replaces the default — list every mail server) |
 | `anonymization.mail_mcp` | argv of the mail MCP server for `mail_query`, or a list of argvs (several mailboxes, searched in order) |
 | `sensors.*` | PESEL / account / card masking in every result |

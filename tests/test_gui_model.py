@@ -64,6 +64,15 @@ class TestEditor(unittest.TestCase):
         self.assertIn('text.labels={"a":"B"}', got)
         self.assertEqual(admin.parse_ops(got), self.ed.ops())
 
+    def test_tool_list_is_json_text(self):
+        value = [{"name": "t", "commands": ["t"], "deny_options": {"--p": ["phi"]}}]
+        self.ed.set("unfiltered_tools", value)
+        got = admin.format_ops(self.ed.ops())
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].startswith("unfiltered_tools=["), got)
+        self.assertEqual(admin.parse_ops(got), self.ed.ops())
+        self.assertEqual(admin.apply_ops({}, admin.parse_ops(got))["unfiltered_tools"], value)
+
     def test_diff_marks_loosening(self):
         self.assertTrue(DEFAULTS["text"]["drugs"])
         self.ed.set("text.drugs", False)  # masking off

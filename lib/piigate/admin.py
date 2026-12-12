@@ -163,7 +163,7 @@ def _scalar(setting: schema.Setting, op: Op):
         if not FLOAT_RE.fullmatch(v):
             raise AdminError(f"{op.key}: a number expected")
         return float(v)
-    if kind in ("dict", "argv"):
+    if kind in ("dict", "argv", "tool_list"):
         if kind == "argv" and v in ("", "null"):
             return None
         try:

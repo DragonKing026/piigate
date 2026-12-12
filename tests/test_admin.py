@@ -210,6 +210,15 @@ class TestSet(AdminCase):
         self.assertEqual((self.system / "config.json").read_bytes(), before)
         self.assertEqual(len(self.journal()), 1)
 
+    def test_set_unfiltered_tools_round_trip(self):
+        value = [{"name": "t", "commands": ["t"], "mcp_tools": "^mcp__t__", "deny_options": {"--p": ["phi"]}}]
+        code, out, err = run("set", "unfiltered_tools=" + json.dumps(value))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.conf()["unfiltered_tools"], value)
+        for bad in ('unfiltered_tools=["x"]', 'unfiltered_tools=[{"commands":[],"zzz":1}]', "unfiltered_tools+=x", "unfiltered_tools=nope"):
+            self.assertEqual(run("set", bad)[0], 1, bad)
+        self.assertEqual(self.conf()["unfiltered_tools"], value)
+
     def test_good_paths_pass(self):
         for ok in ("sources.directories+=~/Dokumenty/Klient", "sources.directories+={documents}/x", "paths.documents=~"):
             self.assertEqual(run("set", ok)[0], 0, ok)

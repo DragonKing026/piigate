@@ -126,7 +126,7 @@ def make_row(s: schema.Setting, editor, on_change, tracker: list):
     row = Adw.EntryRow()
     _decorate(row, s, editor, tracker)
     value = editor.get(key)
-    structured = kind in ("dict", "argv")
+    structured = kind in ("dict", "argv", "tool_list")
     row.set_text(json.dumps(value, ensure_ascii=False) if structured else (value or ""))
 
     def edited(r, _p=None):

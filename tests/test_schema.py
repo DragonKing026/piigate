@@ -55,7 +55,7 @@ class TestSchema(unittest.TestCase):
 
     def test_kinds_and_directions_known(self):
         kinds = {"bool", "int", "float", "str", "path", "path_list", "str_list", "regex_list", "choice", "argv", "url",
-                 "dict"}
+                 "dict", "tool_list"}
         directions = {"adds", "lower_stricter", "higher_stricter", "false_stricter", "true_stricter", "root_only"}
         for s in schema.SETTINGS:
             self.assertIn(s.kind, kinds, s.key)
@@ -125,6 +125,45 @@ class TestSchema(unittest.TestCase):
         self.assertEqual(schema.get(cfg, "engine.threshold"), 0.3)
         self.assertIsNone(schema.get(cfg, "engine.mode"))
         self.assertEqual(schema.get(schema.set_({}, "sensors.pesel", False), "sensors.pesel"), False)
+
+    def test_unfiltered_tools_is_a_list_of_objects(self):
+        good = [
+            {"name": "lokalny-agent", "commands": ["lokalny-agent"], "mcp_tools": "^mcp__.*lokalny-agent.*__",
+             "dir_option": "--katalog", "dir_param": "katalog", "deny_options": {"--profil": ["phi", "piigate"]}},
+            {"name": "gemini", "commands": ["zapytaj-gemini", "agy"], "mcp_tools": "^mcp__.*ai-lokalne_gemini__",
+             "dir_option": "--katalog", "dir_param": "katalog"},
+        ]
+        self.assertEqual(schema.validate({"unfiltered_tools": good}), [])
+        self.assertEqual(schema.validate({"unfiltered_tools": []}), [])
+        self.assertEqual(schema.validate({"unfiltered_tools": [{"commands": []}]}), [])
+        self.assertEqual(schema.by_key()["unfiltered_tools"].kind, "tool_list")
+
+    def test_unfiltered_tools_wrong_shapes(self):
+        ok = {"name": "x", "commands": ["x"]}
+        bad = {
+            "string item": ["x"],
+            "no commands": [{"name": "x"}],
+            "commands not a list": [{"commands": "x"}],
+            "empty command": [{"commands": [""]}],
+            "unknown field": [{**ok, "extra": 1}],
+            "mcp_tools not a string": [{**ok, "mcp_tools": 5}],
+            "invalid regex": [{**ok, "mcp_tools": "("}],
+            "empty name": [{**ok, "name": ""}],
+            "dir_option not a string": [{**ok, "dir_option": 1}],
+            "dir_param empty": [{**ok, "dir_param": ""}],
+            "deny_options not an object": [{**ok, "deny_options": ["--x"]}],
+            "deny_options values not a list": [{**ok, "deny_options": {"--x": "phi"}}],
+            "deny_options value not a string": [{**ok, "deny_options": {"--x": [1]}}],
+            "not a list": {"commands": []},
+        }
+        for name, value in bad.items():
+            errors = schema.validate({"unfiltered_tools": value})
+            self.assertTrue(any("unfiltered_tools" in e for e in errors), (name, errors))
+
+    def test_unfiltered_tools_redos_regex(self):
+        entry = {"commands": ["x"], "mcp_tools": "(a+)+$"}
+        self.assertTrue(schema.validate({"unfiltered_tools": [entry]}))
+        self.assertEqual(schema.validate({"unfiltered_tools": [entry]}, probe=False), [])  # the root-owned file: no probe
 
     def test_is_loosening(self):
         L = schema.is_loosening

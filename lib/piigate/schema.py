@@ -207,7 +207,7 @@ def probe(patterns: list[str]) -> str | None:
 @dataclass(frozen=True)
 class Setting:
     key: str  # dotted, as in config.json
-    kind: str  # bool int float str path path_list str_list regex_list choice argv url dict
+    kind: str  # bool int float str path path_list str_list regex_list choice argv url dict tool_list
     group: str
     title: dict[str, str]  # {"pl": ..., "en": ...}
     help: dict[str, str]
@@ -288,7 +288,7 @@ SETTINGS: tuple[Setting, ...] = (
     _s("shell_shadow", "bool", "gate", "root_only",
        ("Tryb cienia powłoki", "Drugi, równoległy osąd poleceń Bash — tylko liczniki, bez wpływu na decyzje."),
        ("Shell shadow mode", "A second, parallel judgement of Bash commands — counters only, no effect on decisions.")),
-    _s("unfiltered_tools", "str_list", "gate", "root_only",
+    _s("unfiltered_tools", "tool_list", "gate", "root_only",
        ("Narzędzia bez filtra", "Narzędzia, których wynik omija filtr (np. lokalny podagent LLM)."),
        ("Unfiltered tools", "Tools whose output bypasses the filter (e.g. a local LLM subagent).")),
     _s("tables.sample_rows", "int", "gate", "lower_stricter",
@@ -443,6 +443,42 @@ def _is_argv(v) -> bool:
     return isinstance(v, list) and bool(v) and all(isinstance(a, str) and a and "\0" not in a for a in v)
 
 
+TOOL_FIELDS = frozenset({"name", "commands", "mcp_tools", "dir_option", "dir_param", "deny_options"})
+
+
+def _check_tool(e, run_probe: bool) -> str | None:
+    """One `unfiltered_tools` entry (see gate.unfiltered_tools): the reason it is invalid, else None."""
+    if not isinstance(e, dict):
+        return "every entry must be an object"
+    if unknown := sorted(set(e) - TOOL_FIELDS):
+        return f"unknown field {unknown[0]!r} (allowed: {', '.join(sorted(TOOL_FIELDS))})"
+    commands = e.get("commands")
+    if not isinstance(commands, list) or len(commands) > MAX_ITEMS or not all(
+        isinstance(c, str) and c and len(c) <= MAX_STRING and "\0" not in c for c in commands
+    ):
+        return "`commands`: a list of non-empty strings expected"
+    for field in ("name", "dir_option", "dir_param"):
+        if field in e and (not isinstance(e[field], str) or not e[field] or len(e[field]) > MAX_STRING or "\0" in e[field]):
+            return f"`{field}`: a non-empty string expected"
+    if "mcp_tools" in e:
+        pattern = e["mcp_tools"]
+        if not isinstance(pattern, str) or len(pattern) > MAX_STRING or "\0" in pattern:
+            return "`mcp_tools`: a regular expression (string) expected"
+        try:
+            re.compile(pattern)
+        except re.error as err:
+            return f"`mcp_tools`: invalid regular expression ({err.msg})"
+        if pattern and run_probe and (reason := probe([pattern])):
+            return f"`mcp_tools`: {reason}"
+    deny = e.get("deny_options", {})
+    if not isinstance(deny, dict) or not all(
+        isinstance(o, str) and o and isinstance(vals, list) and all(isinstance(x, str) for x in vals)
+        for o, vals in deny.items()
+    ):
+        return "`deny_options`: an object of option → list of strings expected"
+    return None
+
+
 def _check(s: Setting, v, run_probe: bool = True) -> str | None:
     """None when `v` is a valid value of the setting, else the reason. `run_probe=False`: regexes are compiled but not
     run on adversarial texts (the root-owned configuration: no subprocess on every hook call)."""
@@ -490,6 +526,11 @@ def _check(s: Setting, v, run_probe: bool = True) -> str | None:
     # list kinds
     if not isinstance(v, list) or len(v) > MAX_ITEMS:
         return f"a list of up to {MAX_ITEMS} items expected"
+    if kind == "tool_list":
+        for item in v:
+            if reason := _check_tool(item, run_probe):
+                return reason
+        return None
     for item in v:
         if kind == "path_list" and not _is_path(item):
             return f"{item!r}: an absolute path (or ~/…, {{documents}}/…) expected"

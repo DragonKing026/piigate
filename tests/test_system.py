@@ -507,6 +507,21 @@ class Installer(unittest.TestCase):
         self.assertEqual(os.listdir(self.root), [])
 
     # -- migration
+    def test_unfiltered_tools_object_list_installs_and_is_reported_as_root_only(self):
+        """The real v1.1.0 trial: a working list of objects aborted the install as invalid. Root-only: not migrated."""
+        tools = [
+            {"name": "lokalny-agent", "commands": ["lokalny-agent"], "mcp_tools": "^mcp__.*lokalny-agent.*__",
+             "dir_option": "--katalog", "dir_param": "katalog", "deny_options": {"--profil": ["phi", "piigate"]}},
+            {"name": "gemini", "commands": ["zapytaj-gemini", "agy"], "mcp_tools": "^mcp__.*ai-lokalne_gemini__",
+             "dir_option": "--katalog", "dir_param": "katalog"},
+        ]
+        migrated, report = self.install_reporting({"unfiltered_tools": tools})
+        self.assertNotIn("unfiltered_tools", migrated)
+        self.assertIn("unfiltered_tools = ", report)
+        self.assertIn("not migrated", report)
+        backup = json.loads((self.home / ".config/piigate" / system.BACKUP_NAME).read_text())
+        self.assertEqual(backup["unfiltered_tools"], tools)
+
     def test_migrate_unknown_key_kept(self):
         """Through the install path (M8: no public migrate helper): unknown keys are reported and kept in the backup."""
         original = {"consent": True, "from_the_future": 7, "nested": {"x": 1}}
