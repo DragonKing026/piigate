@@ -754,12 +754,14 @@ def _fetch_rootwhy(version: str) -> dict[str, bytes]:
 
 
 def _current_user() -> User | None:
-    """The human behind sudo: SUDO_UID (plain integer, else refuse) → passwd. None when not run through sudo."""
-    raw = os.environ.get("SUDO_UID")
+    """The human behind sudo or pkexec: SUDO_UID, else PKEXEC_UID (system.sh asks through pkexec when started without
+    root; pkexec clears the environment and sets it itself) — a plain integer, else refuse → passwd. None when neither."""
+    name = "SUDO_UID" if os.environ.get("SUDO_UID") else "PKEXEC_UID"
+    raw = os.environ.get(name)
     if not raw:
         return None
     if not UID_RE.fullmatch(raw):
-        raise InstallError("SUDO_UID is not a plain integer — refusing to guess whose configuration to migrate")
+        raise InstallError(f"{name} is not a plain integer — refusing to guess whose configuration to migrate")
     if int(raw) == 0:
         return None
     try:

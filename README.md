@@ -135,14 +135,20 @@ curl -LsSf https://astral.sh/uv/install.sh | sh                   # installs int
 uv --version
 ```
 
-**3. The plugin** — in a terminal:
+**3. The plugin** — with the user installer from a clone of the repository (no root):
 
 ```bash
-claude plugin marketplace add DragonKing026/piigate
-claude plugin install piigate@piigate --scope user
+git clone https://github.com/DragonKing026/piigate && cd piigate
+install/user.sh --check     # what is there and what is missing (exit 1 when something is missing)
+install/user.sh             # adds the marketplace and installs the plugin (user scope); run again to update
 ```
 
-or inside Claude Code: `/plugin marketplace add DragonKing026/piigate`, then `/plugin install piigate@piigate`.
+It checks the requirements above (it names the package command for your distribution but does not install system
+packages), then runs `claude plugin marketplace add DragonKing026/piigate` and `claude plugin install piigate@piigate
+--scope user` (or the updates, when they are there). The same by hand, in a terminal or inside Claude Code
+(`/plugin marketplace add …`, `/plugin install piigate@piigate`), works too. With system mode installed the user
+installer changes nothing and says so: that mode has its own installer, `install/system.sh` (see
+[System install](#system-install)).
 
 **4. A new Claude Code session.** On start piigate links its command to `~/.local/bin/piigate` (make sure
 `~/.local/bin` is in `PATH`) and starts the MCP server; the first start installs the Python packages (a minute or two).
@@ -166,7 +172,7 @@ In Claude Code `/plugin` should list `piigate@piigate` as enabled and `/mcp` the
 - `piigate_analyze` — set `analysis.agent_command` to a local agent (see the contract under [Configuration](#configuration));
 - container engine — see [Engines](#engines).
 
-**Update:** `claude plugin marketplace update piigate && claude plugin update piigate@piigate`, then a new session.
+**Update:** `install/user.sh` again (or `claude plugin marketplace update piigate && claude plugin update piigate@piigate`), then a new session.
 
 **Uninstall:** `claude plugin uninstall piigate@piigate` and `rm ~/.local/bin/piigate`. Your configuration stays in
 `~/.config/piigate/`, the models and the pseudonym map in `~/.local/share/piigate/` — remove them by hand only if you
@@ -193,9 +199,12 @@ Without `/etc/piigate/config.json` nothing changes: the user install behaves as 
 the release's `SHA256SUMS`:
 
 ```bash
-git clone --branch v1.1.5 https://github.com/DragonKing026/piigate && cd piigate
-sudo install/system.sh install 1.1.5 <sha256> [<rootwhy-version>] [--documents <dir>]
+git clone --branch v1.1.6 https://github.com/DragonKing026/piigate && cd piigate
+install/system.sh install 1.1.6 <sha256> [<rootwhy-version>] [--documents <dir>]
 ```
+
+Started without root, `system.sh` asks for the password itself: in the system password dialog (polkit, `pkexec`) when
+there is a screen, else through `sudo` in the terminal. `sudo install/system.sh …` works as before.
 
 `system.sh` is the only code of the checkout that root runs: it downloads the tag's archive, checks it against the
 `sha256` and runs the installer from the archive, not from your checkout. The installer brings what the settings

@@ -4,6 +4,7 @@
 #     (rootwhy is fetched when missing: the optional <rootwhy-version> overrides the installer's default release;
 #     the libraries of the settings window — GTK 4, libadwaita, python3-gi — are installed through the system package manager)
 #   update <version> <sha256>        uninstall
+# Started without root it asks for the password itself (polkit dialog, else sudo in the terminal).
 # Run `install` from a fresh clone of the release tag (SECURITY.md): this short script is the only code from the checkout
 # that root executes. It downloads the tag's tarball into a root-owned private directory, checks it against the sha256
 # given on the command line (the password dialog shows it) and only then runs the Python of THAT copy, never the checkout's.
@@ -12,7 +13,24 @@ set -euo pipefail
 PATH=/usr/bin:/bin
 export PATH LC_ALL=C
 umask 022
-[[ ${EUID} -eq 0 ]] || { echo "piigate system: must run as root (through sudo)" >&2; exit 1; }
+if [[ ${EUID} -ne 0 ]]; then
+    # Started without root: ask for the password in the system dialog (polkit, pkexec) when there is a screen, else
+    # sudo in the terminal. Both run this same file as root again; pkexec clears the environment (the installer finds
+    # the user through PKEXEC_UID, as through SUDO_UID after sudo). 126 = the dialog was dismissed.
+    case ${1:-} in
+        install | update | uninstall) ;;  # a typo is reported before any password is asked
+        *) echo "usage: system.sh install <version> <sha256> [<rootwhy-version>] [--documents <dir>] | update <version> <sha256> | uninstall" >&2; exit 2 ;;
+    esac
+    self=$(readlink -f -- "$0")
+    if [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} && -x /usr/bin/pkexec ]]; then
+        rc=0
+        /usr/bin/pkexec "$self" "$@" || rc=$?
+        [[ $rc -ne 126 ]] || { echo "piigate system: cancelled in the password dialog" >&2; exit 126; }
+        [[ $rc -eq 127 ]] || exit "$rc"
+        echo "piigate system: the system password dialog is not available — asking through sudo in the terminal" >&2
+    fi
+    exec /usr/bin/sudo -- "$self" "$@"
+fi
 usage() { echo "usage: system.sh install <version> <sha256> [<rootwhy-version>] [--documents <dir>] | update <version> <sha256> | uninstall" >&2; exit 2; }
 command=${1:-}
 case $command in

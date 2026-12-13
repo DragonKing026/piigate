@@ -665,6 +665,18 @@ class Installer(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"SUDO_UID": str(UID)}):
             self.assertEqual(system._current_user().uid, UID)
 
+    def test_pkexec_uid_when_no_sudo_uid(self):  # system.sh asks through pkexec when started without root
+        env = {k: v for k, v in os.environ.items() if k not in ("SUDO_UID", "PKEXEC_UID")}
+        with unittest.mock.patch.dict(os.environ, {**env, "PKEXEC_UID": str(UID)}, clear=True):
+            self.assertEqual(system._current_user().uid, UID)
+        for bad in ("1000; id", "-1"):
+            with unittest.mock.patch.dict(os.environ, {**env, "PKEXEC_UID": bad}, clear=True), self.assertRaises(system.InstallError):
+                system._current_user()
+        with unittest.mock.patch.dict(os.environ, {**env, "SUDO_UID": str(UID), "PKEXEC_UID": "0"}, clear=True):
+            self.assertEqual(system._current_user().uid, UID)  # sudo wins
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            self.assertIsNone(system._current_user())
+
     # -- paths.documents (argv only; files in the home are never read for it)
     def documents(self) -> str:
         return json.loads((self.root / "etc/piigate/config.json").read_text()).get("paths", {}).get("documents", "")
@@ -1240,6 +1252,33 @@ class SystemCommand(unittest.TestCase):
 
 def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
+
+
+class InstallerScripts(unittest.TestCase):
+    """install/system.sh and install/user.sh as a user: what they do before any password or change."""
+
+    SCRIPTS = Path(__file__).resolve().parent.parent / "install"
+
+    def run_script(self, name: str, *args: str) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+        return subprocess.run(["bash", str(self.SCRIPTS / name), *args], env=env, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=60, check=False)  # fmt: skip
+
+    @unittest.skipIf(os.geteuid() == 0, "as root nothing is asked anyway")
+    def test_system_sh_reports_a_bad_command_before_asking_for_a_password(self):
+        res = self.run_script("system.sh", "instal", "1.0", "x")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("usage: system.sh", res.stderr)
+
+    def test_user_sh_options(self):
+        self.assertEqual(self.run_script("user.sh", "--help").returncode, 0)
+        self.assertEqual(self.run_script("user.sh", "--nope").returncode, 2)
+        self.assertEqual(self.run_script("user.sh", "--check", "extra").returncode, 2)
+
+    def test_user_sh_is_executable_and_checks_system_mode_first(self):
+        text = (self.SCRIPTS / "user.sh").read_text()
+        self.assertTrue(os.access(self.SCRIPTS / "user.sh", os.X_OK))
+        self.assertLess(text.index("/etc/piigate/config.json"), text.index("claude plugin"))
 
 
 if __name__ == "__main__":
