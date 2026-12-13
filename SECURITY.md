@@ -103,7 +103,11 @@ Accepted limitations — these are not vulnerabilities:
 - **A fake password window.** The agent can draw a look-alike dialog. The real one is rootwhy and shows the exact command:
   read it before you type the password.
 - **The first install runs `install/system.sh` from a checkout the agent could have edited.** Use a fresh clone of the
-  release tag, check that `git status` is clean, and compare the `sha256` with the release page.
+  release tag, check that `git status` is clean, and compare the `sha256` with the release page. Started without root,
+  `system.sh` runs that same file of the checkout again as root (through `pkexec` or `sudo`), so between the clone and
+  the password the agent could still change it. A wrapper that wants to avoid this downloads the release as root
+  instead: fetch the tag's archive into a root-owned directory, check its `sha256`, run `install/system.sh` from that
+  copy (the Narzędzia installer does so).
 - **`claude --bare`:** to be verified at the trial install.
 - **The history is world-readable.** The copies in `/etc/piigate/historia`, the journal there and the project journal
   (`projekty.jsonl`) are readable by every user, like `config.json` itself: do not put secrets in the configuration.
