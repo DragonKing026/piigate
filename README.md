@@ -101,6 +101,41 @@ same value always gets the same mask or pseudonym, also across sessions.
 
 ## Install
 
+piigate has two installers, one per mode — pick one:
+
+| | user install — `install/user.sh` | system install — `install/system.sh` |
+| --- | --- | --- |
+| root | no | yes (it asks for the password itself) |
+| code, settings | your account (`~/.claude/plugins`, `~/.config/piigate`) | root (`/opt/piigate`, `/etc/piigate`), changed only after a password |
+| for | trying piigate; a computer without an agent you need to keep away from its settings | a computer where the agent runs under your own account and handles real personal data |
+
+**User install:**
+
+```bash
+git clone https://github.com/DragonKing026/piigate && cd piigate
+install/user.sh --check     # what is there and what is missing (exit 1 when something is missing)
+install/user.sh             # adds the marketplace and installs the plugin (user scope); run again to update
+```
+
+It checks the requirements below and names the package command for your distribution (system packages need root, so it
+does not install them), then runs `claude plugin marketplace add DragonKing026/piigate` and `claude plugin install
+piigate@piigate --scope user`, or the updates when they are there. With system mode installed it changes nothing and
+says so.
+
+**System install:** one command from a fresh clone of the release tag — see [System install](#system-install).
+
+After either: start a new Claude Code session. piigate links its command to `~/.local/bin/piigate` (make sure
+`~/.local/bin` is in `PATH`) and starts the MCP server; the first start installs the Python packages (a minute or two).
+The first text that needs NER downloads the models (~1 GB, once); until then text filtering refuses, the gate works.
+Check:
+
+```bash
+piigate status        # engine, configuration, pseudonym count, decision log (no content)
+piigate settings      # system mode, human only: the settings window (GTK 4 + libadwaita): diff preview, save through the root helper, history, restore
+```
+
+In Claude Code `/plugin` should list `piigate@piigate` as enabled and `/mcp` the `piigate` server as connected.
+
 ### Requirements
 
 | What | Why | Needed |
@@ -117,53 +152,24 @@ same value always gets the same mask or pseudonym, also across sessions.
 | a local agent command | `piigate_analyze` (`analysis.agent_command`, see [Configuration](#configuration)) | optional |
 | Docker | the `container` engine instead of `local` (see [Engines](#engines)) | optional |
 
-### Step by step
+### Without the installer (optional)
 
-**1. System packages** (Python, ripgrep, poppler, uv):
+The user install by hand, if you do not want to run the script:
 
 ```bash
 sudo dnf install python3 ripgrep poppler-utils uv                 # Fedora
-sudo apt install python3 ripgrep poppler-utils                    # Debian / Ubuntu (uv: step 2)
+sudo apt install python3 ripgrep poppler-utils                    # Debian / Ubuntu (uv: below)
 sudo pacman -S --needed python ripgrep poppler uv                 # Arch
-sudo zypper install python3 ripgrep poppler-tools                 # openSUSE (uv: step 2)
+sudo zypper install python3 ripgrep poppler-tools                 # openSUSE (uv: below)
+curl -LsSf https://astral.sh/uv/install.sh | sh                   # uv, when your distribution has no package (~/.local/bin)
+claude plugin marketplace add DragonKing026/piigate
+claude plugin install piigate@piigate --scope user
 ```
 
-**2. uv**, when your distribution has no package:
+or inside Claude Code: `/plugin marketplace add DragonKing026/piigate`, then `/plugin install piigate@piigate`. Then
+a new session and the check above.
 
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh                   # installs into ~/.local/bin
-uv --version
-```
-
-**3. The plugin** — with the user installer from a clone of the repository (no root):
-
-```bash
-git clone https://github.com/DragonKing026/piigate && cd piigate
-install/user.sh --check     # what is there and what is missing (exit 1 when something is missing)
-install/user.sh             # adds the marketplace and installs the plugin (user scope); run again to update
-```
-
-It checks the requirements above (it names the package command for your distribution but does not install system
-packages), then runs `claude plugin marketplace add DragonKing026/piigate` and `claude plugin install piigate@piigate
---scope user` (or the updates, when they are there). The same by hand, in a terminal or inside Claude Code
-(`/plugin marketplace add …`, `/plugin install piigate@piigate`), works too. With system mode installed the user
-installer changes nothing and says so: that mode has its own installer, `install/system.sh` (see
-[System install](#system-install)).
-
-**4. A new Claude Code session.** On start piigate links its command to `~/.local/bin/piigate` (make sure
-`~/.local/bin` is in `PATH`) and starts the MCP server; the first start installs the Python packages (a minute or two).
-The first text that needs NER downloads the models (~1 GB, once); until then text filtering refuses, the gate works.
-
-**5. Check:**
-
-```bash
-piigate status        # engine, configuration, pseudonym count, decision log (no content)
-piigate settings      # system mode, human only: the settings window (GTK 4 + libadwaita): diff preview, save through the root helper, history, restore
-```
-
-In Claude Code `/plugin` should list `piigate@piigate` as enabled and `/mcp` the `piigate` server as connected.
-
-**6. Optional:**
+### Optional (settings of the user install; in system mode they are set in the settings window)
 
 - your own settings — `~/.config/piigate/config.json` (only what differs from [config.json](config.json); example
   [examples/user-config.json](examples/user-config.json)); the agent may not edit it;
@@ -172,7 +178,9 @@ In Claude Code `/plugin` should list `piigate@piigate` as enabled and `/mcp` the
 - `piigate_analyze` — set `analysis.agent_command` to a local agent (see the contract under [Configuration](#configuration));
 - container engine — see [Engines](#engines).
 
-**Update:** `install/user.sh` again (or `claude plugin marketplace update piigate && claude plugin update piigate@piigate`), then a new session.
+### Update and uninstall (user install; system mode: see [System install](#system-install))
+
+**Update:** `install/user.sh` again (by hand: `claude plugin marketplace update piigate && claude plugin update piigate@piigate`), then a new session.
 
 **Uninstall:** `claude plugin uninstall piigate@piigate` and `rm ~/.local/bin/piigate`. Your configuration stays in
 `~/.config/piigate/`, the models and the pseudonym map in `~/.local/share/piigate/` — remove them by hand only if you
