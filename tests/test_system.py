@@ -40,6 +40,9 @@ class SystemChecks(unittest.TestCase):
         g = unittest.mock.patch.object(system, "_gui_ok", lambda: True)  # the host's GTK is not under test
         g.start()
         self.addCleanup(g.stop)
+        r = unittest.mock.patch.object(system, "_runtime_missing", lambda: [])  # nor its rg, pdftotext, uv
+        r.start()
+        self.addCleanup(r.stop)
         etc = self.root / "etc/piigate"
         etc.mkdir(parents=True)
         os.chmod(etc, 0o755)
@@ -341,6 +344,7 @@ class Installer(unittest.TestCase):
             unittest.mock.patch.object(config, "system_mode", lambda: False),
             unittest.mock.patch.object(system, "_download", self.download),
             unittest.mock.patch.object(system, "_gui_ok", lambda: True),
+            unittest.mock.patch.object(system, "_runtime_missing", lambda: []),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -527,7 +531,7 @@ class Installer(unittest.TestCase):
     def test_gui_deps_run_before_any_change_and_failure_aborts(self):
         with (
             unittest.mock.patch.object(system, "_real_root", lambda root: True),
-            unittest.mock.patch.object(system, "_install_gui_deps", side_effect=system.InstallError("no GUI")) as deps,
+            unittest.mock.patch.object(system, "_install_deps", side_effect=system.InstallError("no GUI")) as deps,
         ):
             self.assertEqual(self.install(), 1)
         deps.assert_called_once_with()
@@ -537,7 +541,7 @@ class Installer(unittest.TestCase):
         self.user_file(".config/piigate/config.json", json.dumps({"consent": "yes"}))
         with (
             unittest.mock.patch.object(system, "_real_root", lambda root: True),
-            unittest.mock.patch.object(system, "_install_gui_deps") as deps,
+            unittest.mock.patch.object(system, "_install_deps") as deps,
         ):
             self.assertEqual(self.install(), 1)
         deps.assert_not_called()
@@ -545,7 +549,7 @@ class Installer(unittest.TestCase):
     def test_gui_deps_run_for_install_update_and_repair(self):
         with (
             unittest.mock.patch.object(system, "_real_root", lambda root: True),
-            unittest.mock.patch.object(system, "_install_gui_deps") as deps,
+            unittest.mock.patch.object(system, "_install_deps") as deps,
         ):
             self.assertEqual(self.install(), 0)
             self.assertEqual(deps.call_count, 1)
@@ -558,7 +562,7 @@ class Installer(unittest.TestCase):
         before = sorted(os.listdir(self.root / "opt/piigate"))
         with (
             unittest.mock.patch.object(system, "_real_root", lambda root: True),
-            unittest.mock.patch.object(system, "_install_gui_deps", side_effect=system.InstallError("no GUI")),
+            unittest.mock.patch.object(system, "_install_deps", side_effect=system.InstallError("no GUI")),
         ):
             self.assertEqual(system.update("9.9.10", self.sha("9.9.10"), self.root), 1)
         self.assertEqual(sorted(os.listdir(self.root / "opt/piigate")), before)
@@ -570,6 +574,15 @@ class Installer(unittest.TestCase):
                 gui = [c for c in system.checks(self.root) if "GUI libraries" in c.text["en"]]
             self.assertEqual([c.ok for c in gui], [answer])
         self.assertIn("piigate system update", gui[0].text["en"])
+
+    def test_checks_report_the_plugin_tools(self):
+        self.assertEqual(self.install(), 0)
+        for answer in ([], ["rg", "uv"]):
+            with unittest.mock.patch.object(system, "_runtime_missing", lambda a=answer: a):
+                tools = [c for c in system.checks(self.root) if "plugin tools" in c.text["en"]]
+            self.assertEqual([c.ok for c in tools], [not answer])
+        self.assertIn("rg, uv", tools[0].text["en"])
+        self.assertIn("piigate system update", tools[0].text["en"])
 
     def test_install_twice_is_refused(self):
         self.assertEqual(self.install(), 0)
@@ -1112,9 +1125,12 @@ class Installer(unittest.TestCase):
 class GuiDeps(unittest.TestCase):
     """The GUI libraries: probe, package manager table, wiring (never a real package manager)."""
 
-    def run_deps(self, probes, managers=("/usr/bin/apt-get",), result=None):
-        """probes: the successive answers of the probe; result: what the package command returns (or raises)."""
+    def run_deps(self, probes, managers=("/usr/bin/apt-get",), result=None, runtime=None):
+        """probes: the successive answers of the probe; runtime: the successive lists of missing plugin tools (default:
+        none missing); result: what the package command returns (or raises)."""
         answers = iter(probes)
+        missing = iter(runtime if runtime is not None else [[]] * 4)
+        self.said: list[str] = []
         calls: list[tuple] = []
 
         def fake_run(argv, **kw):
@@ -1125,12 +1141,13 @@ class GuiDeps(unittest.TestCase):
 
         with (
             unittest.mock.patch.object(system, "_gui_ok", lambda: next(answers)),
+            unittest.mock.patch.object(system, "_runtime_missing", lambda: next(missing)),
             unittest.mock.patch.object(os.path, "exists", lambda p: p in managers),
             unittest.mock.patch.object(subprocess, "run", fake_run),
-            unittest.mock.patch.object(system, "_say", lambda t: None),
+            unittest.mock.patch.object(system, "_say", self.said.append),
         ):
             try:
-                system._install_gui_deps()
+                system._install_deps()
             finally:
                 self.calls = calls
 
@@ -1140,12 +1157,14 @@ class GuiDeps(unittest.TestCase):
 
     def test_each_manager(self):
         expected = {
-            "/usr/bin/apt-get": (["/usr/bin/apt-get", "install", "-y", "--no-install-recommends", "python3-gi", "gir1.2-gtk-4.0", "gir1.2-adw-1"],
+            "/usr/bin/apt-get": (["/usr/bin/apt-get", "install", "-y", "--no-install-recommends", "python3-gi", "gir1.2-gtk-4.0", "gir1.2-adw-1",
+                                  "ripgrep", "poppler-utils"],
                                  {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}),
-            "/usr/bin/dnf": (["/usr/bin/dnf", "install", "-y", "python3-gobject", "gtk4", "libadwaita"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}),
-            "/usr/bin/pacman": (["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "python-gobject", "gtk4", "libadwaita"],
+            "/usr/bin/dnf": (["/usr/bin/dnf", "install", "-y", "python3-gobject", "gtk4", "libadwaita", "ripgrep", "poppler-utils", "uv"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}),
+            "/usr/bin/pacman": (["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "python-gobject", "gtk4", "libadwaita", "ripgrep", "poppler", "uv"],
                                 {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}),
-            "/usr/bin/zypper": (["/usr/bin/zypper", "--non-interactive", "install", "python3-gobject", "typelib-1_0-Gtk-4_0", "typelib-1_0-Adw-1"],
+            "/usr/bin/zypper": (["/usr/bin/zypper", "--non-interactive", "install", "python3-gobject", "typelib-1_0-Gtk-4_0", "typelib-1_0-Adw-1",
+                                  "ripgrep", "poppler-tools"],
                                 {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}),
         }  # fmt: skip
         for binary, (argv, env) in expected.items():
@@ -1160,6 +1179,44 @@ class GuiDeps(unittest.TestCase):
                 self.assertNotIn("capture_output", kw)
                 self.assertNotIn("stdout", kw)
                 self.assertFalse(kw.get("shell", False))
+
+    def test_missing_plugin_tools_alone_run_the_manager(self):
+        self.run_deps([True, True], managers=("/usr/bin/dnf",), runtime=[["rg"], []])
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("ripgrep", self.calls[0][0])
+
+    def test_uv_not_packaged_is_only_a_note(self):
+        self.run_deps([True, True], runtime=[["rg", "uv"], ["uv"]])
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(any("docs.astral.sh/uv" in t for t in self.said))
+
+    def test_plugin_tool_still_missing_raises(self):
+        with self.assertRaises(system.InstallError) as cm:
+            self.run_deps([True, True], runtime=[["pdftotext"], ["pdftotext"]])
+        self.assertIn("pdftotext still missing", str(cm.exception))
+
+    def test_runtime_probe_paths(self):
+        seen = {}
+
+        def which(tool, path=None):
+            seen[tool] = path
+            return None
+
+        with (
+            unittest.mock.patch.object(shutil, "which", which),
+            unittest.mock.patch.object(os, "geteuid", lambda: 1000),
+            unittest.mock.patch.object(os.path, "expanduser", lambda p: "/home/u"),
+        ):
+            self.assertEqual(system._runtime_missing(), ["rg", "pdftotext", "uv"])
+        self.assertEqual(seen["rg"], "/usr/bin:/usr/local/bin:/bin")
+        self.assertEqual(seen["uv"], "/usr/bin:/usr/local/bin:/bin:/home/u/.local/bin:/home/u/.cargo/bin")
+        with (
+            unittest.mock.patch.object(shutil, "which", which),
+            unittest.mock.patch.object(os, "geteuid", lambda: 0),
+            unittest.mock.patch.object(system, "_current_user", lambda: None),
+        ):
+            system._runtime_missing()
+        self.assertEqual(seen["uv"], "/usr/bin:/usr/local/bin:/bin")
 
     def test_order_apt_first(self):
         self.run_deps([False, True], managers=("/usr/bin/dnf", "/usr/bin/apt-get"))
@@ -1274,6 +1331,14 @@ class InstallerScripts(unittest.TestCase):
         self.assertEqual(self.run_script("user.sh", "--help").returncode, 0)
         self.assertEqual(self.run_script("user.sh", "--nope").returncode, 2)
         self.assertEqual(self.run_script("user.sh", "--check", "extra").returncode, 2)
+
+    def test_user_sh_installs_the_same_packages_as_system_mode(self):
+        import re
+
+        text = (self.SCRIPTS / "user.sh").read_text()
+        found = re.findall(r'^    "(/usr/bin/[a-z-]+)\|[^|"]*\|(?:python3?) ([^"]*)"$', text, re.M)
+        self.assertEqual([b for b, _ in found], [b for b, _, _ in system.GUI_PACKAGES])  # same order
+        self.assertEqual({b: p.split() for b, p in found}, system.RUNTIME_PACKAGES)
 
     def test_user_sh_is_executable_and_checks_system_mode_first(self):
         text = (self.SCRIPTS / "user.sh").read_text()

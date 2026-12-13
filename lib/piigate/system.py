@@ -256,6 +256,7 @@ def checks(root_prefix: Path = Path("/")) -> list[Check]:
         _file_check(root / ICON_FILE, "icon: /" + ICON_FILE, stat.S_ISREG, 0o644),
     ]
     out.append(_gui_check())
+    out.append(_runtime_check())
     if (overlay := _overlay_check()) is not None:
         out.append(overlay)
     return out
@@ -269,6 +270,18 @@ def _gui_check() -> Check:
         f"albo doinstaluj pakiety: {GUI_PACKAGES_HELP}",
         "GUI libraries (GTK 4, libadwaita, python3-gi) are missing — run `piigate system update <installed version> <sha256>` "
         f"as a repair, or install the packages: {GUI_PACKAGES_HELP}"))  # fmt: skip
+
+
+def _runtime_check() -> Check:
+    missing = _runtime_missing()
+    if not missing:
+        return Check(True, _t("narzędzia pluginu (rg, pdftotext, uv)", "plugin tools (rg, pdftotext, uv)"))
+    names = ", ".join(missing)
+    return Check(False, _t(
+        f"brak narzędzi pluginu: {names} — uruchom `piigate system update <zainstalowana wersja> <sha256>` albo doinstaluj "
+        "ripgrep, poppler (pdftotext), uv",
+        f"plugin tools missing: {names} — run `piigate system update <installed version> <sha256>` as a repair, or install "
+        "ripgrep, poppler (pdftotext), uv"))  # fmt: skip
 
 
 # --- installer (root; `install/system.sh` → `lib/system_main.py`) --------------------------------------------------
@@ -302,7 +315,7 @@ OLD_DESKTOP_FILE = "usr/share/applications/piigate-settings.desktop"  # 1.1.1 an
 ICON_FILE = f"usr/share/icons/hicolor/scalable/apps/{APP_ID}.svg"
 BACKUP_NAME = "config.json.przed-438"
 # What the settings window needs (lib/piigate/gui: GTK 4 and libadwaita through PyGObject). The first package manager
-# found, in this order: (binary, argv, extra env). `_install_gui_deps` runs it; nothing here goes through a shell.
+# found, in this order: (binary, argv, extra env). `_install_deps` runs it (with RUNTIME_PACKAGES); nothing here goes through a shell.
 GUI_PROBE = (
     "import gi\n"
     "gi.require_version('Gtk', '4.0')\n"
@@ -342,6 +355,16 @@ ENTRY_POINTS = ("hooks/run.sh", "hooks/link.sh", "bin/piigate")
 REQUIRED = (*ENTRY_POINTS, ".claude-plugin/marketplace.json", "bin/piigate-admin", "lib/admin_main.py", "lib/system_main.py", "config.json",
             "install/system.sh", "install/piigate.policy", "install/project-add", f"install/{APP_ID}.desktop", "logo.svg")  # fmt: skip
 IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", ".claude", ".superpowers")
+# What the plugin itself runs (README "Requirements"), the same packages install/user.sh installs: added to the same
+# package-manager call. uv is not packaged by Debian/Ubuntu and openSUSE: there it stays a note with the link.
+RUNTIME_PACKAGES = {
+    "/usr/bin/apt-get": ["ripgrep", "poppler-utils"],
+    "/usr/bin/dnf": ["ripgrep", "poppler-utils", "uv"],
+    "/usr/bin/pacman": ["ripgrep", "poppler", "uv"],
+    "/usr/bin/zypper": ["ripgrep", "poppler-tools"],
+}
+RUNTIME_TOOLS = ("rg", "pdftotext", "uv")
+UV_HELP = "uv is not packaged here — install it for your user: https://docs.astral.sh/uv/getting-started/installation/"
 
 
 class InstallError(Exception):
@@ -688,19 +711,35 @@ def _gui_ok() -> bool:
     return done.returncode == 0
 
 
-def _install_gui_deps() -> None:
-    """The settings window needs GTK 4, libadwaita and PyGObject. Installs them through the system package manager when
-    they are missing (the output goes to the terminal), so the owner needs no second step. Raises InstallError — before
-    anything of piigate is written — when it cannot."""
+def _runtime_missing() -> list[str]:
+    """The tools of RUNTIME_TOOLS not found: rg and pdftotext in the system directories; uv also in the user's own
+    ~/.local/bin and ~/.cargo/bin (its own installer puts it there, and the MCP server runs as that user)."""
+    system_path = "/usr/bin:/usr/local/bin:/bin"
+    home = None
+    if os.geteuid() != 0:  # `piigate status` as the user
+        home = os.path.expanduser("~")
+    else:
+        with contextlib.suppress(InstallError):
+            home = (user := _current_user()) and user.home
+    uv_path = system_path + (f":{home}/.local/bin:{home}/.cargo/bin" if home else "")
+    return [t for t in RUNTIME_TOOLS if shutil.which(t, path=uv_path if t == "uv" else system_path) is None]
+
+
+def _install_deps() -> None:
+    """Installs what is missing through the system package manager in ONE call (the output goes to the terminal): the
+    settings window's GTK 4, libadwaita and PyGObject and the plugin's ripgrep, poppler and uv — the same packages
+    install/user.sh installs. Raises InstallError — before anything of piigate is written — when it cannot; uv where it
+    is not packaged is only a note."""
     import subprocess
 
-    if _gui_ok():
+    if _gui_ok() and not _runtime_missing():
         return
-    manual = f"install the packages by hand ({GUI_PACKAGES_HELP}) and run the installer again"
+    manual = (f"install the packages by hand ({GUI_PACKAGES_HELP}; and ripgrep, poppler, uv) and run the installer again")
     for binary, argv, extra in GUI_PACKAGES:
         if not os.path.exists(binary):
             continue
-        _say(f"installing the libraries of the settings window: {' '.join(argv)}")
+        argv = [*argv, *RUNTIME_PACKAGES[binary]]
+        _say(f"installing the system packages: {' '.join(argv)}")
         env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", **extra}
         try:
             done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=900, check=False)
@@ -710,6 +749,11 @@ def _install_gui_deps() -> None:
             raise InstallError(f"{os.path.basename(binary)} exited with {done.returncode}, nothing installed — {manual}")
         if not _gui_ok():
             raise InstallError(f"GTK 4 and libadwaita are still not importable after {os.path.basename(binary)}, nothing installed — {manual}")
+        still = _runtime_missing()
+        if [t for t in still if t != "uv"]:
+            raise InstallError(f"{', '.join(still)} still missing after {os.path.basename(binary)}, nothing installed — {manual}")
+        if still:
+            _say(UV_HELP)
         return
     raise InstallError(f"no known package manager (apt-get, dnf, pacman, zypper), nothing installed — {manual}")
 
@@ -1108,7 +1152,7 @@ def install(version: str, sha256: str, rootwhy_version: str = "", root_prefix: P
         snapshots, snapshot_notes = _legacy_snapshots(user) if user is not None else ([], [])
         report += snapshot_notes
         if _real_root(root):  # after every check, before piigate's first change: a refused install adds no packages
-            _install_gui_deps()
+            _install_deps()
         # changes: code, rootwhy, polkit, current, snapshots, config.json (system mode on) and AT ONCE the managed entry
         with _system_dir(root):
             dest = _install_tree(tree, root, version)
@@ -1185,7 +1229,7 @@ def update(version: str, sha256: str, root_prefix: Path = Path("/"), *, source: 
             raise InstallError("system mode is not installed — run install/system.sh install from a fresh clone of the release tag")
         old = _current_version(root)
         if _real_root(root):
-            _install_gui_deps()  # also the repair path: `status` points here
+            _install_deps()  # also the repair path: `status` points here
         with _system_dir(root):
             if old == version:
                 dest = root / "opt/piigate" / version

@@ -105,7 +105,8 @@ piigate has two installers, one per mode — pick one:
 
 | | user install — `install/user.sh` | system install — `install/system.sh` |
 | --- | --- | --- |
-| root | no | yes (it asks for the password itself) |
+| system packages (python3, ripgrep, poppler, uv) | installed when missing — asks for the password itself | the same, plus the settings window's GTK 4 and libadwaita |
+| root for piigate itself | no | yes (the same password) |
 | code, settings | your account (`~/.claude/plugins`, `~/.config/piigate`) | root (`/opt/piigate`, `/etc/piigate`), changed only after a password |
 | for | trying piigate; a computer without an agent you need to keep away from its settings | a computer where the agent runs under your own account and handles real personal data |
 
@@ -117,8 +118,9 @@ install/user.sh --check     # what is there and what is missing (exit 1 when som
 install/user.sh             # adds the marketplace and installs the plugin (user scope); run again to update
 ```
 
-It checks the requirements below and names the package command for your distribution (system packages need root, so it
-does not install them), then runs `claude plugin marketplace add DragonKing026/piigate` and `claude plugin install
+It checks the requirements below and installs the missing system packages with your package manager (`apt-get`, `dnf`,
+`pacman` or `zypper` — the same packages as the system install; root through the polkit password dialog, else `sudo`
+in the terminal; uv where the distribution does not package it gets the link to its installer), then runs `claude plugin marketplace add DragonKing026/piigate` and `claude plugin install
 piigate@piigate --scope user`, or the updates when they are there. With system mode installed it changes nothing and
 says so.
 
@@ -221,10 +223,13 @@ window needs, so there is no second step: when `/usr/local/bin/rootwhy` is missi
 password dialog of the window and of `piigate system` uses it), and when GTK 4, libadwaita or PyGObject are missing it
 installs them with `apt-get`, `dnf`, `pacman` or `zypper` (Debian/Ubuntu: `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`;
 Fedora: `python3-gobject gtk4 libadwaita`; Arch: `python-gobject gtk4 libadwaita`; openSUSE:
-`python3-gobject typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1`) before anything of piigate is written. If that fails nothing is
+`python3-gobject typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1`) before anything of piigate is written — in the same call
+it adds what the plugin runs, the same packages as the user install: `ripgrep` and poppler (`poppler-utils`,
+Arch `poppler`, openSUSE `poppler-tools`), and `uv` on Fedora and Arch (elsewhere uv found in `~/.local/bin` or
+`~/.cargo/bin` counts; without it the installer names its link and goes on). If that fails nothing is
 installed and the message names the packages. `<rootwhy-version>` (optional) only overrides the default rootwhy
 release (3.0.1). `piigate system update` makes the same check, so `piigate status` points there when the libraries
-are missing. `--documents` (install only, optional) sets `{documents}`
+or the plugin tools are missing. `--documents` (install only, optional) sets `{documents}`
 (for example `~/Dokumenty` on a Polish desktop); without it `~/Documents` is used if it exists.
 
 **Migration.** The installer copies the values of your `~/.config/piigate/config.json` that do not loosen protection into

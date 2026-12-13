@@ -4,7 +4,9 @@
 #   install/user.sh --check    only report what is there and what is missing; exit 1 when something is missing
 # With system mode installed (/etc/piigate/config.json) it changes nothing: that mode forces the root-owned copy, and a
 # user install next to it would only add a copy the agent can edit. System mode has its own installer: install/system.sh.
-# System packages (python3, ripgrep, poppler, uv) need root, so this script only checks them and names the command.
+# Missing system packages (python3, ripgrep, poppler, uv where the distribution packages it) it installs like
+# install/system.sh: through the package manager as root, asking for the password itself (polkit dialog, else sudo).
+# The only difference between the two installers is where piigate goes: here into your own Claude Code.
 set -euo pipefail
 
 usage() { sed -n 2,7p "$0" | sed 's/^# \{0,1\}//'; }
@@ -29,36 +31,74 @@ if [[ -e /etc/piigate/config.json ]]; then
     exit 0
 fi
 
-# the command that installs the missing system packages on this distribution
-packages_hint() {
-    local id=""
-    # shellcheck source=/dev/null
-    [[ -r /etc/os-release ]] && id=$(. /etc/os-release && echo " ${ID:-} ${ID_LIKE:-} ")
-    case $id in
-        *" fedora "*) echo "sudo dnf install python3 ripgrep poppler-utils uv" ;;
-        *" debian "* | *" ubuntu "*) echo "sudo apt install python3 ripgrep poppler-utils (uv: https://docs.astral.sh/uv/)" ;;
-        *" arch "*) echo "sudo pacman -S --needed python ripgrep poppler uv" ;;
-        *" suse "* | *" opensuse "*) echo "sudo zypper install python3 ripgrep poppler-tools (uv: https://docs.astral.sh/uv/)" ;;
-        *) echo "install python3 (3.11–3.14), ripgrep, poppler (pdftotext) and uv with your package manager" ;;
-    esac
+# The system packages per package manager, first found wins (the order and the lists of RUNTIME_PACKAGES in
+# lib/piigate/system.py, plus python3; a test keeps them equal): binary|options|packages
+MANAGERS=(
+    "/usr/bin/apt-get|install -y --no-install-recommends|python3 ripgrep poppler-utils"
+    "/usr/bin/dnf|install -y|python3 ripgrep poppler-utils uv"
+    "/usr/bin/pacman|-S --needed --noconfirm|python ripgrep poppler uv"
+    "/usr/bin/zypper|--non-interactive install|python3 ripgrep poppler-tools"
+)
+UV_HELP="uv is not packaged here — install it for your user: https://docs.astral.sh/uv/getting-started/installation/"
+
+check_tools() {
+    gaps=0 lacking=()
+    for c in claude python3 uv rg pdftotext; do
+        if command -v "$c" >/dev/null 2>&1; then ok "$c"; else missing "$c"; lacking+=("$c"); fi
+    done
+    if command -v python3 >/dev/null 2>&1; then
+        pyver=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+        if ! python3 -c 'import sys; sys.exit(sys.version_info[:2] < (3, 11))'; then
+            missing "python3 3.11 or newer (found $pyver)"
+        elif ! python3 -c 'import sys; sys.exit(sys.version_info[:2] > (3, 14))'; then
+            printf '  note     python3 %s is newer than the tested 3.11–3.14\n' "$pyver"
+        fi
+    fi
+}
+
+# runs the package manager as root: directly, else through the polkit dialog (with a display), else sudo
+as_root() {
+    if [[ ${EUID} -eq 0 ]]; then "$@"; return; fi
+    if [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} && -x /usr/bin/pkexec ]]; then
+        local rc=0
+        /usr/bin/pkexec "$@" || rc=$?
+        [[ $rc -ne 126 ]] || { echo "piigate user: cancelled in the password dialog" >&2; return 126; }
+        [[ $rc -eq 127 ]] || return "$rc"
+        echo "piigate user: the password dialog is not available — asking through sudo in the terminal" >&2
+    fi
+    /usr/bin/sudo -- "$@"
+}
+
+install_packages() {
+    local entry binary options packages
+    for entry in "${MANAGERS[@]}"; do
+        IFS='|' read -r binary options packages <<<"$entry"
+        [[ -x $binary ]] || continue
+        # shellcheck disable=SC2086  # options and packages are fixed word lists above
+        set -- /usr/bin/env PATH=/usr/bin:/bin LC_ALL=C DEBIAN_FRONTEND=noninteractive "$binary" $options $packages
+        echo "  installing the system packages (password needed): ${binary##*/} $options $packages"
+        as_root "$@" || { echo "  ${binary##*/} failed — install the packages by hand: $packages" >&2; return 1; }
+        return 0
+    done
+    echo "  no known package manager (apt-get, dnf, pacman, zypper) — install python3 (3.11–3.14), ripgrep," \
+        "poppler (pdftotext) and uv yourself" >&2
+    return 1
 }
 
 if [[ $check -eq 1 ]]; then echo "piigate — user install (check only)"; else echo "piigate — user install"; fi
-for c in claude python3 uv rg pdftotext; do
-    if command -v "$c" >/dev/null 2>&1; then ok "$c"; else missing "$c"; fi
-done
-if command -v python3 >/dev/null 2>&1; then
-    pyver=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
-    if ! python3 -c 'import sys; sys.exit(sys.version_info[:2] < (3, 11))'; then
-        missing "python3 3.11 or newer (found $pyver)"
-    elif ! python3 -c 'import sys; sys.exit(sys.version_info[:2] > (3, 14))'; then
-        printf '  note     python3 %s is newer than the tested 3.11–3.14\n' "$pyver"
+check_tools
+if [[ $gaps -gt 0 && $check -eq 0 ]]; then
+    needs_packages=0
+    for c in "${lacking[@]}"; do [[ $c == claude ]] || needs_packages=1; done
+    if [[ $needs_packages -eq 1 ]] && install_packages; then
+        echo "after installing:"
+        check_tools
     fi
 fi
 if [[ $gaps -gt 0 ]]; then
-    echo "  system packages: $(packages_hint)"
+    for c in "${lacking[@]}"; do [[ $c != uv ]] || echo "  $UV_HELP"; done
     command -v claude >/dev/null 2>&1 || echo "  Claude Code: https://claude.com/claude-code"
-    [[ $check -eq 1 ]] && exit 1
+    [[ $check -eq 1 ]] && { echo "  install/user.sh without --check installs the missing system packages"; exit 1; }
     command -v claude >/dev/null 2>&1 || exit 1  # without claude nothing below can run
 fi
 
