@@ -2239,6 +2239,17 @@ class Gate:
         """The plain words that follow the closing `)` of a substitution belong to the command that holds it (`cat <(echo a) fl`, `cat
         $(echo a) fl`): the stage splitter cuts at every parenthesis, so they would stand alone as a command of their own and never be
         judged as operands. They move in front of the substitution (`cat fl <(echo a)`), which is the same command with the same words."""
+        # Only for a line whose parentheses are all plain, balanced substitutions: a `)` of a `case` pattern, an arithmetic `((`, a subshell, a
+        # glob qualifier would end a substitution too early, and the words of its body would leave it. There nothing moves (as before).
+        opened = sum(1 for k, t in enumerate(tokens) if t in ("<(", ">(") or (str(t).endswith("$") and k + 1 < len(tokens) and tokens[k + 1] == "("))
+        bare = sum(1 for k, t in enumerate(tokens) if t == "(" and not (k and str(tokens[k - 1]).endswith("$")))
+        closed = sum(len(t) for t in tokens if t and not isinstance(t, QuotedToken) and set(t) == {")"})
+        if (
+            not opened or bare or closed != opened
+            or any(not isinstance(t, QuotedToken) and (t in ("case", "esac", "((", "))") or re.search(r";;|\(\(|\)\)", t)) for t in tokens)
+            or any(not isinstance(t, QuotedToken) and t not in ("<(", ">(", "(", "") and set(t) & set("()") and set(t) != {")"} for t in tokens)
+        ):
+            return tokens
         out: list[str] = []
         first: list[int | None] = [None]  # per nesting depth: where the first substitution of the current command starts
         i, n = 0, len(tokens)

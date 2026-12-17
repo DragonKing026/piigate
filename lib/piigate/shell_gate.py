@@ -343,6 +343,8 @@ class AstGate(gate.Gate):
     def _call_tokens(self, c: shell.Call) -> list[str]:
         use = self._index.get(id(c), 0)
         toks: list[str] = []
+        late: list[str] = []  # the words with a substitution come LAST: the stage splitter cuts at its `)`, and the plain words that
+        # stood after it (`cat <(echo a) fl`) would be a command of their own instead of operands of this one. Nothing is dropped.
         for a in c.assigns:
             value = a.value.text if a.value else ("(" + " ".join(x.text for x in a.array) + ")" if a.array else "")
             toks.append(a.name + ("+=" if a.append else "=") + value)
@@ -350,17 +352,18 @@ class AstGate(gate.Gate):
             if "zsh" in w.kinds and w.text.startswith("(") and w.text.endswith(")") and w.quoting == "none":
                 toks += w.text[1:-1].split()  # zsh `foreach f (a b c)`: a parenthesised word list — each one is a word
             else:
-                toks += self._word_tokens(w, c, use, c.origin)
+                (late if {"cmd", "proc"} & w.kinds else toks).extend(self._word_tokens(w, c, use, c.origin))
         for r in c.redirects:
+            unit = toks if r.target is None or not ({"cmd", "proc"} & r.target.kinds) else late
             if r.fd:
-                toks.append(r.fd)
+                unit.append(r.fd)
             if r.heredoc is not None:
-                toks += ["<<", r.heredoc.delimiter]
+                unit += ["<<", r.heredoc.delimiter]
             else:
-                toks.append(r.op)
+                unit.append(r.op)
                 if r.target is not None:
-                    toks += self._word_tokens(r.target, c, use, c.origin)
-        return gate.Gate._operands_into_the_command(toks)  # (`cat <(echo a) fl`: `fl` is an operand of `cat`, not a command of its own)
+                    unit += self._word_tokens(r.target, c, use, c.origin)
+        return toks + late
 
     @staticmethod
     def _descend(c: shell.Call):
@@ -1052,15 +1055,15 @@ class AstGate(gate.Gate):
     _FILTER_SHORT = {"grep": "vEFGiwxIa", "sort": "rnufVbdhMs", "uniq": "cdui"}
     TREE_NAMES_LIMIT = 20000
 
-    def _plain_substitution(self, w: shell.Word, c: shell.Call, p: _Parsed, via_xargs: bool, lister: bool = True) -> bool:
+    def _plain_substitution(self, w: shell.Word, c: shell.Call, p: _Parsed, via_xargs: bool, operand: bool = True) -> bool:
         """A substitution that is no path nobody can see (so `_substituted_operand` lets it pass; the commands inside are judged like
         every other stage of the line): a process substitution `<(…)` (the output of an inner pipeline, not a file name), or — only
         as an operand — `$(…)` / `P$(…)` of a path lister (`_path_lister`)."""
-        if via_xargs:
-            return False
+        if via_xargs or not operand or re.search(r"\bIFS\b", p.raw):
+            return False  # (a line that mentions IFS splits the names at other characters: nothing here is judged by its words)
         if w.kinds == {"proc"} and w.text.startswith("<(") and w.text.endswith(")") and w.text.count("<(") == 1 and ">(" not in w.text:
             return True
-        return lister and self._path_lister(w, c, p)
+        return self._path_lister(w, c, p)
 
     def _word_values(self, w: shell.Word, c: shell.Call) -> list[str] | None:
         """Every text the word may have where it is, when the gate KNOWS them all (literal, a variable of a known value); else None."""
@@ -1074,11 +1077,27 @@ class AstGate(gate.Gate):
                 out.append(v)
         return out
 
+    # how many files with a data extension a lister may print before the gate gives up judging their content (each one is read and
+    # judged like a plain operand, `path_kind(content=True)`); a longer list is refused as before the exception
+    CONTENT_FILES_LIMIT = 200
+
+    def _content_ok(self, path: str) -> bool:
+        """The file a lister may print passes the verdict on its content, like an operand named on the line."""
+        if os.path.isfile(path) and self.has_extension(os.path.realpath(path)):
+            self._content_left -= 1
+            if self._content_left < 0:
+                return False
+        return self.path_kind(path, ancestor=True, content=True) is None
+
     def _safe_tree(self, base: str, tree: bool, entries: bool) -> bool:
-        """`base` (a real path) is no sensitive directory, nothing under one, holds none; `entries`: and no entry of it (one level) leads
-        to such a path (a link in it); `tree`: the whole tree below it is walked (no links followed, `TREE_NAMES_LIMIT` names at most):
-        no directory of it is sensitive and no name in it needs quoting."""
-        if self.path_kind(base, ancestor=True, content=False) is not None:
+        """`base` (a real path) is no sensitive directory, nothing under one, holds none, and (a file) its content is no personal data;
+        `entries`: and no entry of it (one level) leads to such a path (a link in it) or has such a content; `tree`: the whole tree
+        below it is walked (no links followed, `TREE_NAMES_LIMIT` names at most): no directory of it is sensitive, no file of it
+        has personal data, and no name in it needs quoting or starts with `-` (a reader would take it for an option)."""
+        if os.path.isdir(base):
+            if self.path_kind(base, ancestor=True, content=False) is not None:
+                return False
+        elif not self._content_ok(base):
             return False
         if os.path.isdir(base) and (entries or tree):
             seen = 0
@@ -1089,7 +1108,10 @@ class AstGate(gate.Gate):
                     with os.scandir(here) as it:
                         for e in it:
                             seen += 1
-                            if seen > (self.TREE_NAMES_LIMIT if tree else 5000) or not self._PLAIN_NAME.fullmatch(e.name):
+                            if (
+                                seen > (self.TREE_NAMES_LIMIT if tree else 5000) or not self._PLAIN_NAME.fullmatch(e.name)
+                                or e.name.startswith("-")
+                            ):
                                 return False
                             if e.is_dir(follow_symlinks=False):
                                 if tree:
@@ -1098,36 +1120,37 @@ class AstGate(gate.Gate):
                                     stack.append(e.path)
                                 elif self.path_kind(e.path, ancestor=True, content=False) is not None:
                                     return False
-                            elif entries and here == base and self.path_kind(e.path, ancestor=True, content=False) is not None:
-                                return False  # `ls D` prints it, and the reader follows a link
+                            elif (entries and here == base) or (tree and not e.is_symlink()):
+                                if not self._content_ok(e.path):  # `ls D` prints it (a link: the reader follows it)
+                                    return False
                     if not tree:
                         break
             except OSError:
                 return False
         return True
 
-    def _lister_operands(self, w: shell.Word, c: shell.Call) -> list[str] | None:
-        """The real paths of one operand of a lister, in each directory it runs in (globs expanded, at most 200 matches)."""
+    def _lister_operands(self, w: shell.Word, c: shell.Call, cwd: str) -> list[str] | None:
+        """The paths one operand of a lister names in directory `cwd` (globs expanded, at most 200 matches), None when the gate does
+        not know them (an unknown variable, a name that needs quoting or starts with `-`)."""
         values = self._word_values(w, c)
-        if values is None or not c.cwd_known or not c.cwds or any(k not in ("glob", "param") and not k.startswith("$") for k in w.kinds):
+        if values is None or any(k not in ("glob", "param") and not k.startswith("$") for k in w.kinds):
             return None
         found: list[str] = []
-        for cwd in sorted(c.cwds):
-            for v in values:
-                if not v or v.startswith("-") or any(not self._PLAIN_NAME.fullmatch(x) for x in v.split("/") if x) and "glob" not in w.kinds:
-                    return None
-                path = v if v.startswith("/") else os.path.join(cwd, v)
-                if "glob" in w.kinds:
-                    import glob as _glob
+        for v in values:
+            if not v or v.startswith("-") or (any(not self._PLAIN_NAME.fullmatch(x) for x in v.split("/") if x) and "glob" not in w.kinds):
+                return None
+            path = v if v.startswith("/") else os.path.join(cwd, v)
+            if "glob" in w.kinds:
+                import glob as _glob
 
-                    hits = sorted(_glob.glob(path))[:201]
-                    if len(hits) > 200:
-                        return None
-                    found += hits  # (no match: the shell keeps the word, `ls` fails, nothing is printed)
-                else:
-                    found.append(path)
+                hits = sorted(_glob.glob(path))[:201]
+                if len(hits) > 200:
+                    return None
+                found += hits  # (no match: the shell keeps the word, `ls` fails, nothing is printed)
+            else:
+                found.append(path)
         for x in found:
-            if any(not self._PLAIN_NAME.fullmatch(part) for part in x.split("/") if part):
+            if any(not self._PLAIN_NAME.fullmatch(part) for part in x.split("/") if part) or os.path.basename(x).startswith("-"):
                 return None
         return found
 
@@ -1188,27 +1211,35 @@ class AstGate(gate.Gate):
             return False  # reads stdin
         if prefix and (name != "ls" or any("glob" in a.kinds for a in words)):
             return False
-        operands: list[str] = []
-        for a in words:
-            got = self._lister_operands(a, c)
-            if got is None:
-                return False
-            operands += got
-        if not words:
-            if not c.cwd_known or not c.cwds:
-                return False
-            operands = sorted(c.cwds)
-        for path in operands:
-            real = os.path.realpath(path)
-            if name == "ls":
-                if not self._safe_tree(real, False, True) or (prefix and not os.path.isdir(real)):
+        if not c.cwd_known or not c.cwds:
+            return False
+        ls_d = name == "ls" and any(x.static and re.fullmatch(r"-[^-]*d[^-]*", x.text) for x in args)  # `ls -d D` prints D, not its entries
+        for cwd in sorted(c.cwds):
+            operands: list[str] = []
+            for a in words:
+                got = self._lister_operands(a, c, cwd)
+                if got is None:
                     return False
-            elif name == "grep" and not recursive:
-                if os.path.isdir(real) or not self._safe_tree(real, False, False):
-                    return False
-            else:  # `grep -r`, `rg`: the tree below, links are not followed (`-R` / `-L` are not accepted above)
-                if not self._safe_tree(real, True, False):
-                    return False
+                operands += got
+            if not words:
+                operands = [cwd]  # no operand: the working directory, which the command that reads the names runs in too
+            here = os.path.realpath(prefix if prefix.startswith("/") else os.path.join(cwd, prefix)) if prefix else None
+            for path in operands:
+                real = os.path.realpath(path)
+                if name == "ls":
+                    if os.path.isdir(real) and not ls_d:
+                        # `ls D` prints the BARE names of D: the reader looks them up where it runs. That is D itself only when D
+                        # is the working directory, or when the prefix names D (`D/$(ls D)`)
+                        if real != (here if prefix else os.path.realpath(cwd)) or not self._safe_tree(real, False, True):
+                            return False
+                    elif prefix or not os.path.lexists(real) or not self._safe_tree(real, False, False):  # a file or a glob match: printed as written
+                        return False
+                elif name == "grep" and not recursive:
+                    if os.path.isdir(real) or not self._safe_tree(real, False, False):
+                        return False
+                else:  # `grep -r`, `rg`: the tree below, links are not followed (`-R` / `-L` are not accepted above)
+                    if not self._safe_tree(real, True, False):
+                        return False
         return True
 
     def _filter_stage(self, name: str, args: list[shell.Word]) -> bool:
@@ -1254,6 +1285,13 @@ class AstGate(gate.Gate):
         no sensitive directory, nothing under one, none that contains one, and (for `ls`) has no link in it that leads to one."""
         if w.kinds != {"cmd"} or "(" == w.text[:1]:
             return False
+        self._content_left = self.CONTENT_FILES_LIMIT
+        creators = CREATE_COMMANDS | {"ln", "mv", "cp", "tee", "install", "dd", "truncate", "rsync", "unzip", "tar", "git", "curl", "wget"}
+        if any(x.name in creators for x in p.calls) or any(
+            r.op in (">", ">>", ">|", "&>", "&>>", "<>") and not (r.target is not None and r.target.static and r.target.text.startswith("/dev/"))
+            for x in p.calls for r in x.redirects
+        ) or any(x.name == "sed" and any(re.fullmatch(r"-[A-Za-z]*i[A-Za-z]*|--in-place.*", a.text) for a in x.argv[1:]) for x in p.calls):
+            return False  # a line that creates or moves paths may make the listed directory something else than what is on disk now
         text = w.text
         if text.count("$(") == 1 and "`" not in text and "$((" not in text and text.endswith(")"):
             prefix = text[: text.index("$(")]
@@ -1557,22 +1595,26 @@ class AstGate(gate.Gate):
         else:
             return None
         stdin = [r for r in c.redirects if r.op == "<" and not r.inherited]
-        stderr: list[shell.Redirect] = []
         for r in c.redirects:
             if r in stdin:
                 continue
+            # stderr only into the pipe (`2>&1`) or nowhere: a file would be raw text that comes back unfiltered and may be run later
             if r.inherited or r.fd != "2" or r.target is None or not r.target.static:
                 return None
-            if r.op == ">&" and r.target.text == "1":
-                continue
-            if r.op == ">" and r.target.text and not r.target.text.startswith("-"):
-                stderr.append(r)
-                continue
-            return None
+            if not (r.op == ">&" and r.target.text == "1") and not (r.op == ">" and r.target.text == "/dev/null"):
+                return None
         if len(stdin) != 1 or stdin[0].target is None or stdin[0].target.static or not stdin[0].target.text:
             return None
         if any(k != "param" and not k.startswith("$") for k in stdin[0].target.kinds):  # `< $f`, not `< $(…)`, a glob, `~`, a brace
             return None
+        values = self._word_values(stdin[0].target, c)  # the variable must have a value the gate KNOWS, and that file is judged as an operand
+        if not values or not c.cwd_known or not c.cwds:
+            return None
+        self._content_left = 5
+        for cwd in sorted(c.cwds):
+            for v in values:
+                if not v or not self._content_ok(v if v.startswith("/") else os.path.join(cwd, v)):
+                    return None
         (pid, stage), = c.pipes
         same = [x for x in p.calls if (pid, stage) in x.pipes]
         nxt = [x for x in p.calls if (pid, stage + 1) in x.pipes]
@@ -1581,11 +1623,39 @@ class AstGate(gate.Gate):
         consumer = shell._effective(nxt[0].argv)
         if (
             not consumer or not consumer[0].static or os.path.basename(consumer[0].text) != "piigate" or nxt[0].origin != "top"
-            or len(consumer) < 2 or not consumer[1].static or consumer[1].text not in ("text", "table")
+            or len(consumer) != 2 or not consumer[1].static or consumer[1].text not in ("text", "table")
+            or nxt[0].redirects or nxt[0].assigns or len(nxt[0].pipes) != 1 or len(consumer) != len(nxt[0].argv)
             or self._stdin_refusal(nxt[0], p, shell.may_define_code(p.calls)) is not None
         ):
             return None
-        return stderr
+        for later in sorted({s2 for x in p.calls for q, s2 in x.pipes if q == pid and s2 > stage + 1}):
+            group = [x for x in p.calls if (pid, later) in x.pipes]
+            if len(group) != 1 or not self._after_piigate(group[0], p):
+                return None
+        return []
+
+    def _after_piigate(self, f: shell.Call, p: _Parsed) -> bool:
+        """A stage after `piigate text|table` of a remote receiver: a filter of the (already filtered) text, with no file operand, no
+        redirection and no option that writes or runs anything."""
+        words = shell._effective(f.argv)
+        if (
+            len(words) != len(f.argv) or not words or not words[0].static or words[0].text != os.path.basename(words[0].text)
+            or f.redirects or f.assigns or f.substitutions or len(f.pipes) != 1 or f.origin != "top" or words[0].text in p.functions
+            or not all(w.static for w in words)
+        ):
+            return False
+        name, t = words[0].text, [w.text for w in words[1:]]
+        if name in ("head", "tail", "sort", "uniq", "grep"):
+            return self._filter_stage(name, words[1:])
+        if name == "wc":
+            return all(re.fullmatch(r"-[lwcmL]+", x) for x in t)
+        if name == "cut":
+            return bool(t) and all(
+                re.fullmatch(r"-[dfcb]", t[k]) and k + 1 < len(t) and re.fullmatch(r"[\w,.:;/|-]+", t[k + 1]) for k in range(0, len(t), 2)
+            ) and len(t) % 2 == 0
+        if name == "sed":
+            return len(t) == 2 and t[0] == "-n" and re.fullmatch(r"(\d+|\$)(,(\d+|\$))?p", t[1]) is not None
+        return False
 
     def _reads_stdin_as_data(self, c: shell.Call, p: _Parsed, rebound: bool) -> bool:
         """Is `c` a program known to treat what it reads as data and never as code — a program of STDIN_DATA with options that
