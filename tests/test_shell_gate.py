@@ -3206,6 +3206,19 @@ class TestOperandsAfterASubstitution(Base):
                 self.assertIsNotNone(self.old().bash(command), command)
                 for dialect in ("bash", "zsh"):
                     self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+        for command in (  # a line the text gate cannot split: words after a substitution are refused, not left unjudged
+            "cat <(echo a) fl ; (true)", "cat <(echo a) fl ; echo $((1))", "cat $(echo a) fl ; case a in a) ;; esac",
+            "cat <(echo a) fl ; { true; }", "cat <(echo a) fl ; [[ a = a ]]", "cat <(echo a) fl ; ((i++))", "(true) ; cat <(echo a) fl",
+            "cat $(echo a) fl ; (true)", "cat <(echo a) fl && (true)", "cat <(echo a) x.csv ; (true)", "echo $(date) ; case a in a) echo b;; esac",
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+        for command in ("(cd logs && ls)", "echo $((1+2))", "case $x in a) echo a;; esac", "cat <(echo a) x.csv", "echo $(date) ; echo ok"):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+        for command in ("cat <(echo a) fl ; (true)", "cat <(echo a) fl ; echo $((1))", "cat $(echo a) fl ; case a in a) ;; esac"):
+            for dialect in ("bash", "zsh"):
+                self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
         for command in ("cat <(echo a) x.csv", "echo $(echo a) fl", "diff <(echo a) <(echo b)"):
             with self.subTest(command):
                 self.assertIsNone(self.old().bash(command), command)

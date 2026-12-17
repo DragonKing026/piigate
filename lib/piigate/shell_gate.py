@@ -2029,6 +2029,9 @@ class AstGate(gate.Gate):
                 return True
         return False
 
+    def _words_after_substitution(self, tokens: list[str]) -> bool:
+        return False  # the tree gives the operands of every call: `_call_tokens` keeps them with their command
+
     def _tokens(self, command: str) -> list[str] | None:
         if "tree-tokens" in shell.ABLATE:
             return gate.Gate._tokens(command)

@@ -2226,6 +2226,16 @@ class Gate:
                 out.append(QuotedToken(t, q) if q else ("\n" if t == "\x00" else t))
         return Gate._operands_into_the_command(out)
 
+    def _words_after_substitution(self, tokens: list[str]) -> bool:
+        """After `_operands_into_the_command`: a plain word still stands after a `)` in a line that has a substitution — the line was
+        too mixed to move it (it would be read as a command of its own, never judged as an operand): fail closed."""
+        if not any(t in ("<(", ">(") or (str(t).endswith("$") and k + 1 < len(tokens) and tokens[k + 1] == "(") for k, t in enumerate(tokens)):
+            return False
+        return any(
+            t and not isinstance(t, QuotedToken) and ")" in t and set(t) <= set(")") and k + 1 < len(tokens) and Gate._plain_word(tokens, k + 1)
+            for k, t in enumerate(tokens)
+        )
+
     @staticmethod
     def _plain_word(tokens: list[str], i: int) -> bool:
         """A word that is an operand: not an operator or a redirection, not the start of another substitution."""
@@ -3420,6 +3430,12 @@ class Gate:
         self._raw = command
         command = self._strip_file_heredocs(command)
         tokens = self._tokens(command)
+        if tokens is not None and (self.sensitive or self.project_sensitive or self.sensitive_name) and self._words_after_substitution(tokens):
+            return Reason(
+                "piigate: command denied — words after a substitution in a line the text gate cannot split (a subshell, `case`, `((` … beside it); "
+                f"split the command or quote it. {HINT}",
+                "cannot-parse",
+            )
         if reason := self._human_only(command, tokens):
             return reason
         if tokens is not None:  # `watch -n1 'cmd'`, `su -c 'cmd'`…: the operand is shell code, judged like a line of its own
