@@ -1107,7 +1107,7 @@ class AstGate(gate.Gate):
                             seen += 1
                             if (
                                 seen > (self.TREE_NAMES_LIMIT if tree else 5000) or not self._PLAIN_NAME.fullmatch(e.name)
-                                or e.name.startswith("-")
+                                or e.name.startswith("-") or ".." in e.name  # a cut of `..x` is `..`: the parent directory
                             ):
                                 return False
                             if e.is_dir(follow_symlinks=False):
@@ -1250,7 +1250,7 @@ class AstGate(gate.Gate):
             while k < len(t):
                 if re.fullmatch(r"-\d+|-n\d+|-n[+-]?\d+", t[k]) or t[k] == "-q":
                     k += 1
-                elif t[k] in ("-n", "-c") and k + 1 < len(t) and re.fullmatch(r"[+-]?\d+", t[k + 1]):
+                elif t[k] == "-n" and k + 1 < len(t) and re.fullmatch(r"[+-]?\d+", t[k + 1]):
                     k += 2
                 else:
                     return False

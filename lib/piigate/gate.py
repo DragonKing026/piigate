@@ -320,6 +320,34 @@ def _recursive_flag(cmd: str, stage: list[str]) -> bool:
     return any(flags.match(t) for t in stage[1:])
 
 
+def _follows_links(cmd: str, stage: list[str]) -> bool:
+    """The stage has an option that makes its command follow symbolic links while it walks a directory tree: `grep -R`,
+    `rg -L`, `ag -f`, `fd -L`, `find -L|-follow`, `cp -rL`, `du -L`, `tar -h`, `rsync -L|-k`, `ls -RL`, `tree -l`; `zip` does unless `-y`."""
+    flags = [str(t) for t in stage[1:]]
+    short = [t for t in flags if t.startswith("-") and not t.startswith("--")]
+    long_ = {t.split("=", 1)[0] for t in flags if t.startswith("--")}
+    if cmd in ("grep", "egrep", "fgrep", "zgrep", "rgrep"):
+        return any("R" in t[1:] for t in short) or bool(long_ & {"--dereference-recursive"})
+    if cmd in ("rg", "fd", "fdfind", "rga"):
+        return any("L" in t[1:] for t in short) or "--follow" in long_
+    if cmd == "ag":
+        return any("f" in t[1:] for t in short) or "--follow" in long_
+    if cmd == "find":
+        return "-L" in flags or "-follow" in flags
+    if cmd in ("cp", "du", "ls", "chown", "chmod", "chgrp"):
+        return any("L" in t[1:] for t in short) or bool(long_ & {"--dereference"})
+    if cmd == "tar":
+        bundle = [stage[1]] if len(stage) > 1 and not str(stage[1]).startswith("-") else []
+        return any("h" in t for t in [*bundle, *short]) or bool(long_ & {"--dereference"})
+    if cmd == "rsync":
+        return any(set("Lk") & set(t[1:]) for t in short) or bool(long_ & {"--copy-links", "--copy-dirlinks", "--copy-unsafe-links"})
+    if cmd == "tree":
+        return any("l" in t[1:] for t in short)
+    if cmd == "zip":
+        return not (any("y" in t[1:] for t in short) or "--symlinks" in long_)
+    return False
+
+
 def _listing_paths(cmd: str, arguments: list[str]) -> list[str]:
     """Path operands of ls/find/tree/du (none — they list cwd): find — the words before the expression, the others —
     the words that are not options."""
@@ -624,6 +652,9 @@ class QuotedToken(str):
         return self.quote == "'"
 
 
+REDIRECT_OPERATOR = re.compile(r"[0-9]*(?:>>?|<<?<?|&>>?|>&|<&|>\||<>)")
+
+
 class Gate:
     def __init__(self, cfg: dict, cwd: str):
         self.cfg = cfg
@@ -657,7 +688,7 @@ class Gate:
         self.only_phi_projects = cfg["sources"].get("only_phi_projects", True)
         self._public_dirs: dict[str, bool] = {}
         self._phi_under: dict[str, bool] = {}
-        self._tree: dict[tuple[str, bool], tuple[list[str], bool]] = {}  # directory walks (_contains_project_sensitive)
+        self._tree: dict[tuple[str, bool | None], tuple[list[str], bool]] = {}  # directory walks (_contains_project_sensitive)
         self._found: dict[str, list[str]] = {}  # directory → sensitive directories found below it by the walk
         self._oversized: set[str] = set()  # directories whose tree was too large to walk
         self._text = ""  # current Bash command (_touches)
@@ -1384,6 +1415,56 @@ class Gate:
                         following.append(path)
             level = following
         return found, False
+
+    def _follow_links_reach(self, p: str) -> tuple[list[str], bool]:
+        """A reader that follows symbolic links walks the tree under the directory `p` through them: the links it passes
+        (and the directories they lead into) that end in a sensitive or protected place, or in a directory containing one. The walk is
+        breadth first on real paths (a cycle of links is visited once), TREE_DEPTH deep, within TREE_BUDGET directories —
+        a larger tree cannot be checked (the second value: too large)."""
+        key = (p, None)
+        if key in self._tree:
+            return self._tree[key]
+        bad = [k for k in self.sensitive if os.path.lexists(k)]
+        n = self.sensitive_name
+        found: list[str] = []
+        seen = {os.path.realpath(p)}
+        level = [p]
+        visited = 0
+        too_large = False
+
+        def leads_out(real: str) -> bool:
+            return (_inside(real, [*self.sensitive, *self.protected]) or _ancestor(real, [*bad, *self.protected])
+                    or (n and os.path.basename(real) == n) or self._in_project_sensitive(real, real))
+
+        for depth in range(TREE_DEPTH + 1):
+            following: list[str] = []
+            for directory in level:
+                visited += 1
+                if visited > TREE_BUDGET:
+                    too_large = True
+                    break
+                try:
+                    with os.scandir(directory) as entries:
+                        listed = list(entries)
+                except OSError:
+                    continue
+                for e in listed:
+                    link = e.is_symlink()
+                    real = os.path.realpath(e.path) if link or e.name == n else e.path
+                    if (link or e.name == n) and leads_out(real):
+                        found.append(e.path)
+                        continue
+                    if e.name in TREE_SKIP or depth >= TREE_DEPTH or not (link or e.is_dir(follow_symlinks=False)):
+                        continue
+                    real = real if link else os.path.realpath(e.path)
+                    if os.path.isdir(real) and real not in seen:
+                        seen.add(real)
+                        following.append(e.path)
+            if too_large:
+                break
+            level = following
+        self._tree[key] = (found, too_large)
+        return self._tree[key]
 
     def path_kind(
         self, s: str, *, ancestor: bool = False, content: bool = True, searching: bool = False, protected: bool = True
@@ -2185,6 +2266,63 @@ class Gate:
     # --- Bash -----------------------------------------------------------------------------------
 
     @staticmethod
+    def _ansi_c_end(text: str, start: int) -> int | None:
+        """Index of the quote that closes a `$'…'` string whose body starts at `start` (a backslash escapes the next character)."""
+        i = start
+        while i < len(text):
+            if text[i] == "\\":
+                i += 2
+            elif text[i] == "'":
+                return i
+            else:
+                i += 1
+        return None
+
+    @staticmethod
+    def _ansi_c_decode(body: str) -> str | None:
+        """The text the shell makes of the body of `$'…'` (ANSI-C quoting); None when it cannot be told. A NUL ends the string."""
+        simple = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+                  "\\": "\\", "'": "'", '"': '"', "?": "?"}
+        out, i = [], 0
+        while i < len(body):
+            z = body[i]
+            if z != "\\":
+                out.append(z)
+                i += 1
+                continue
+            if i + 1 >= len(body):
+                return None
+            n = body[i + 1]
+            if n in simple:
+                out.append(simple[n])
+                i += 2
+            elif n in "01234567":
+                m = re.match(r"[0-7]{1,3}", body[i + 1 :])
+                out.append(chr(int(m.group(0), 8) & 0xFF))
+                i += 1 + len(m.group(0))
+            elif n in "xuU":
+                m = re.match(r"[0-9a-fA-F]{1,%d}" % {"x": 2, "u": 4, "U": 8}[n], body[i + 2 :])
+                if not m:  # `\x` without digits stays as it is
+                    out.append(z + n)
+                    i += 2
+                    continue
+                code = int(m.group(0), 16)
+                if n != "x" and code > 0x10FFFF:
+                    return None
+                out.append(chr(code))
+                i += 2 + len(m.group(0))
+            elif n == "c" and i + 2 < len(body):
+                out.append(chr(ord(body[i + 2]) & 0x1F) if body[i + 2] != "?" else "\x7f")
+                i += 3
+            else:  # an unknown sequence keeps its backslash, as in bash
+                out.append(z + n)
+                i += 2
+            if out[-1] == "\x00":
+                out.pop()
+                break
+        return "".join(out)
+
+    @staticmethod
     def _tokens(command: str) -> list[str] | None:
         # an unquoted newline separates commands like `;` (issue #21): shlex would treat it as blank space, and
         # `echo x<newline>cat <dir>/a.txt` would look like one `echo` stage. It becomes the token "\n". A
@@ -2196,6 +2334,17 @@ class Gate:
                 if command[i + 1] != "\n":
                     marked.append(command[i : i + 2])
                 i += 2
+                continue
+            if z == "$" and not quote and command[i + 1 : i + 2] in ("'", '"'):
+                if command[i + 1] == '"':  # $"…" (locale quoting) is a plain double-quoted string
+                    i += 1
+                    continue
+                end = Gate._ansi_c_end(command, i + 2)
+                decoded = Gate._ansi_c_decode(command[i + 2 : end]) if end is not None else None
+                if decoded is None:
+                    return None  # unterminated or a sequence the gate cannot decode: the word cannot be told
+                marked.append("'" + decoded.replace("'", "'\\''") + "'")
+                i = end + 1
                 continue
             if quote:
                 quote = "" if z == quote else quote
@@ -2244,7 +2393,9 @@ class Gate:
         ticks, after = 0, False
         for k, t in enumerate(tokens):
             if not Gate._plain_word(tokens, k):
-                after = bool(t) and not isinstance(t, QuotedToken) and set(t) <= set(")")  # a `)` opens the words after it, an operator ends them
+                # a token that starts with `)` opens the words after it (shlex glues `)` to a redirection: `)>&`, `)&>>`, `)<<<`, `))`);
+                # a redirection operator keeps them open (`\`echo a\`>&2 fl`); any other operator ends them
+                after = bool(t) and not isinstance(t, QuotedToken) and (str(t).startswith(")") or (after and bool(REDIRECT_OPERATOR.fullmatch(t))))
                 continue
             if "`" in str(t):
                 if isinstance(t, QuotedToken):  # "`…`" is a substitution, '`' is not — both may end one: judge the words after it
@@ -2867,6 +3018,18 @@ class Gate:
                 return False
         return True
 
+    def _through_links(self, t: str) -> tuple[str, str] | None:
+        """`t` is a directory a link-following reader walks: a link below it that leads to a sensitive place makes it sensitive."""
+        p = _path(t, self.cwd)
+        if not os.path.isdir(p):
+            return None
+        found, too_large = self._follow_links_reach(p)
+        if too_large:
+            self._oversized.add(p)
+        elif found:
+            self._found[p] = found
+        return ("sensitive", t) if found or too_large else None
+
     def _stage_kinds(
         self, stage: list[str], c: set[int], text: str, literal, verbatim, body: str
     ) -> list[tuple[str, str]]:
@@ -2887,6 +3050,7 @@ class Gate:
             or _recursive_flag(cmd, stage)
             or (FAMILIES.get(cmd) == "grep" and GREP_RECURSE.search(" ".join(stage)) is not None)
         )
+        follows = _follows_links(cmd, stage)
         skip, filters, no_path = self._searcher_args(stage)
         if cmd in LISTING_COMMANDS and stage[0] == cmd and not no_path:
             # `ls -R`, `tree`, `find`, `du -a` without a path list cwd (a redirection — `2 > /dev/null` as the
@@ -2941,6 +3105,8 @@ class Gate:
                 r = self._literal_kind(t, t in verbatim, body, recursion, content=read)
             else:
                 r = self._token_kind(t, recursion, content=read)
+            if not r and i not in c and follows and t and not t.startswith("-"):
+                r = self._through_links(t)
             if not r and i not in c and cmd not in NO_READ_COMMANDS:
                 r = self._pending_write(t)
             if r and i in c and r[0] in ("sensitive", "extension"):

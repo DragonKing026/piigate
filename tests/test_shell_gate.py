@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -3541,6 +3542,128 @@ class TestPlainSubstitutions(Base):
         ):
             with self.subTest(command):
                 self.deny(command)
+
+
+class TestOperatorsGluedToTheEndOfASubstitution(Base):
+    """shlex glues the `)` that ends a substitution to a redirection (`)>&`, `)&>>`, `)<<<`): the words after it are still operands."""
+
+    def test_the_words_after_a_glued_redirection_are_checked(self):
+        (self.work / "fl").symlink_to("../Sensitive-data/people.csv")
+        paths = ("../Sensitive-data/people.csv", "fl", "ln/*", "../S*/p*")
+        for op in (">&2", ">>x", "&>x", "&>>x", ">|x", "<>x", "<<<x", "<&-", ">x", "<<EOF"):
+            for path in paths:
+                for command in (f"cat $(echo a){op} {path}", f"cat <(echo a){op} {path}", f"cat `echo a`{op} {path}"):
+                    with self.subTest(command):
+                        self.assertIsNotNone(self.old().bash(command), command)
+                        for dialect in ("bash", "zsh"):
+                            self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+        for program in ("head", "sed p", "awk 1", "echo", "grep a"):
+            command = f"{program} $(echo a)>&2 fl"
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+        self.assertIsNotNone(self.old().bash("cp $(echo a)>&2 fl x.csv"))
+        for command in ("echo $(date)>&2 hi", "cat $(echo a)>&2 x.csv", 'git commit -m "$(date)" 2>&1'):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+
+
+class TestAnsiCQuoting(Base):
+    """`$'…'` and `$"…"` are words like any other: judged as the path they spell, after the escapes are decoded."""
+
+    def test_the_decoded_word_is_judged(self):
+        (self.work / "fl").symlink_to("../Sensitive-data/people.csv")
+        for command in (
+            "cat $'fl'", "cat $'ln'/people.csv", 'cat $"fl"', "cat $(echo a) $'fl'", "cat $'\\x66l'", "cat $'l\\x6e'/people.csv",
+            "cat $'../Sensitive-data/people.csv'", "cat $'\\146l'", "cat $'\\u0066l'", "cat $'\\U00000066l'", "cat $'f\\x6C'",
+            "cat $'\\q' fl", "cat $'fl' $'x'", 'cat $"ln"/people.csv',
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+        for command in ("cat $'x.csv'", 'cat $"x.csv"', "echo $'a\\nb'", "echo $'it\\'s'", "cat $'x''.csv'"):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+
+    def test_the_decoder(self):
+        decode = gate.Gate._ansi_c_decode
+        self.assertEqual(decode("a\\nb\\x41\\101\\u0041\\'\\\\"), "a\nbAAA'\\")
+        self.assertEqual(decode("\\q\\x"), "\\q\\x")
+        self.assertEqual(decode("a\\0b"), "a")  # a NUL ends the string
+        self.assertEqual(gate.Gate._tokens("cat $'a"), None)
+
+
+class TestLinksFollowedInDepth(Base):
+    """A reader that follows symbolic links while it walks a tree reaches a sensitive directory behind a link that lies deeper down."""
+
+    def setUp(self):
+        super().setUp()
+        (self.work / "deep" / "d2").mkdir(parents=True)
+        (self.work / "deep" / "f.txt").write_text("a\n", encoding="utf-8")
+        (self.work / "deep" / "d2" / "ln2").symlink_to("../../../Sensitive-data")
+        (self.work / "safe" / "d2").mkdir(parents=True)
+        (self.work / "safe" / "f.txt").write_text("a\n", encoding="utf-8")
+        (self.work / "safe" / "d2" / "back").symlink_to("..")  # a cycle of links
+
+    def test_the_following_readers_are_refused(self):
+        for command in (
+            "grep -R x deep", "grep --dereference-recursive x deep", "grep -iR x deep", "rg -L x deep", "rg --follow x deep", "ag -f x deep",
+            "ag --follow x deep", "cp -rL deep /tmp/zz", "cp -R -L deep /tmp/zz", "tar -h -cf /tmp/x.tar deep", "tar chf /tmp/x.tar deep",
+            "tar --dereference -cf /tmp/x.tar deep", "rsync -L deep /tmp/zz/", "rsync --copy-links deep /tmp/zz/", "grep -R x .",
+            "find -L deep -type f | xargs cat", "zip -r /tmp/z.zip deep", "grep -R x deep/",
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_what_does_not_follow_the_links_stays_allowed(self):
+        for command in (
+            "grep -r x deep", "grep -rn x deep", "rg x deep", "ag x deep", "cp -r deep /tmp/zz", "tar cf /tmp/x.tar deep", "ls -R deep",
+            "grep -R x safe", "rg -L x safe", "grep -R x safe/d2", "zip -ry /tmp/z.zip deep", "find deep -name x",
+        ):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_a_tree_too_large_to_walk_is_refused(self):
+        with unittest.mock.patch.object(gate, "TREE_BUDGET", 3):
+            for n in range(5):
+                (self.work / "safe" / f"s{n}").mkdir()
+            self.assertIsNotNone(self.old().bash("grep -R x safe"))
+            self.assertIsNotNone(self.ast("bash").bash("grep -R x safe"))
+
+
+class TestListerFilters(Base):
+    """`$(ls … | head …)`: the bytes of a name are not names — `head -c` is no filter of a list, and a name with `..` is none."""
+
+    def setUp(self):
+        super().setUp()
+        (self.work / "logs").mkdir()
+        (self.work / "logs" / "a.log").write_text("a\n", encoding="utf-8")
+        (self.work / "dots").mkdir()
+        (self.work / "dots" / "..x").write_text("a\n", encoding="utf-8")
+        (self.work / "dots" / "x..").write_text("a\n", encoding="utf-8")
+        (self.work / "dots" / "b.log").write_text("a\n", encoding="utf-8")
+
+    def test_bytes_and_dotdot_names_are_refused(self):
+        for command in (
+            "grep -R x $(ls -A logs | head -c 2)", "grep -R x $(ls logs | tail -c 3)", "grep -R x $(ls logs | head --bytes=2)",
+            "grep -R x $(ls logs | head -c2)", "grep -R x dots/$(ls -A dots | head -1)", "grep -R x $(ls -A dots | head -n 1)",
+            "cat dots/$(ls -A dots | tail -1)",
+        ):
+            with self.subTest(command):
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_the_counts_stay_allowed(self):
+        for command in ("cat logs/$(ls logs | head -1)", "cat logs/$(ls logs | head -n 1)", "cat logs/$(ls logs | tail -n1)", "cat logs/$(ls logs | head -n 2)"):
+            with self.subTest(command):
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNone(self.ast(dialect).bash(command), (command, dialect))
 
 
 def tearDownModule():
