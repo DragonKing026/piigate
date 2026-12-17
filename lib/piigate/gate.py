@@ -2224,17 +2224,7 @@ class Gate:
                 out.append(QuotedToken("\\" + t, q))
             else:
                 out.append(QuotedToken(t, q) if q else ("\n" if t == "\x00" else t))
-        return Gate._operands_into_the_command(out)
-
-    def _words_after_substitution(self, tokens: list[str]) -> bool:
-        """After `_operands_into_the_command`: a plain word still stands after a `)` in a line that has a substitution — the line was
-        too mixed to move it (it would be read as a command of its own, never judged as an operand): fail closed."""
-        if not any(t in ("<(", ">(") or (str(t).endswith("$") and k + 1 < len(tokens) and tokens[k + 1] == "(") for k, t in enumerate(tokens)):
-            return False
-        return any(
-            t and not isinstance(t, QuotedToken) and ")" in t and set(t) <= set(")") and k + 1 < len(tokens) and Gate._plain_word(tokens, k + 1)
-            for k, t in enumerate(tokens)
-        )
+        return out
 
     @staticmethod
     def _plain_word(tokens: list[str], i: int) -> bool:
@@ -2244,57 +2234,42 @@ class Gate:
             return False
         return isinstance(t, QuotedToken) or not re.search(r"[;&|()<>\n\x00]", t)
 
-    @staticmethod
-    def _operands_into_the_command(tokens: list[str]) -> list[str]:
-        """The plain words that follow the closing `)` of a substitution belong to the command that holds it (`cat <(echo a) fl`, `cat
-        $(echo a) fl`): the stage splitter cuts at every parenthesis, so they would stand alone as a command of their own and never be
-        judged as operands. They move in front of the substitution (`cat fl <(echo a)`), which is the same command with the same words."""
-        # Only for a line whose parentheses are all plain, balanced substitutions: a `)` of a `case` pattern, an arithmetic `((`, a subshell, a
-        # glob qualifier would end a substitution too early, and the words of its body would leave it. There nothing moves (as before).
-        opened = sum(1 for k, t in enumerate(tokens) if t in ("<(", ">(") or (str(t).endswith("$") and k + 1 < len(tokens) and tokens[k + 1] == "("))
-        bare = sum(1 for k, t in enumerate(tokens) if t == "(" and not (k and str(tokens[k - 1]).endswith("$")))
-        closed = sum(len(t) for t in tokens if t and not isinstance(t, QuotedToken) and set(t) == {")"})
-        if (
-            not opened or bare or closed != opened
-            or any(not isinstance(t, QuotedToken) and (t in ("case", "esac", "((", "))") or re.search(r";;|\(\(|\)\)", t)) for t in tokens)
-            or any(not isinstance(t, QuotedToken) and t not in ("<(", ">(", "(", "") and set(t) & set("()") and set(t) != {")"} for t in tokens)
-        ):
-            return tokens
-        out: list[str] = []
-        first: list[int | None] = [None]  # per nesting depth: where the first substitution of the current command starts
-        i, n = 0, len(tokens)
-        while i < n:
-            t = tokens[i]
-            if t in ("<(", ">(") or (str(t).endswith("$") and i + 1 < n and tokens[i + 1] == "("):
-                if first[-1] is None:
-                    first[-1] = len(out)
-                first.append(None)
-                out.append(t)
-                if t not in ("<(", ">("):
-                    out.append(tokens[i + 1])
-                    i += 1
-                i += 1
+    def _after_substitution(self, tokens: list[str]) -> list[str]:
+        """The plain words that stand after the end of a substitution (the `)` of `$(…)` / `<(…)` / `>(…)`, a closing backtick, or a quoted
+        word that holds one), up to the next operator. The stage splitter cuts at the parenthesis, so such a word is a command of its own
+        there and no operand check saw it (`cat <(echo a) fl`). The tokens and the stages stay exactly as they are; these words are only
+        judged as paths on top of everything else (`_checked_after_substitution`), so this can add a denial and never remove one."""
+        found: list[str] = []
+        ticks, after = 0, False
+        for k, t in enumerate(tokens):
+            if not Gate._plain_word(tokens, k):
+                after = bool(t) and not isinstance(t, QuotedToken) and set(t) <= set(")")  # a `)` opens the words after it, an operator ends them
                 continue
-            if len(first) > 1 and t and set(t) == {")"} and not isinstance(t, QuotedToken):
-                for _ in range(min(len(t), len(first) - 1)):
-                    first.pop()
-                at = first[-1]
-                out.append(t)
-                i += 1
-                words = []
-                while i < n and Gate._plain_word(tokens, i):
-                    words.append(tokens[i])
-                    i += 1
-                if at is not None:
-                    out[at:at] = words
-                else:
-                    out.extend(words)
+            if "`" in str(t):
+                ticks += str(t).count("`")
+                after = ticks % 2 == 0
                 continue
-            if not Gate._plain_word(tokens, i):
-                first[-1] = None  # an operator ends the command
-            out.append(t)
-            i += 1
-        return out
+            if isinstance(t, QuotedToken) and "$(" in t:
+                after = True
+                continue
+            if after and not ticks % 2:
+                found.append(t)
+        return found
+
+    def _checked_after_substitution(self, command: str, tokens: list[str]) -> str | None:
+        words = self._after_substitution(tokens)
+        if not words:
+            return None
+        cwd = self.cwd
+        try:
+            for directory in dict.fromkeys([cwd, *(d for stage in Gate._stage_dirs(self, command, tokens) for d in stage)]):
+                self.cwd = directory
+                for word in words:
+                    if found := self._token_kind(word, True):
+                        return self._path_reason(found[0], found[1] if len(found) > 1 else word, "Bash")
+        finally:
+            self.cwd = cwd
+        return None
 
     @staticmethod
     def _quoted_words(text: str) -> list[str] | None:
@@ -3430,12 +3405,9 @@ class Gate:
         self._raw = command
         command = self._strip_file_heredocs(command)
         tokens = self._tokens(command)
-        if tokens is not None and (self.sensitive or self.project_sensitive or self.sensitive_name) and self._words_after_substitution(tokens):
-            return Reason(
-                "piigate: command denied — words after a substitution in a line the text gate cannot split (a subshell, `case`, `((` … beside it); "
-                f"split the command or quote it. {HINT}",
-                "cannot-parse",
-            )
+        if tokens is not None and (self.sensitive or self.project_sensitive or self.sensitive_name):
+            if reason := self._checked_after_substitution(command, tokens):
+                return reason
         if reason := self._human_only(command, tokens):
             return reason
         if tokens is not None:  # `watch -n1 'cmd'`, `su -c 'cmd'`…: the operand is shell code, judged like a line of its own

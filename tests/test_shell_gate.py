@@ -3209,19 +3209,48 @@ class TestOperandsAfterASubstitution(Base):
         for command in (  # a line the text gate cannot split: words after a substitution are refused, not left unjudged
             "cat <(echo a) fl ; (true)", "cat <(echo a) fl ; echo $((1))", "cat $(echo a) fl ; case a in a) ;; esac",
             "cat <(echo a) fl ; { true; }", "cat <(echo a) fl ; [[ a = a ]]", "cat <(echo a) fl ; ((i++))", "(true) ; cat <(echo a) fl",
-            "cat $(echo a) fl ; (true)", "cat <(echo a) fl && (true)", "cat <(echo a) x.csv ; (true)", "echo $(date) ; case a in a) echo b;; esac",
+            "cat $(echo a) fl ; (true)", "cat <(echo a) fl && (true)",
         ):
             with self.subTest(command):
                 self.assertIsNotNone(self.old().bash(command), command)
-        for command in ("(cd logs && ls)", "echo $((1+2))", "case $x in a) echo a;; esac", "cat <(echo a) x.csv", "echo $(date) ; echo ok"):
+        for command in (
+            "(cd logs && ls)", "echo $((1+2))", "case $x in a) echo a;; esac", "cat <(echo a) x.csv", "echo $(date) ; echo ok",
+            "cat <(echo a) x.csv ; (true)", "echo $(date) ; case a in a) echo b;; esac",
+        ):
             with self.subTest(command):
                 self.assertIsNone(self.old().bash(command), command)
         for command in ("cat <(echo a) fl ; (true)", "cat <(echo a) fl ; echo $((1))", "cat $(echo a) fl ; case a in a) ;; esac"):
             for dialect in ("bash", "zsh"):
                 self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
-        for command in ("cat <(echo a) x.csv", "echo $(echo a) fl", "diff <(echo a) <(echo b)"):
+        for command in ("cat <(echo a) x.csv", "diff <(echo a) <(echo b)"):
             with self.subTest(command):
                 self.assertIsNone(self.old().bash(command), command)
+
+
+class TestWordsAroundASubstitutionKeepTheirPlace(Base):
+    """The words of a line keep their order (a file after `$(…)` must not become the pattern or the value of an option); the words after a
+    substitution are only judged as paths on top of that. Every line here is refused by both gates in both dialects."""
+
+    def test_the_file_stays_a_file(self):
+        (self.work / "fl").symlink_to("../Sensitive-data/people.csv")
+        for command in (
+            "grep $(echo a) ../Sensitive-data/people.csv", "grep -r $(echo a) ../Sensitive-data", "grep -m $(echo 1) x fl",
+            "rg $(echo a) fl", "ag $(echo a) fl", "ack $(echo a) fl", "egrep $(echo a) fl", "fgrep $(echo a) fl", "zgrep $(echo a) fl",
+            "rg -g $(echo a) x fl", "tee $(echo a) fl", 'grep "$(echo a)" fl', "grep `echo a` fl", "grep $(echo a) fl",
+            "grep <(echo a) ../Sensitive-data/people.csv", "grep -A $(echo 1) x fl", "rg -t $(echo py) x fl", "tee -a $(echo a) fl",
+            "sed $(echo p) fl", "awk $(echo 1) fl", "head -n $(echo 1) fl", "cat <(echo a) fl", "cat $(echo a) fl",
+            "grep -r x <(echo a) ..", "echo $(case a in a) cat ../Sensitive-data/people.csv;; esac)",
+            "cat <(echo a) fl ; (true)", "cat <(echo a) fl ; echo $((1))", "cat $(echo a) fl ; case a in a) ;; esac",
+            "cat `echo a` fl", 'cat "$(echo a)" fl', "cat <(echo a) fl | wc -l", "cat $(echo a) ../Sensitive-data/people.csv",
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+        for command in ("cat <(echo a) x.csv", "diff <(grep a x.csv) <(grep b x.csv)", "grep $(echo a) x.csv"):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+                self.assertIsNone(self.ast("zsh").bash(command), command)
 
 
 class TestPlainSubstitutions(Base):

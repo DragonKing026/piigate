@@ -343,8 +343,6 @@ class AstGate(gate.Gate):
     def _call_tokens(self, c: shell.Call) -> list[str]:
         use = self._index.get(id(c), 0)
         toks: list[str] = []
-        late: list[str] = []  # the words with a substitution come LAST: the stage splitter cuts at its `)`, and the plain words that
-        # stood after it (`cat <(echo a) fl`) would be a command of their own instead of operands of this one. Nothing is dropped.
         for a in c.assigns:
             value = a.value.text if a.value else ("(" + " ".join(x.text for x in a.array) + ")" if a.array else "")
             toks.append(a.name + ("+=" if a.append else "=") + value)
@@ -352,18 +350,17 @@ class AstGate(gate.Gate):
             if "zsh" in w.kinds and w.text.startswith("(") and w.text.endswith(")") and w.quoting == "none":
                 toks += w.text[1:-1].split()  # zsh `foreach f (a b c)`: a parenthesised word list — each one is a word
             else:
-                (late if {"cmd", "proc"} & w.kinds else toks).extend(self._word_tokens(w, c, use, c.origin))
+                toks += self._word_tokens(w, c, use, c.origin)
         for r in c.redirects:
-            unit = toks if r.target is None or not ({"cmd", "proc"} & r.target.kinds) else late
             if r.fd:
-                unit.append(r.fd)
+                toks.append(r.fd)
             if r.heredoc is not None:
-                unit += ["<<", r.heredoc.delimiter]
+                toks += ["<<", r.heredoc.delimiter]
             else:
-                unit.append(r.op)
+                toks.append(r.op)
                 if r.target is not None:
-                    unit += self._word_tokens(r.target, c, use, c.origin)
-        return toks + late
+                    toks += self._word_tokens(r.target, c, use, c.origin)
+        return toks
 
     @staticmethod
     def _descend(c: shell.Call):
@@ -2028,9 +2025,6 @@ class AstGate(gate.Gate):
             if not known and any(w.expands for w in c.argv):
                 return True
         return False
-
-    def _words_after_substitution(self, tokens: list[str]) -> bool:
-        return False  # the tree gives the operands of every call: `_call_tokens` keeps them with their command
 
     def _tokens(self, command: str) -> list[str] | None:
         if "tree-tokens" in shell.ABLATE:
