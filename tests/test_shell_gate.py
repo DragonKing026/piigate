@@ -3242,6 +3242,8 @@ class TestWordsAroundASubstitutionKeepTheirPlace(Base):
             "grep -r x <(echo a) ..", "echo $(case a in a) cat ../Sensitive-data/people.csv;; esac)",
             "cat <(echo a) fl ; (true)", "cat <(echo a) fl ; echo $((1))", "cat $(echo a) fl ; case a in a) ;; esac",
             "cat `echo a` fl", 'cat "$(echo a)" fl', "cat <(echo a) fl | wc -l", "cat $(echo a) ../Sensitive-data/people.csv",
+            "cat '`' $(echo a) fl", 'cat <(echo a) "`" fl', "cat \\` $(echo a) fl", "echo '`' ; cat $(echo a) fl",
+            'cat "`echo a`" fl', "cat $(echo a) '`' fl",
         ):
             with self.subTest(command):
                 self.assertIsNotNone(self.old().bash(command), command)

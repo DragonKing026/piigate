@@ -2234,11 +2234,12 @@ class Gate:
             return False
         return isinstance(t, QuotedToken) or not re.search(r"[;&|()<>\n\x00]", t)
 
-    def _after_substitution(self, tokens: list[str]) -> list[str]:
+    def _after_substitution(self, tokens: list[str]) -> list[str] | None:
         """The plain words that stand after the end of a substitution (the `)` of `$(…)` / `<(…)` / `>(…)`, a closing backtick, or a quoted
         word that holds one), up to the next operator. The stage splitter cuts at the parenthesis, so such a word is a command of its own
         there and no operand check saw it (`cat <(echo a) fl`). The tokens and the stages stay exactly as they are; these words are only
-        judged as paths on top of everything else (`_checked_after_substitution`), so this can add a denial and never remove one."""
+        judged as paths on top of everything else (`_checked_after_substitution`), so this can add a denial and never remove one. None: an odd
+        number of unquoted backticks (an escaped backtick looks the same after shlex) — the words after cannot be told apart, refused."""
         found: list[str] = []
         ticks, after = 0, False
         for k, t in enumerate(tokens):
@@ -2246,18 +2247,24 @@ class Gate:
                 after = bool(t) and not isinstance(t, QuotedToken) and set(t) <= set(")")  # a `)` opens the words after it, an operator ends them
                 continue
             if "`" in str(t):
-                ticks += str(t).count("`")
-                after = ticks % 2 == 0
+                if isinstance(t, QuotedToken):  # "`…`" is a substitution, '`' is not — both may end one: judge the words after it
+                    after = True
+                else:  # shlex drops the escape of \` — an odd count at the end is refused (`_checked_after_substitution`)
+                    ticks += str(t).count("`")
+                    after = ticks % 2 == 0
                 continue
             if isinstance(t, QuotedToken) and "$(" in t:
                 after = True
                 continue
             if after and not ticks % 2:
                 found.append(t)
-        return found
+        return None if ticks % 2 else found
 
-    def _checked_after_substitution(self, command: str, tokens: list[str]) -> str | None:
+    def _checked_after_substitution(self, command: str, tokens: list[str]) -> Reason | str | None:
         words = self._after_substitution(tokens)
+        if words is None:
+            return Reason("piigate: command denied — an odd number of backticks in a line with a substitution: the gate cannot tell which "
+                          f"words follow it; split the command. {HINT}", "cannot-parse")
         if not words:
             return None
         cwd = self.cwd
