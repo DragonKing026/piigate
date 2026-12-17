@@ -3817,11 +3817,50 @@ class TestDollarQuotesInText(Base):
             with self.subTest(command):
                 self.assertIsNotNone(self.old().bash(command), command)
 
+    def test_quote_state_cannot_hide_the_word(self):
+        # an apostrophe in a comment or a heredoc body, a quote nested in `$(…)`, a backslash in single quotes
+        for command in (
+            'ls # it\'s\ncat $"x"', "cat <<EOF\nit's\nEOF\ncat ln$'\\x'/people.csv", 'ls # it\'s\ncat $"x" # \'',
+            'cat "$(cat $"x")"', "cat '\\'$\"x\"",
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+
+    def test_regex_anchors_pass(self):
+        for command in ("grep 'foo$' x.csv", 'grep "error$" x.csv', 'echo \\$"x"', "sed -n '/a$/p' x.csv"):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+
     def test_tree_gate_refuses_code(self):
         for command in ('echo $((1<<2))\ncat $"x"', "echo $((1<<2))\ncat ln$'\\x'/people.csv", '((y=1<<2))\ncat $"x"', 'cat $"x"'):
             for dialect in ("bash", "zsh"):
                 with self.subTest(command, dialect=dialect):
                     self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+
+
+class TestCommentsHideNothing(Base):
+    """An apostrophe in a comment is no quote to the shell; the text gate judges the line also without its comments."""
+
+    def test_after_a_comment(self):
+        (self.work / "fl").symlink_to("../Sensitive-data/people.csv")
+        for command in (
+            "echo hi # it's\ncat fl", "echo hi # it's\ncat ../Sensitive-data/people.csv", "echo hi # it's\ncat ${x:-fl}",
+            'git commit -m "x" # it\'s\ncat fl', 'echo "a" # "\ncat fl', "ls #'\ncat ln/people.csv",
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_plain_comments_pass(self):
+        for command in ("ls # it's fine", "echo a#b", "echo ${#x}", "git status # check\nls", "echo '#' x.csv", 'echo "# it\'s"'):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+
+    def test_the_second_reading(self):
+        strip = gate.Gate._without_comments
+        self.assertEqual(strip("a # it's\nb"), "a \nb")
+        self.assertEqual(strip("echo '#' \"#\" a#b ${#x} \\# $'#'"), "echo '#' \"#\" a#b ${#x} \\# $'#'")
 
 
 def tearDownModule():

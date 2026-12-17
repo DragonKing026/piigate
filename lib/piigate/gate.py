@@ -2448,8 +2448,10 @@ class Gate:
 
     @staticmethod
     def _dollar_quotes(command: str) -> list[tuple[str, str]]:
-        """Every unquoted `$"` (`("locale", "")`) and `$'…'` (`("ansi", body)`) of the line — heredoc bodies and comments
-        included: telling them apart from text would be a guess (`$((1<<2))` is no heredoc), so the scan fails closed."""
+        """Every unquoted `$"` (`("locale", "")`) and `$'…'` (`("ansi", body)`) of the line. Quotes are followed, so a regex
+        anchor (`grep 'a$'`, `grep "a$"`) is no match. Where the quote state can be wrong — an apostrophe in a comment or a
+        heredoc body (`# it's`) opens a quote the shell never sees, a quote nested in `$(…)` / backticks closes one — the line
+        with `#`, `<<`, `$(` or a backtick is also searched with no quotes followed at all (fails closed)."""
         found: list[tuple[str, str]] = []
         quote, i, n = "", 0, len(command)
         while i < n:
@@ -2459,18 +2461,19 @@ class Gate:
                 continue
             if quote:
                 quote = "" if z == quote else quote
-                i += 1
-                continue
-            if z == "$" and command[i + 1 : i + 2] == '"':
-                found.append(("locale", ""))
-            elif z == "$" and command[i + 1 : i + 2] == "'":
-                end = Gate._ansi_c_end(command, i + 2)
-                found.append(("ansi", command[i + 2 : end] if end is not None else "\\"))  # unterminated: not portable
-                i = n if end is None else end + 1
-                continue
+            elif z == "$" and command[i + 1 : i + 2] in ("'", '"'):
+                break  # found below by the scan that ignores quotes
             elif z in "'\"":
                 quote = z
             i += 1
+        if i >= n and not re.search(r"#|<<|\$\(|`", command):
+            return found
+        for m in re.finditer(r"\$(?=[\"'])", command):
+            if command[m.end()] == '"':
+                found.append(("locale", ""))
+            else:
+                end = Gate._ansi_c_end(command, m.end() + 1)
+                found.append(("ansi", command[m.end() + 1 : end] if end is not None else "\\"))  # unterminated: not portable
         return found
 
     @staticmethod
@@ -3703,9 +3706,46 @@ class Gate:
             return False
         return self._marker_only_dir(m.group(1), missing_ok=not files) is not None
 
+    @staticmethod
+    def _without_comments(command: str) -> str:
+        """The line with its comments (`#` at the start of a word, outside quotes, to the end of the line) removed. Only a
+        second reading: an apostrophe in a comment (`# it's`) is no quote to the shell, but the gate would take it for one."""
+        out: list[str] = []
+        quote, i, n = "", 0, len(command)
+        while i < n:
+            z = command[i]
+            if z == "\\" and quote != "'":
+                out.append(command[i : i + 2])
+                i += 2
+                continue
+            if not quote and z == "$" and command[i + 1 : i + 2] == "'":
+                end = Gate._ansi_c_end(command, i + 2)
+                end = n - 1 if end is None else end
+                out.append(command[i : end + 1])
+                i = end + 1
+                continue
+            if quote:
+                quote = "" if z == quote else quote
+            elif z in "'\"":
+                quote = z
+            elif z == "#" and (i == 0 or command[i - 1] in " \t\n;&|()<>"):
+                end = command.find("\n", i)
+                i = n if end < 0 else end
+                continue
+            out.append(z)
+            i += 1
+        return "".join(out)
+
     def bash(self, command: str, files: bool = True) -> str | None:
         """None = allow, otherwise the denial reason. files=False (the PostToolUse safety net): data files are not judged
-        again — a file the command created is checked through its output instead."""
+        again — a file the command created is checked through its output instead. A line with a comment is judged twice, as
+        written and without the comments: either denial stands (a quote opened inside a comment must not hide the rest)."""
+        stripped = self._without_comments(command)
+        if stripped != command and (reason := self._bash_line(stripped, files)):
+            return reason
+        return self._bash_line(command, files)
+
+    def _bash_line(self, command: str, files: bool = True) -> str | None:
         if "\x00" in command:
             return Reason("piigate: command denied — a NUL byte in the command", "nul-byte")
         self._raw = command
