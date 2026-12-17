@@ -3176,6 +3176,41 @@ class TestRound9(Base):
                 self.allow(command)
 
 
+class TestOperandsAfterASubstitution(Base):
+    """The words after the closing `)` of a substitution are operands of the command that holds it (the text gate used to cut the stage
+    there, and `fl` stood alone as a command of its own)."""
+
+    def test_the_operands_that_follow_a_substitution_are_checked(self):
+        (self.work / "fl").symlink_to("../Sensitive-data/people.csv")
+        self.assertIsNotNone(self.old().bash("cat fl"))
+        for command in (
+            "cat <(echo a) fl",
+            "cat $(echo a) fl",
+            "cat <(echo a) <(echo b) fl",
+            "cat $(echo a) $(echo b) fl",
+            "head -1 $(echo a) $(echo b) fl",
+            "cat <(echo a) x.csv fl",
+            "cat <(echo $(echo a) b) fl",
+            "cat -n <(echo a) fl",
+            "wc -l <(echo a) fl",
+            "sort <(echo a) fl",
+            "diff <(echo a) fl",
+            "sed -n p <(echo a) fl",
+            "grep -r x <(echo a) ..",
+            "grep -r x <(echo a) ln",
+            "grep -r x $(echo a) ..",
+            "echo ok ; cat <(echo a) fl",
+            "cat <(echo a) fl | wc -l",
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+        for command in ("cat <(echo a) x.csv", "echo $(echo a) fl", "diff <(echo a) <(echo b)"):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+
+
 class TestPlainSubstitutions(Base):
     """Task 380: three narrow cases the gate used to refuse that name no hidden path — `<(…)` as an operand, `$(…)` of a path lister,
     and a remote receiver of `< $f` whose whole output goes through `piigate text` / `table`. Each allowed line is one the old gate allowed

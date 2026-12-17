@@ -360,7 +360,7 @@ class AstGate(gate.Gate):
                 toks.append(r.op)
                 if r.target is not None:
                     toks += self._word_tokens(r.target, c, use, c.origin)
-        return toks
+        return gate.Gate._operands_into_the_command(toks)  # (`cat <(echo a) fl`: `fl` is an operand of `cat`, not a command of its own)
 
     @staticmethod
     def _descend(c: shell.Call):

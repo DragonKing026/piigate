@@ -2224,6 +2224,55 @@ class Gate:
                 out.append(QuotedToken("\\" + t, q))
             else:
                 out.append(QuotedToken(t, q) if q else ("\n" if t == "\x00" else t))
+        return Gate._operands_into_the_command(out)
+
+    @staticmethod
+    def _plain_word(tokens: list[str], i: int) -> bool:
+        """A word that is an operand: not an operator or a redirection, not the start of another substitution."""
+        t = tokens[i]
+        if not t or t in ("<(", ">(") or (str(t).endswith("$") and i + 1 < len(tokens) and tokens[i + 1] == "("):
+            return False
+        return isinstance(t, QuotedToken) or not re.search(r"[;&|()<>\n\x00]", t)
+
+    @staticmethod
+    def _operands_into_the_command(tokens: list[str]) -> list[str]:
+        """The plain words that follow the closing `)` of a substitution belong to the command that holds it (`cat <(echo a) fl`, `cat
+        $(echo a) fl`): the stage splitter cuts at every parenthesis, so they would stand alone as a command of their own and never be
+        judged as operands. They move in front of the substitution (`cat fl <(echo a)`), which is the same command with the same words."""
+        out: list[str] = []
+        first: list[int | None] = [None]  # per nesting depth: where the first substitution of the current command starts
+        i, n = 0, len(tokens)
+        while i < n:
+            t = tokens[i]
+            if t in ("<(", ">(") or (str(t).endswith("$") and i + 1 < n and tokens[i + 1] == "("):
+                if first[-1] is None:
+                    first[-1] = len(out)
+                first.append(None)
+                out.append(t)
+                if t not in ("<(", ">("):
+                    out.append(tokens[i + 1])
+                    i += 1
+                i += 1
+                continue
+            if len(first) > 1 and t and set(t) == {")"} and not isinstance(t, QuotedToken):
+                for _ in range(min(len(t), len(first) - 1)):
+                    first.pop()
+                at = first[-1]
+                out.append(t)
+                i += 1
+                words = []
+                while i < n and Gate._plain_word(tokens, i):
+                    words.append(tokens[i])
+                    i += 1
+                if at is not None:
+                    out[at:at] = words
+                else:
+                    out.extend(words)
+                continue
+            if not Gate._plain_word(tokens, i):
+                first[-1] = None  # an operator ends the command
+            out.append(t)
+            i += 1
         return out
 
     @staticmethod
