@@ -638,6 +638,8 @@ class AstGate(gate.Gate):
                     return "`$(pwd)` in a line that redefines `pwd` or `PWD` (a function, an alias, an assignment)", "substituted-operand"
                 if "zsh-code" in w.kinds:
                     return "a zsh glob qualifier or parameter flag that may run code (`(e…)`, `(+…)`, `(#q…)`, `${(e)x}`)", "zsh-code"
+                if "locale-quote" in w.kinds:
+                    return "`$\"…\"`: bash reads the bare string, zsh a literal `$` before it — two different paths (write it without `$`)", "locale-quote"
                 if "exec" in w.kinds:
                     return "an expansion that runs code (`${x@P}`)", "expansion-runs-code"
                 if glob_rules_changed and "glob" in w.kinds and re.search(r"(?:^|/)\.[^/]*[*?\[]", w.text):

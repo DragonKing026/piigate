@@ -56,7 +56,7 @@ REASON_LABELS = (
     "cd-too-many", "names-passed-on", "built-script", "seeding-file", "too-many-values", "unexpanded-braces",
     "defined-code", "checksum-check", "glob-loop-writes",
     # the syntax-tree gate: cannot read the line / the code it holds
-    "cannot-parse", "code-the-tree-cannot-read", "autoload-fpath", "zsh-code", "expansion-runs-code", "dot-glob-shopt", "coproc",
+    "cannot-parse", "code-the-tree-cannot-read", "autoload-fpath", "zsh-code", "locale-quote", "expansion-runs-code", "dot-glob-shopt", "coproc",
     "print-prompt", "substituted-operand", "internal-error",
     # the syntax-tree gate: text built with an expansion reaches a program that is no known data filter (the rule that refuses it)
     "text-to-shell", "stdin-interpreter", "stdin-receiver", "xargs-program", "env-assign", "receiver-env", "wrapper",

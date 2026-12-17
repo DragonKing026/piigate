@@ -497,7 +497,6 @@ class TestEmptyFields(Base):
             ("cat ''", ["cat", ""]),
             ('cat ""', ["cat", ""]),
             ("cat $''", ["cat", ""]),
-            ('cat $""', ["cat", ""]),
             ("cat '' ''", ["cat", "", ""]),
             ("cat ''x''", ["cat", "x"]),
         ):
@@ -505,6 +504,10 @@ class TestEmptyFields(Base):
                 (call,) = parse(command)
                 self.assertEqual(texts(call), shape)
                 self.assertTrue(all(w.static for w in call.argv))
+        (call,) = parse('cat $""')  # bash: an empty word, zsh: a literal `$` — not known statically
+        self.assertEqual(texts(call), ["cat", ""])
+        self.assertIn("locale-quote", call.argv[1].kinds)
+        self.assertFalse(call.argv[1].static)
 
     def test_empty_word_is_still_quoted(self):
         (call,) = parse("cat ''")

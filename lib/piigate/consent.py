@@ -31,7 +31,7 @@ HARD = frozenset(
 OPAQUE = frozenset(
     {
         "zsh-syntax", "nul-byte", "quotes-unparsed", "built-script", "unexpanded-braces", "defined-code", "cannot-parse",
-        "code-the-tree-cannot-read", "autoload-fpath", "zsh-code", "expansion-runs-code", "dot-glob-shopt", "coproc",
+        "code-the-tree-cannot-read", "autoload-fpath", "zsh-code", "locale-quote", "expansion-runs-code", "dot-glob-shopt", "coproc",
         "print-prompt", "substituted-operand", "text-to-shell", "stdin-interpreter", "xargs-program", "env-assign",
         "receiver-env", "wrapper", "unknown-location", "unknown-receiver", "function", "rebound-names", "filter-options",
         "pager-command", "filter-program", "unfiltered-opaque", "names-passed-on",

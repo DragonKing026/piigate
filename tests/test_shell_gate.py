@@ -3583,7 +3583,7 @@ class TestAnsiCQuoting(Base):
                 self.assertIsNotNone(self.old().bash(command), command)
                 for dialect in ("bash", "zsh"):
                     self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
-        for command in ("cat $'x.csv'", 'cat $"x.csv"', "echo $'a\\nb'", "echo $'it\\'s'", "cat $'x''.csv'"):
+        for command in ("cat $'x.csv'", "echo $'a\\nb'", "echo $'it\\'s'", "cat $'x''.csv'"):
             with self.subTest(command):
                 self.assertIsNone(self.old().bash(command), command)
 
@@ -3593,6 +3593,26 @@ class TestAnsiCQuoting(Base):
         self.assertEqual(decode("\\q\\x"), "\\q\\x")
         self.assertEqual(decode("a\\0b"), "a")  # a NUL ends the string
         self.assertEqual(gate.Gate._tokens("cat $'a"), None)
+
+
+class TestLocaleQuoting(Base):
+    """`$"x"` is the string `x` in bash and `$x` in zsh: two different paths, so the word is refused in both gates."""
+
+    def test_refused_in_both_readings(self):
+        (self.work / "$x").symlink_to("../Sensitive-data/people.csv")  # what zsh opens for `$"x"`
+        (self.work / "fl").symlink_to("../Sensitive-data/people.csv")  # what bash opens for `$"fl"`
+        for command in ('cat $"x"', 'cat fl$"y"', 'cat $"fl"', 'cat $"x.csv"', 'cat $(echo a) $"x"', 'cat \\\\$"x"'):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_quoted_or_escaped_dollar_is_not_locale_quoting(self):
+        for command in ('echo "a$"', "echo '$\"x\"'", 'echo \\$"x"', 'cat x.csv'):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNone(self.ast(dialect).bash(command), (command, dialect))
 
 
 class TestLinksFollowedInDepth(Base):

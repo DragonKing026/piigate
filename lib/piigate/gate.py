@@ -2411,6 +2411,24 @@ class Gate:
                 found.append(t)
         return None if ticks % 2 else found
 
+    @staticmethod
+    def _locale_quoted(command: str) -> bool:
+        """True when the line holds an unquoted `$"`: bash reads `$"x"` as the string `x`, zsh as `$x`."""
+        quote, i = "", 0
+        while i < len(command):
+            z = command[i]
+            if z == "\\" and quote != "'":
+                i += 2
+                continue
+            if quote:
+                quote = "" if z == quote else quote
+            elif z == "$" and command[i + 1 : i + 2] == '"':
+                return True
+            elif z in "'\"":
+                quote = z
+            i += 1
+        return False
+
     def _checked_after_substitution(self, command: str, tokens: list[str]) -> Reason | str | None:
         words = self._after_substitution(tokens)
         if words is None:
@@ -3578,6 +3596,9 @@ class Gate:
         self._raw = command
         command = self._strip_file_heredocs(command)
         tokens = self._tokens(command)
+        if (self.sensitive or self.project_sensitive or self.sensitive_name) and self._locale_quoted(command):
+            return Reason("piigate: command denied — `$\"…\"`: bash reads the bare string, zsh a literal `$` before it, two different "
+                          f"paths; write the word without `$`. {HINT}", "locale-quote")
         if tokens is not None and (self.sensitive or self.project_sensitive or self.sensitive_name):
             if reason := self._checked_after_substitution(command, tokens):
                 return reason

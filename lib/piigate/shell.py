@@ -616,7 +616,7 @@ def _word(node: dict) -> Word:
             parts_all = node.get("Parts") or []
             if (re.search(r"(?<!\\)(?:\\\\)*\$$", raw) and i + 1 < len(parts_all) and parts_all[i + 1].get("Type") == "DblQuoted"
                     and not parts_all[i + 1].get("Dollar")):
-                texts[-1] = _unescape(raw[:-1])  # zsh reads `$"…"` as `$` and a string, bash as locale quoting: the word is judged as the string
+                kinds.add("locale-quote")  # `$"…"` as zsh parses it: a literal `$` and a string in zsh, the bare string in bash
             segs.append(("lit", texts[-1], False))
             if re.search(r"(?<!\\)\(", raw):  # an unescaped `(` inside a word (`\(` is a literal paren: `find \( -name x \)`)
                 # zsh only: a glob qualifier `*(.)` / `*(e:code:)` / `*(+func)` is kept by shfmt as plain text, it has no
@@ -636,6 +636,8 @@ def _word(node: dict) -> Word:
             segs.append(("lit", texts[-1], True))
         elif t == "DblQuoted":
             quoting.add("double")
+            if p.get("Dollar"):
+                kinds.add("locale-quote")  # `$"…"` (shfmt's bash dialect): zsh would read a literal `$` before the string
             for q in p.get("Parts") or []:
                 if _need(q, "Type") == "Lit":
                     texts.append(_unescape_dq(_text(q)))
