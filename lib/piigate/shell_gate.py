@@ -195,6 +195,9 @@ DB_LOAD["mariadb"] = DB_LOAD["mysql"]
 CONTAINER_FLAGS = frozenset({"-T", "-i", "-t", "-it", "-ti", "-iT", "-Ti", "--no-TTY", "--interactive", "--tty"})
 CONTAINER_VALUES = frozenset({"-u", "--user", "-w", "--workdir"})
 COMPOSE_VALUES = frozenset({"-f", "--file", "-p", "--project-name", "--project-directory", "--profile"})
+# `docker exec` options that change nothing but the terminal / user / directory of a program inside the container
+REMOTE_DOCKER_FLAGS = {"-i", "-T", "-t", "-it", "-ti", "-iT", "-Ti", "--interactive", "--no-TTY", "--tty"}
+REMOTE_DOCKER_VALUES = {"-u", "--user", "-w", "--workdir"}
 PYTHON_PLAIN_FLAGS = {"-u", "-B", "-O", "-OO", "-q", "-I", "-s", "-S", "-E"}  # python options that do not run or load code
 # a prefix assignment that is harmless to a program that reads its input as data (`LC_ALL=C sort`); any other (`LESSOPEN=… less`,
 # `PATH=. sort`, `GIT_EDITOR=sh git commit -e`, `LD_PRELOAD=… cat`) lets the environment decide what the program runs: no exception
@@ -1034,6 +1037,275 @@ class AstGate(gate.Gate):
             found.append(w)
         return found
 
+    # ------------------------------------------------------------------------------------------------ substitutions that are no hidden path
+
+    # what a path lister (`$(ls D | tail -1)`, `$(grep -rl x D)`) prints must be names that stay ONE word each and that the shell does not
+    # glob again: a file called `*` or `a ln` is a path nobody can see
+    _PLAIN_NAME = re.compile(r"[\w.@%+=,:-]+")
+    _LISTER_SHORT = {"ls": "1AbcdghiklmnopqrstuvxXZFBU", "grep": "rlLiIvEFGwxHhnsqzU", "rg": "liISsuvwxFHhn"}  # (ls: not -a / -f: they list `..`; -R / -L / -H)
+    _LISTER_LONG = {
+        "grep": ("--files-with-matches", "--files-without-match", "--recursive", "--ignore-case", "--no-messages", "--word-regexp",
+                 "--fixed-strings", "--extended-regexp", "--invert-match", "--include=", "--exclude=", "--exclude-dir="),
+        "rg": ("--files-with-matches", "--ignore-case", "--smart-case", "--fixed-strings", "--word-regexp", "--hidden", "--glob=", "--type=", "--no-config"),
+    }
+    _LISTER_VALUE = {"grep": ("-e", "-m"), "rg": ("-e", "-m", "-g", "-t", "-T")}
+    _FILTER_SHORT = {"grep": "vEFGiwxIa", "sort": "rnufVbdhMs", "uniq": "cdui"}
+    TREE_NAMES_LIMIT = 20000
+
+    def _plain_substitution(self, w: shell.Word, c: shell.Call, p: _Parsed, via_xargs: bool, lister: bool = True) -> bool:
+        """A substitution that is no path nobody can see (so `_substituted_operand` lets it pass; the commands inside are judged like
+        every other stage of the line): a process substitution `<(…)` (the output of an inner pipeline, not a file name), or — only
+        as an operand — `$(…)` / `P$(…)` of a path lister (`_path_lister`)."""
+        if via_xargs:
+            return False
+        if w.kinds == {"proc"} and w.text.startswith("<(") and w.text.endswith(")") and w.text.count("<(") == 1 and ">(" not in w.text:
+            return True
+        return lister and self._path_lister(w, c, p)
+
+    def _word_values(self, w: shell.Word, c: shell.Call) -> list[str] | None:
+        """Every text the word may have where it is, when the gate KNOWS them all (literal, a variable of a known value); else None."""
+        out: list[str] = []
+        for t in self._word_tokens(w, c, self._index.get(id(c), 0), c.origin):
+            if isinstance(t, _TooMany):
+                return None
+            for v in (str(t), *getattr(t, "alts", ())):
+                if re.search(r"[$`]|\(", v):
+                    return None
+                out.append(v)
+        return out
+
+    def _safe_tree(self, base: str, tree: bool, entries: bool) -> bool:
+        """`base` (a real path) is no sensitive directory, nothing under one, holds none; `entries`: and no entry of it (one level) leads
+        to such a path (a link in it); `tree`: the whole tree below it is walked (no links followed, `TREE_NAMES_LIMIT` names at most):
+        no directory of it is sensitive and no name in it needs quoting."""
+        if self.path_kind(base, ancestor=True, content=False) is not None:
+            return False
+        if os.path.isdir(base) and (entries or tree):
+            seen = 0
+            stack = [base]
+            try:
+                while stack:
+                    here = stack.pop()
+                    with os.scandir(here) as it:
+                        for e in it:
+                            seen += 1
+                            if seen > (self.TREE_NAMES_LIMIT if tree else 5000) or not self._PLAIN_NAME.fullmatch(e.name):
+                                return False
+                            if e.is_dir(follow_symlinks=False):
+                                if tree:
+                                    if self.path_kind(e.path, content=False) is not None:
+                                        return False
+                                    stack.append(e.path)
+                                elif self.path_kind(e.path, ancestor=True, content=False) is not None:
+                                    return False
+                            elif entries and here == base and self.path_kind(e.path, ancestor=True, content=False) is not None:
+                                return False  # `ls D` prints it, and the reader follows a link
+                    if not tree:
+                        break
+            except OSError:
+                return False
+        return True
+
+    def _lister_operands(self, w: shell.Word, c: shell.Call) -> list[str] | None:
+        """The real paths of one operand of a lister, in each directory it runs in (globs expanded, at most 200 matches)."""
+        values = self._word_values(w, c)
+        if values is None or not c.cwd_known or not c.cwds or any(k not in ("glob", "param") and not k.startswith("$") for k in w.kinds):
+            return None
+        found: list[str] = []
+        for cwd in sorted(c.cwds):
+            for v in values:
+                if not v or v.startswith("-") or any(not self._PLAIN_NAME.fullmatch(x) for x in v.split("/") if x) and "glob" not in w.kinds:
+                    return None
+                path = v if v.startswith("/") else os.path.join(cwd, v)
+                if "glob" in w.kinds:
+                    import glob as _glob
+
+                    hits = sorted(_glob.glob(path))[:201]
+                    if len(hits) > 200:
+                        return None
+                    found += hits  # (no match: the shell keeps the word, `ls` fails, nothing is printed)
+                else:
+                    found.append(path)
+        for x in found:
+            if any(not self._PLAIN_NAME.fullmatch(part) for part in x.split("/") if part):
+                return None
+        return found
+
+    def _lister_stage(self, name: str, args: list[shell.Word], c: shell.Call, prefix: str) -> bool:
+        """The FIRST stage of `$(…)`: `ls [-flags] [operands]`, `grep -l|-L … [operands]` (not -R), `rg -l …`. Every path it can print
+        lies under the operands that are real, plain, and no sensitive path (nor one that leads to it)."""
+        if not all(a.static or a.kinds <= {"glob", "param"} or any(k.startswith("$") for k in a.kinds) for a in args):
+            return False
+        short = self._LISTER_SHORT[name]
+        longs = self._LISTER_LONG.get(name, ())
+        values = self._LISTER_VALUE.get(name, ())
+        words: list[shell.Word] = []
+        pattern = name == "ls"  # `ls` has no pattern word
+        listing = name == "ls"
+        recursive = False
+        k = 0
+        ended = False
+        while k < len(args):
+            a = args[k]
+            k += 1
+            t = a.text
+            if (t.startswith("-") and len(t) > 1 and not ended) and not (a.static or a.kinds == {"glob"}):
+                return False  # (an option with a variable in it: `--include=$x`; a glob in a value is fine)
+            if ended or not (t.startswith("-") and len(t) > 1):
+                if not pattern and not ended:
+                    if not a.static:
+                        return False
+                    pattern = True
+                    continue
+                words.append(a)
+                continue
+            if t == "--":
+                ended = True
+                continue
+            if t.startswith("--"):
+                if not (t == "--no-config" and name == "rg" and k == 1) and not any(t == lo or (lo.endswith("=") and t.startswith(lo)) for lo in longs):
+                    return False
+                listing = listing or t in ("--files-with-matches", "--files-without-match")
+                recursive = recursive or t == "--recursive"
+                continue
+            if t in values:
+                if k >= len(args) or not args[k].static:
+                    return False
+                pattern = pattern or t == "-e"
+                k += 1
+                continue
+            if not all(ch in short for ch in t[1:]):
+                return False
+            listing = listing or "l" in t[1:] or "L" in t[1:]
+            recursive = recursive or "r" in t[1:] and name == "grep"
+        if not listing or (name != "ls" and not pattern):
+            return False
+        if name == "rg":
+            recursive = True
+            if not words or os.environ.get("RIPGREP_CONFIG_PATH"):
+                return False  # `rg` with no path reads a pipe; its config file may add `--follow`
+        if name == "grep" and not words and not recursive:
+            return False  # reads stdin
+        if prefix and (name != "ls" or any("glob" in a.kinds for a in words)):
+            return False
+        operands: list[str] = []
+        for a in words:
+            got = self._lister_operands(a, c)
+            if got is None:
+                return False
+            operands += got
+        if not words:
+            if not c.cwd_known or not c.cwds:
+                return False
+            operands = sorted(c.cwds)
+        for path in operands:
+            real = os.path.realpath(path)
+            if name == "ls":
+                if not self._safe_tree(real, False, True) or (prefix and not os.path.isdir(real)):
+                    return False
+            elif name == "grep" and not recursive:
+                if os.path.isdir(real) or not self._safe_tree(real, False, False):
+                    return False
+            else:  # `grep -r`, `rg`: the tree below, links are not followed (`-R` / `-L` are not accepted above)
+                if not self._safe_tree(real, True, False):
+                    return False
+        return True
+
+    def _filter_stage(self, name: str, args: list[shell.Word]) -> bool:
+        """A later stage of `$(…)`: `head` / `tail` with a number, `grep` with a literal pattern, `sort`, `uniq` — filters of the list
+        of names, with no file operand and no option that writes or runs a program."""
+        if not all(a.static for a in args):
+            return False
+        t = [a.text for a in args]
+        if name in ("head", "tail"):
+            k = 0
+            while k < len(t):
+                if re.fullmatch(r"-\d+|-n\d+|-n[+-]?\d+", t[k]) or t[k] == "-q":
+                    k += 1
+                elif t[k] in ("-n", "-c") and k + 1 < len(t) and re.fullmatch(r"[+-]?\d+", t[k + 1]):
+                    k += 2
+                else:
+                    return False
+            return True
+        if name in ("sort", "uniq"):
+            return all(re.fullmatch(r"-[%s]+" % self._FILTER_SHORT[name], x) for x in t)
+        if name == "grep":
+            have = 0
+            k = 0
+            while k < len(t):
+                if t[k] == "-e" and k + 1 < len(t):
+                    have += 1
+                    k += 2
+                elif re.fullmatch(r"-[%s]+" % self._FILTER_SHORT["grep"], t[k]):
+                    k += 1
+                elif t[k] == "--":
+                    have += 0
+                    k += 1
+                else:
+                    have += 1  # the pattern; a second word would be a file
+                    k += 1
+            return have == 1
+        return False
+
+    def _path_lister(self, w: shell.Word, c: shell.Call, p: _Parsed) -> bool:
+        """`$(ls D | tail -1)`, `$(grep -rl x D | head -3)`, `P/$(ls P | tail -1)`: a path nobody could read on the line, but one the gate
+        can bound — the names a lister of paths prints, each under an operand of the lister, and the later stages only drop or
+        sort lines. The words of the operand are literal (or a variable of a known value), and every operand is a real path that is
+        no sensitive directory, nothing under one, none that contains one, and (for `ls`) has no link in it that leads to one."""
+        if w.kinds != {"cmd"} or "(" == w.text[:1]:
+            return False
+        text = w.text
+        if text.count("$(") == 1 and "`" not in text and "$((" not in text and text.endswith(")"):
+            prefix = text[: text.index("$(")]
+        elif text.count("`") == 2 and "$(" not in text and text.endswith("`"):
+            prefix = text[: text.index("`")]
+        else:
+            return False
+        if prefix and not re.fullmatch(r"[\w.@%+=,:/-]*/", prefix):
+            return False  # (a prefix is a directory path of plain names: no variable, glob, `~`, or a half name)
+        if any(x.kinds & {"cmd", "proc"} for x in c.argv if x is not w) or any(
+            r.target is not None and r.target.kinds & {"cmd", "proc"} for r in c.redirects
+        ):
+            return False  # (the calls of the other substitutions would be mixed with this one's)
+        subs = [s for s in c.substitutions if s.origin in ("$(", "`")]
+        if not subs or shell.may_define_code(p.calls) or self._receiver_environment_changed(p):
+            return False
+        groups: dict = {}
+        for s in subs:
+            if len(s.pipes) > 1 or s.background or s.assigns or s.substitutions or s.pipe_to_shell or s.piped_stderr:
+                return False
+            if any(
+                not (r.op == ">" and r.fd == "2" and r.target is not None and r.target.static and r.target.text == "/dev/null")
+                or r.heredoc is not None
+                for r in s.redirects
+            ):
+                return False
+            groups.setdefault(s.pipes[0][0] if s.pipes else ("single", id(s)), []).append(s)
+        for calls in groups.values():
+            calls.sort(key=lambda x: x.pipes[0][1] if x.pipes else 0)
+            if [x.pipes[0][1] for x in calls if x.pipes] not in ([], list(range(len(calls)))):
+                return False
+            for n, s in enumerate(calls):
+                words = shell._effective(s.argv)
+                if len(words) != len(s.argv) or not words or not words[0].static or words[0].text != os.path.basename(words[0].text):
+                    return False  # (no wrapper, no path: `command ls`, `/tmp/x/ls`)
+                name = words[0].text
+                if name in p.functions:
+                    return False
+                if n == 0:
+                    if name not in self._LISTER_SHORT or not self._lister_stage(name, words[1:], s, prefix):
+                        return False
+                elif not self._filter_stage(name, words[1:]):
+                    return False
+        if prefix:  # the names are looked up under the prefix, which may be another directory than the one listed
+            if not c.cwd_known or not c.cwds:
+                return False
+            for cwd in sorted(c.cwds):
+                base = os.path.realpath(prefix if prefix.startswith("/") else os.path.join(cwd, prefix))
+                if not self._safe_tree(base, False, True):
+                    return False
+        return True
+
     def _substituted_operand(self, p: _Parsed | None) -> str | None:
         """A word with `$(…)` / backticks / `<(…)` that is a file operand of a command that reads files, or the list of names
         given to `xargs <reader>` from a pipe fed by such a word, names a path nobody can see: with a sensitive source it is
@@ -1055,12 +1327,21 @@ class AstGate(gate.Gate):
             stdin_words = [r.target for r in c.redirects if r.op in ("<", "<<<") and r.target is not None]
             hit = None
             if name in READERS:
-                hit = next((w for w in self._reader_operands(name, words[1:]) if self._expands_command(w)), None)
+                hit = next(
+                    (w for w in self._reader_operands(name, words[1:]) if self._expands_command(w) and not self._plain_substitution(w, c, p, via_xargs)),
+                    None,
+                )
             if hit is None and via_xargs and name in READERS:
                 feeders = [w for j in range(i) if p.calls[j].pipes_out for w in (*p.calls[j].argv, *(r.target for r in p.calls[j].redirects if r.target))]
                 hit = next((w for w in (*feeders, *stdin_words) if self._expands_command(w)), None)
             if hit is None and (name in READERS or not name or self._stdin_file_receiver(c, p, False)) and not via_xargs:
-                hit = next((w for w in stdin_words if self._expands_command(w) and w.text and not w.text.startswith("<<<")), None)
+                hit = next(
+                    (
+                        w for w in stdin_words
+                        if self._expands_command(w) and w.text and not w.text.startswith("<<<") and not self._plain_substitution(w, c, p, False, False)
+                    ),
+                    None,
+                )
             if hit is not None:
                 return Reason(
                     f"piigate: command denied — `{name or 'a command'}` reads files and one of them is named by a command "
@@ -1153,9 +1434,10 @@ class AstGate(gate.Gate):
         option but a plain flag of python), or a local database client with the options of DB_OPTIONS only? A function, an alias, a
         name nobody can read, a name by a path outside the system directories, a wrapper that is not `command` / `nice` / `time` is not."""
         words = shell._effective(c.argv)
+        remote_stderr = self._remote_receiver_stderr(c, p, words)  # `ssh h 'q' < $f 2> err | piigate text`: its own stderr file is no write
         if (
             rebound or not words or not words[0].static or self._prefix_assignment(c) or not self._known_location(words[0].text)
-            or self._receiver_environment_changed(p) or self._line_writes(p)
+            or self._receiver_environment_changed(p) or self._line_writes(p, remote_stderr or ())
         ):
             return False
         if len(words) != len(c.argv) and not {
@@ -1166,6 +1448,8 @@ class AstGate(gate.Gate):
         if name in p.functions:
             return False
         args = words[1:]
+        if remote_stderr is not None:
+            return True
         if name in DB_OPTIONS:
             return self._plain_db_client(DB_OPTIONS[name], args)
         base = re.sub(r"[\d.]+$", "", name)
@@ -1235,6 +1519,73 @@ class AstGate(gate.Gate):
             elif t not in flags and not (t[:2] in short_values and len(t) > 2):  # `-hhost`
                 return False
         return True
+
+    _LOCAL_HOST = re.compile(r"(?:.*@)?(?:localhost|127\..*|0\.0\.0\.0|0|\[?::1?\]?|.*\.localhost)", re.I)
+
+    def _remote_receiver_stderr(self, c: shell.Call, p: _Parsed, words: list[shell.Word]) -> list[shell.Redirect] | None:
+        """`ssh host 'query' < $f` and `docker exec -i container program … < $f` whose WHOLE stdout goes into `piigate text` / `piigate table`
+        (the next stage of the pipe, nothing else in either stage): the file named by a variable is data for a program on the other
+        side, what comes back is filtered (the old gate let these lines pass: it judged `< file` as a read of the path). Returns the
+        redirects of the call that are its stderr to a file (the line's write check skips them), or None when this is not such a call.
+        Narrow on purpose: ssh with a literal host (not a local one) and one literal command word, no option (`-o ProxyCommand=…` runs a
+        local program); `docker exec` / `docker compose exec` with literal words and the plain options of REMOTE_DOCKER_OPTIONS; a
+        single `< word` whose only expansion is a plain variable; stderr only to /dev/null, a literal path, or `&1` (into the pipe)."""
+        if not words or not words[0].static or not c.pipes_out or len(c.pipes) != 1 or c.substitutions or c.origin != "top":
+            return None
+        name = os.path.basename(words[0].text)
+        args = words[1:]
+        if not all(w.static for w in args):
+            return None
+        texts = [w.text for w in args]
+        if name == "ssh":
+            if len(texts) != 2 or texts[0].startswith("-") or not texts[0] or self._LOCAL_HOST.fullmatch(texts[0]) or not texts[1]:
+                return None
+        elif name == "docker":
+            k = 1 if texts[:1] == ["exec"] else 2 if texts[:2] == ["compose", "exec"] else 0
+            if not k:
+                return None
+            i = k
+            while i < len(texts) and texts[i].startswith("-"):
+                if texts[i] in REMOTE_DOCKER_FLAGS:
+                    i += 1
+                elif texts[i] in REMOTE_DOCKER_VALUES and i + 1 < len(texts):
+                    i += 2
+                else:
+                    return None
+            if i >= len(texts) or texts[i] == "--":  # the container, then the program and its words
+                return None
+        else:
+            return None
+        stdin = [r for r in c.redirects if r.op == "<" and not r.inherited]
+        stderr: list[shell.Redirect] = []
+        for r in c.redirects:
+            if r in stdin:
+                continue
+            if r.inherited or r.fd != "2" or r.target is None or not r.target.static:
+                return None
+            if r.op == ">&" and r.target.text == "1":
+                continue
+            if r.op == ">" and r.target.text and not r.target.text.startswith("-"):
+                stderr.append(r)
+                continue
+            return None
+        if len(stdin) != 1 or stdin[0].target is None or stdin[0].target.static or not stdin[0].target.text:
+            return None
+        if any(k != "param" and not k.startswith("$") for k in stdin[0].target.kinds):  # `< $f`, not `< $(…)`, a glob, `~`, a brace
+            return None
+        (pid, stage), = c.pipes
+        same = [x for x in p.calls if (pid, stage) in x.pipes]
+        nxt = [x for x in p.calls if (pid, stage + 1) in x.pipes]
+        if same != [c] or len(nxt) != 1:
+            return None
+        consumer = shell._effective(nxt[0].argv)
+        if (
+            not consumer or not consumer[0].static or os.path.basename(consumer[0].text) != "piigate" or nxt[0].origin != "top"
+            or len(consumer) < 2 or not consumer[1].static or consumer[1].text not in ("text", "table")
+            or self._stdin_refusal(nxt[0], p, shell.may_define_code(p.calls)) is not None
+        ):
+            return None
+        return stderr
 
     def _reads_stdin_as_data(self, c: shell.Call, p: _Parsed, rebound: bool) -> bool:
         """Is `c` a program known to treat what it reads as data and never as code — a program of STDIN_DATA with options that
@@ -1319,7 +1670,7 @@ class AstGate(gate.Gate):
     _WRITERS = {"tee", "cp", "mv", "dd", "install", "ln", "truncate", "rsync", "shuf", "sort", "split", "csplit"}
 
     @classmethod
-    def _line_writes(cls, p: _Parsed) -> bool:
+    def _line_writes(cls, p: _Parsed, ignore: tuple | list = ()) -> bool:
         """Does the line WRITE a file anywhere: a redirection `>` / `>>` / `>|` / `&>` / `<>` (not to /dev), `tee`, `cp`, `mv`, `dd`,
         `install`, `ln`, `sed -i`, `curl -o` / `-O`, `wget -O`…? Then a script that the line names may be the one it writes: no `<`
         exception (#43, review)."""
@@ -1327,6 +1678,7 @@ class AstGate(gate.Gate):
             if any(
                 r.op in (">", ">>", ">|", "&>", "&>>", "<>")
                 and not (r.target is not None and r.target.static and r.target.text.startswith("/dev/"))
+                and not any(r is i for i in ignore)
                 for r in c.redirects
             ):
                 return True
@@ -1435,6 +1787,9 @@ class AstGate(gate.Gate):
         while k < len(args):
             w = args[k]
             k += 1
+            if w.kinds == {"proc"} and w.text.startswith("<(") and w.text.endswith(")") and w.text.count("<(") == 1:
+                operands.append("/dev/fd/0")  # `<(…)` is the name of a pipe: an operand, never an option (and never a program: it is not one)
+                continue
             if not w.static:
                 return None
             t = w.text
