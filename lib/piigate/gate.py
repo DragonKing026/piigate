@@ -2448,11 +2448,10 @@ class Gate:
 
     @staticmethod
     def _dollar_quotes(command: str) -> list[tuple[str, str]]:
-        """Every unquoted `$"` (`("locale", "")`) and `$'…'` (`("ansi", body)`) of the line. Not looked into: the body of a heredoc
-        (a quoted delimiter, or an unquoted one whose body has no substitution) and a comment (`#` at the start of a word)."""
+        """Every unquoted `$"` (`("locale", "")`) and `$'…'` (`("ansi", body)`) of the line — heredoc bodies and comments
+        included: telling them apart from text would be a guess (`$((1<<2))` is no heredoc), so the scan fails closed."""
         found: list[tuple[str, str]] = []
         quote, i, n = "", 0, len(command)
-        pending: list[tuple[str, bool, bool]] = []  # heredocs whose body starts after the next newline: (delimiter, `<<-`, quoted)
         while i < n:
             z = command[i]
             if z == "\\" and quote != "'":
@@ -2461,30 +2460,6 @@ class Gate:
             if quote:
                 quote = "" if z == quote else quote
                 i += 1
-                continue
-            if z == "\n" and pending:
-                i += 1
-                for delimiter, dash, quoted in pending:
-                    start = i
-                    while i < n:
-                        end = command.find("\n", i)
-                        line = command[i : n if end < 0 else end]
-                        if (line.lstrip("\t") if dash else line) == delimiter:
-                            break
-                        i = n if end < 0 else end + 1
-                    body = command[start:i]
-                    if not quoted and re.search(r"\$\(|\$\{|`", body):
-                        found += Gate._dollar_quotes(body)  # an unquoted body runs its substitutions
-                    i = n if i >= n else (command.find("\n", i) + 1 or n)
-                pending = []
-                continue
-            if z == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
-                end = command.find("\n", i)
-                i = n if end < 0 else end
-                continue
-            if z == "<" and (m := HEREDOC.match(command, i)):
-                pending.append((m.group(2), command[i : i + 3] == "<<-", bool(m.group(1))))
-                i = m.end()
                 continue
             if z == "$" and command[i + 1 : i + 2] == '"':
                 found.append(("locale", ""))

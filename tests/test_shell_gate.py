@@ -3804,24 +3804,23 @@ class TestDefaultWords(Base):
                     self.assertIsNone(self.ast(dialect).bash(command), (command, dialect))
 
 
-class TestLocaleQuoteNeedsNoRefusalInText(Base):
-    """`$"…"` in a heredoc body or a comment is text: no refusal; elsewhere it is still refused."""
+class TestDollarQuotesInText(Base):
+    """`$"…"` / `$'…'` in a heredoc body or a comment: the text gate cannot tell text from code without a parser
+    (`$((1<<2))` looks like a heredoc), so it refuses them anywhere; the syntax-tree gate knows the body is text."""
 
-    def test_locale_text_passes(self):
+    def test_text_gate_refuses_anywhere(self):
         for command in (
-            "cat <<'EOF'\ncost $\"5\"\nEOF", "ls # $\"x\"", "cat <<EOF\ncost $\"5\"\nEOF", "cat <<-EOF\n\tcost $\"5\"\n\tEOF", "echo a; # it's $\"x\"\nls",
-            'cat <<"EOF"\n$"x"\nEOF',
-        ):
-            with self.subTest(command):
-                self.assertIsNone(self.old().bash(command), command)
-
-    def test_locale_rest_refused(self):
-        for command in (
-            'cat $"x"', 'cat <<EOF\nx\nEOF\ncat $"x"', "cat <<EOF\n$(cat $\"x\")\nEOF", "echo a#b $\"x\"", "cat <<'EOF'\nx\nEOF\n# c\ncat $\"x\"", "cat <<EOF $\"x\"\nx\nEOF",
+            "cat <<'EOF'\ncost $\"5\"\nEOF", "ls # $\"x\"", "cat <<EOF\ncost $\"5\"\nEOF",
+            'echo $((1<<2))\ncat $"x"', "echo $((1<<2))\ncat ln$'\\x'/people.csv", '((y=1<<2))\ncat $"x"',
+            'cat $"x"', 'cat <<EOF\nx\nEOF\ncat $"x"', "cat <<EOF\n$(cat $\"x\")\nEOF", "echo a#b $\"x\"",
         ):
             with self.subTest(command):
                 self.assertIsNotNone(self.old().bash(command), command)
-                for dialect in ("bash", "zsh"):
+
+    def test_tree_gate_refuses_code(self):
+        for command in ('echo $((1<<2))\ncat $"x"', "echo $((1<<2))\ncat ln$'\\x'/people.csv", '((y=1<<2))\ncat $"x"', 'cat $"x"'):
+            for dialect in ("bash", "zsh"):
+                with self.subTest(command, dialect=dialect):
                     self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
 
 
