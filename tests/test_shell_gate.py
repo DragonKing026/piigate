@@ -3686,6 +3686,145 @@ class TestListerFilters(Base):
                     self.assertIsNone(self.ast(dialect).bash(command), (command, dialect))
 
 
+class TestAnsiCCommonSubset(Base):
+    """`$'…'` is decoded only as far as bash and zsh read it alike; any other escape is refused (`ansi-c-escape`)."""
+
+    def refused(self, command: str) -> None:
+        self.assertIsNotNone(self.old().bash(command), command)
+        for dialect in ("bash", "zsh"):
+            self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_ansi_other_sequences_are_refused(self):
+        for command in (
+            "cat $'ln\\x/zz'", "cat ln$'\\x'/people.csv", "cat $'../Wra\xc5\xbcliwe/people.csv'", "cat $'../Wra\\xc5\\xbcliwe/people.csv'", "cat $'\\u0066l'",
+            "cat $'\\U00000066l'", "cat $'a\\cb'", "cat $'\\C-a'", "cat $'\\M-a'", "cat $'\\N{x}'", "cat $'\\q'", "cat $'\\8'", "cat $'\\0'",
+            "cat $'\\x00'", "cat $'a\\0b'", "cat $'\\200'", "cat $'\\377'", "cat $'ab", "echo ok; cat $'a\\u0062'",
+        ):
+            with self.subTest(command):
+                self.refused(command)
+
+    def test_ansi_common_subset_passes(self):
+        for command in (
+            "echo $'a\\nb'", "cat $'x.csv'", "printf $'%s\\t%s\\n' a b", "echo $'\\a\\b\\e\\E\\f\\r\\t\\v\\\\\\'\\\"\\?'", "cat $'x\\x2ecsv'", "cat $'x\\056csv'",
+            "echo $'\\x7f\\177\\1'", "echo \"$'\\u0066'\"", "echo '$'\"'\\u0066'\"",
+        ):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_ansi_label_needs_a_source(self):
+        for make in (lambda: self.old(), lambda: self.ast("zsh")):
+            quiet = make()
+            quiet.sensitive, quiet.project_sensitive, quiet.sensitive_name = [], [], ""
+            for command in ("echo $'\\u0066l'", "echo ${x:-a b}", "echo ${x:-$(date)}", "grep -R foo s*"):
+                self.assertIsNone(quiet.bash(command), command)
+
+    def test_the_portable_check_agrees_in_both_gates(self):
+        for body in ("a\\nb", "\\x41", "\\101", "\\u0041", "\\x", "\\q", "\\0", "\\x00", "\\200", "\\c", "ż", "\\x80", "\\\\", "\\8", "a\\"):
+            with self.subTest(body):
+                self.assertEqual(gate.Gate._ansi_c_portable(body), shell._ansi_c_portable(body))
+        self.assertTrue(gate.Gate._ansi_c_portable("a\\nb\\x41\\101\\'\\\\"))
+        self.assertFalse(gate.Gate._ansi_c_portable("\\u0041"))
+
+
+class TestLinksFollowedThroughExpansions(Base):
+    """A reader that follows links is given an operand the shell still expands, a tree deeper than the walk, or `node_modules`."""
+
+    def setUp(self):
+        super().setUp()
+        (self.work / "sub").mkdir()
+        (self.work / "sub" / "l2").symlink_to("../../Sensitive-data/people.csv")
+        deep = self.work / "dd" / "a" / "b" / "c" / "d" / "e" / "f"
+        deep.mkdir(parents=True)
+        (deep / "lnk").symlink_to("../../../../../../../../Sensitive-data")
+        (self.work / "p2" / "node_modules" / "p").mkdir(parents=True)
+        (self.work / "p2" / "node_modules" / "p" / "lnk").symlink_to("../../../../../Sensitive-data")
+        (self.work / "src").mkdir()
+        (self.work / "src" / "a.py").write_text("a\n", encoding="utf-8")
+
+    def test_links_refused(self):
+        for command in (
+            "grep -R dummy s*", "grep -R dummy {sub,x.csv}", "grep -R dummy sub{,}", "rg -L dummy s*", "grep -R dummy dd", "grep -R dummy p2",
+            "grep -R dummy s?b", "grep -R dummy [s]ub", "grep -R dummy $D", "grep -R dummy `echo sub`", "grep -R dummy ./{a..c}", "grep -R dummy sub/~x",
+            'grep -R dummy "$D"', "cp -rL s* /tmp/zz",
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_links_allowed(self):
+        for command in ("grep -r dummy s*", "grep -R foo src", "grep -R 'a*' src", "grep -R -e 'a*' src", "rg dummy s*"):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_a_quoted_star_is_no_pattern(self):
+        for command in ("grep -R foo 'src*'", "grep -R foo \"src\""):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+
+    def test_a_big_tree_ends_fast(self):
+        import time
+
+        tree = self.work / "big"
+        for a in range(10):
+            for b in range(10):
+                for c in range(10):
+                    for d in range(10):
+                        (tree / str(a) / str(b) / str(c) / str(d)).mkdir(parents=True)
+        started = time.monotonic()
+        self.assertIsNotNone(self.old().bash("grep -R foo big"))  # deeper than the walk goes: refused, not walked to the end
+        with unittest.mock.patch.object(gate, "TREE_DEPTH", 5):
+            self.assertIsNone(self.old().bash("grep -R foo big"))  # all of it is walked within the budget
+        self.assertLess(time.monotonic() - started, 20)
+
+
+class TestDefaultWords(Base):
+    """`${x:-word}` (and `:=`, `:+`, `:?`, without the colon): the word is judged as a path in the place where the expansion stands."""
+
+    def test_default_refused(self):
+        for command in (
+            'cat "${x:-ln/people.csv}"', "cat ${x:-ln}/people.csv", "cat ${x:+../Sensitive-data/people.csv}", "cat ${x:=ln}/people.csv",
+            "cat ${x:?ln/people.csv}", "cat ${x-ln}/people.csv", "cat ${x=ln}/people.csv", "cat ${x+ln}/people.csv", 'cat "${x:-$(echo a)}"',
+            "cat ${x:-`echo a`}", "cat ${x:-ln/people.csv", "cat ${x:-${y:-ln}}/people.csv", "cat ${x:-}${y:-ln}/people.csv",
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+
+    def test_default_allowed(self):
+        for command in ('echo "${HOME:-/tmp}"', 'cat "${f:-x.csv}"', "cat ${f:-x.csv}", "echo ${x:-a}", "echo '${x:-ln/people.csv}'", 'echo "${x:-$HOME}"', "echo ${#x}"):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNone(self.ast(dialect).bash(command), (command, dialect))
+
+
+class TestLocaleQuoteNeedsNoRefusalInText(Base):
+    """`$"…"` in a heredoc body or a comment is text: no refusal; elsewhere it is still refused."""
+
+    def test_locale_text_passes(self):
+        for command in (
+            "cat <<'EOF'\ncost $\"5\"\nEOF", "ls # $\"x\"", "cat <<EOF\ncost $\"5\"\nEOF", "cat <<-EOF\n\tcost $\"5\"\n\tEOF", "echo a; # it's $\"x\"\nls",
+            'cat <<"EOF"\n$"x"\nEOF',
+        ):
+            with self.subTest(command):
+                self.assertIsNone(self.old().bash(command), command)
+
+    def test_locale_rest_refused(self):
+        for command in (
+            'cat $"x"', 'cat <<EOF\nx\nEOF\ncat $"x"', "cat <<EOF\n$(cat $\"x\")\nEOF", "echo a#b $\"x\"", "cat <<'EOF'\nx\nEOF\n# c\ncat $\"x\"", "cat <<EOF $\"x\"\nx\nEOF",
+        ):
+            with self.subTest(command):
+                self.assertIsNotNone(self.old().bash(command), command)
+                for dialect in ("bash", "zsh"):
+                    self.assertIsNotNone(self.ast(dialect).bash(command), (command, dialect))
+
+
 def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
 

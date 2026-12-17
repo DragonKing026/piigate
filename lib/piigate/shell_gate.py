@@ -632,6 +632,7 @@ class AstGate(gate.Gate):
         if "autoload" in names and fpath:
             return "zsh `autoload` together with `fpath`: the body of the function comes from a file the line does not hold", "autoload-fpath"
         pwd_rebound = self._pwd_rebound(calls)
+        configured = bool(self.sensitive or self.project_sensitive or self.sensitive_name)  # the rules that only add denials need a source
         for c in calls:
             for w in self._words(c):
                 if "pwdsub" in w.kinds and pwd_rebound:
@@ -640,6 +641,10 @@ class AstGate(gate.Gate):
                     return "a zsh glob qualifier or parameter flag that may run code (`(e…)`, `(+…)`, `(#q…)`, `${(e)x}`)", "zsh-code"
                 if "locale-quote" in w.kinds:
                     return "`$\"…\"`: bash reads the bare string, zsh a literal `$` before it — two different paths (write it without `$`)", "locale-quote"
+                if "ansi-c-escape" in w.kinds and configured:
+                    return "`$'…'` with an escape that bash and zsh read differently (`\\u`, `\\x` without digits, `\\c`, a byte of 0x80 or more, a NUL)", "ansi-c-escape"
+                if "default-word" in w.kinds and configured:
+                    return "a `${x:-word}` (or `:=`, `:+`, `:?`) whose word the tree cannot read as a plain text", "cannot-parse"
                 if "exec" in w.kinds:
                     return "an expansion that runs code (`${x@P}`)", "expansion-runs-code"
                 if glob_rules_changed and "glob" in w.kinds and re.search(r"(?:^|/)\.[^/]*[*?\[]", w.text):

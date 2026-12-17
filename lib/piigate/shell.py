@@ -349,6 +349,35 @@ def _ansi_c(raw: str) -> str:
     return _ANSI.sub(one, raw)
 
 
+def _ansi_c_portable(raw: str) -> bool:
+    """The body of a `$'…'` holds only what bash and zsh read the same way: ASCII, `\\a \\b \\e \\E \\f \\n \\r \\t \\v \\\\ \\' \\" \\?`,
+    `\\xH` / `\\xHH` below 0x80, octal below 0o200; no NUL, no `\\u` / `\\U` / `\\c` / `\\C-` / `\\M-` / `\\N`, no unknown sequence."""
+    i = 0
+    while i < len(raw):
+        z = raw[i]
+        if ord(z) >= 0x80 or z == "\x00":
+            return False
+        if z != "\\":
+            i += 1
+            continue
+        n = raw[i + 1 : i + 2]
+        if n and n in "abeEfnrtv\\'\"?":
+            i += 2
+        elif n == "x":
+            m = re.match(r"[0-9a-fA-F]{1,2}", raw[i + 2 :])
+            if not m or not 0 < int(m.group(0), 16) < 0x80:
+                return False
+            i += 2 + len(m.group(0))
+        elif n and n in "01234567":
+            m = re.match(r"[0-7]{1,3}", raw[i + 1 :])
+            if not 0 < int(m.group(0), 8) < 0o200:
+                return False
+            i += 1 + len(m.group(0))
+        else:
+            return False
+    return True
+
+
 # The old, broad test for "may run code": an `e` or a `+` inside the parentheses, or `(#q`, any separator. A word that does not
 # match it is not code (as before). A word that does is refused unless its group is, WHOLE, one of the two forms below — the
 # list of what is allowed, not a reader of the zsh grammar (a reader that skips a part hides what follows it).
@@ -574,6 +603,22 @@ def _is_plain_pwd(p: dict) -> bool:
     )
 
 
+_DEFAULT_OPS = (":-", "-", ":=", "=", ":+", "+", ":?", "?")
+
+
+def _default_word(p: dict, kinds: set[str]) -> str | None:
+    """The word of `${x:-word}` (and `:=`, `:+`, `:?`, the forms without the colon): the shell puts it where the expansion stands, so it is judged
+    as a path there. None when the expansion has no such word; a word that holds a command (not plain text) marks the word `default-word`."""
+    exp = p.get("Exp") or {}
+    if _text(exp, "Op") not in _DEFAULT_OPS or exp.get("Word") is None:
+        return None
+    w = _word(exp["Word"])
+    if w.kinds & {"cmd", "exec", "zsh-code"}:
+        kinds.add("default-word")
+        return None
+    return w.text or None
+
+
 def _expansion_seg(p: dict, kinds: set[str], quoted: bool) -> tuple[str, tuple]:
     """(text, seg) of one expansion part of a word; `kinds` gets what it reads."""
     if _need(p, "Type") == "CmdSubst" and _is_plain_pwd(p):
@@ -595,10 +640,12 @@ def _expansion_seg(p: dict, kinds: set[str], quoted: bool) -> tuple[str, tuple]:
         if p.get("Index") is not None and p.keys() <= _PLAIN_PARAM_KEYS | {"Index"}:
             return text, ("arr", name, quoted, text)  # `${a[@]}`, `${a[0]}`: any element, the index is not trusted (zsh counts from 1)
         if p.get("Index") is None:
-            return text, ("op", name, quoted, text, _param_spec(p))  # `${x/a/b}`, `${x:2}`, `${x%/}`, `${x:-d}`
+            return text, ("op", name, quoted, text, _param_spec(p), _default_word(p, kinds))  # `${x/a/b}`, `${x:2}`, `${x%/}`, `${x:-d}`
     own: set[str] = set()
     text = _expansion_text(p, own)
     kinds |= own
+    if _text(p.get("Exp") or {}, "Op") in _DEFAULT_OPS and (p.get("Exp") or {}).get("Word") is not None:
+        kinds.add("default-word")  # a default word in an expansion with flags / indexes / nesting: not cut out
     return text, ("opaque", text, tuple(sorted(k[1:] for k in own if k.startswith("$"))))
 
 
@@ -632,6 +679,8 @@ def _word(node: dict) -> Word:
                 kinds.add("tilde")
         elif t == "SglQuoted":
             quoting.add("single")
+            if p.get("Dollar") and not _ansi_c_portable(_text(p)):
+                kinds.add("ansi-c-escape")  # an escape that bash and zsh do not read alike (`\\u`, `\\x`, `\\c`, a byte of 0x80 or more, a NUL…)
             texts.append(_ansi_c(_text(p)) if p.get("Dollar") else _text(p))
             segs.append(("lit", texts[-1], True))
         elif t == "DblQuoted":
@@ -979,7 +1028,10 @@ def subst_word(w: Word, lookup, dialect: str = DEFAULT_DIALECT) -> tuple[list[li
     single = len(w.segs) == 1
     literal_glob = any(g[0] == "lit" and not g[2] and _GLOB_CHARS.search(g[1]) for g in w.segs)
     value_glob = pattern_value = False
+    extras: dict[int, str] = {}  # the default word of `${x:-word}`: one more value of the piece, judged in the place where it stands
     for seg in w.segs:
+        if seg[0] == "op" and len(seg) > 5 and seg[5]:
+            extras[len(options)] = seg[5]
         if seg[0] == "lit":
             options.append([seg[1]])
             continue
@@ -1030,6 +1082,8 @@ def subst_word(w: Word, lookup, dialect: str = DEFAULT_DIALECT) -> tuple[list[li
                     value_glob = True  # a name with a star in it, not a pattern
                 else:
                     pattern_value = True  # an element / an item / an unquoted value in bash: a pattern
+    for k, extra in extras.items():
+        options[k] = [*options[k], extra]
     total = 1
     for o in options:
         total *= len(o)

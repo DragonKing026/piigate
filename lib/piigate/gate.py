@@ -1454,12 +1454,17 @@ class Gate:
                     if (link or e.name == n) and leads_out(real):
                         found.append(e.path)
                         continue
-                    if e.name in TREE_SKIP or depth >= TREE_DEPTH or not (link or e.is_dir(follow_symlinks=False)):
-                        continue
+                    if not (link or e.is_dir(follow_symlinks=False)):
+                        continue  # (TREE_SKIP is not skipped: `grep -R` walks `node_modules` and `.git` too)
                     real = real if link else os.path.realpath(e.path)
                     if os.path.isdir(real) and real not in seen:
+                        if depth >= TREE_DEPTH:  # a directory below the depth the walk goes: it stays unseen
+                            too_large = True
+                            break
                         seen.add(real)
                         following.append(e.path)
+                if too_large:
+                    break
             if too_large:
                 break
             level = following
@@ -2412,22 +2417,149 @@ class Gate:
         return None if ticks % 2 else found
 
     @staticmethod
-    def _locale_quoted(command: str) -> bool:
-        """True when the line holds an unquoted `$"`: bash reads `$"x"` as the string `x`, zsh as `$x`."""
-        quote, i = "", 0
-        while i < len(command):
+    def _ansi_c_portable(body: str) -> bool:
+        """The body of a `$'…'` holds only what bash and zsh read the same way: ASCII characters, `\\a \\b \\e \\E \\f \\n \\r \\t \\v \\\\ \\' \\" \\?`,
+        `\\xH` / `\\xHH` below 0x80 and octal `\\nnn` below 0o200 (no NUL). Everything else (`\\u`, `\\U`, `\\c`, `\\C-`, `\\M-`, `\\N`, `\\x`
+        without digits, an unknown `\\q`, `\\8`, a byte of 0x80 or more, a NUL, a character beyond ASCII) is not."""
+        i = 0
+        while i < len(body):
+            z = body[i]
+            if ord(z) >= 0x80:
+                return False
+            if z != "\\":
+                i += 1
+                continue
+            n = body[i + 1 : i + 2]
+            if n and n in "abeEfnrtv\\'\"?":
+                i += 2
+            elif n == "x":
+                m = re.match(r"[0-9a-fA-F]{1,2}", body[i + 2 :])
+                if not m or not 0 < int(m.group(0), 16) < 0x80:
+                    return False
+                i += 2 + len(m.group(0))
+            elif n and n in "01234567":
+                m = re.match(r"[0-7]{1,3}", body[i + 1 :])
+                if not 0 < int(m.group(0), 8) < 0o200:
+                    return False
+                i += 1 + len(m.group(0))
+            else:
+                return False
+        return True
+
+    @staticmethod
+    def _dollar_quotes(command: str) -> list[tuple[str, str]]:
+        """Every unquoted `$"` (`("locale", "")`) and `$'…'` (`("ansi", body)`) of the line. Not looked into: the body of a heredoc
+        (a quoted delimiter, or an unquoted one whose body has no substitution) and a comment (`#` at the start of a word)."""
+        found: list[tuple[str, str]] = []
+        quote, i, n = "", 0, len(command)
+        pending: list[tuple[str, bool, bool]] = []  # heredocs whose body starts after the next newline: (delimiter, `<<-`, quoted)
+        while i < n:
             z = command[i]
             if z == "\\" and quote != "'":
                 i += 2
                 continue
             if quote:
                 quote = "" if z == quote else quote
-            elif z == "$" and command[i + 1 : i + 2] == '"':
-                return True
+                i += 1
+                continue
+            if z == "\n" and pending:
+                i += 1
+                for delimiter, dash, quoted in pending:
+                    start = i
+                    while i < n:
+                        end = command.find("\n", i)
+                        line = command[i : n if end < 0 else end]
+                        if (line.lstrip("\t") if dash else line) == delimiter:
+                            break
+                        i = n if end < 0 else end + 1
+                    body = command[start:i]
+                    if not quoted and re.search(r"\$\(|\$\{|`", body):
+                        found += Gate._dollar_quotes(body)  # an unquoted body runs its substitutions
+                    i = n if i >= n else (command.find("\n", i) + 1 or n)
+                pending = []
+                continue
+            if z == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
+                end = command.find("\n", i)
+                i = n if end < 0 else end
+                continue
+            if z == "<" and (m := HEREDOC.match(command, i)):
+                pending.append((m.group(2), command[i : i + 3] == "<<-", bool(m.group(1))))
+                i = m.end()
+                continue
+            if z == "$" and command[i + 1 : i + 2] == '"':
+                found.append(("locale", ""))
+            elif z == "$" and command[i + 1 : i + 2] == "'":
+                end = Gate._ansi_c_end(command, i + 2)
+                found.append(("ansi", command[i + 2 : end] if end is not None else "\\"))  # unterminated: not portable
+                i = n if end is None else end + 1
+                continue
             elif z in "'\"":
                 quote = z
             i += 1
-        return False
+        return found
+
+    @staticmethod
+    def _locale_quoted(command: str) -> bool:
+        """True when the line holds an unquoted `$"`: bash reads `$"x"` as the string `x`, zsh as `$x`."""
+        return any(kind == "locale" for kind, _ in Gate._dollar_quotes(command))
+
+    @staticmethod
+    def _ansi_c_unportable(command: str) -> bool:
+        """True when the line holds a `$'…'` with an escape that bash and zsh do not read alike (`_ansi_c_portable`)."""
+        return any(kind == "ansi" and not Gate._ansi_c_portable(body) for kind, body in Gate._dollar_quotes(command))
+
+    DEFAULT_EXPANSION = re.compile(r"\$\{(?:[A-Za-z_]\w*|[0-9@*#?$!-])(?::?[-=+?])")
+
+    @staticmethod
+    def _default_words_replaced(command: str) -> str | None:
+        """The line with every `${x:-w}` / `${x:=w}` / `${x:+w}` / `${x:?w}` (and the forms without the colon) outside single quotes replaced by its
+        word `w`, in the place where the expansion stands: what the shell makes of it when `x` has (or has not) a value that makes it use the
+        word. The same line when there is none. None when a word cannot be cut out (a substitution, a quote, a backtick, a nested `${…}` or a
+        missing `}` in it; a plain `$name` stays as it is)."""
+        out, i, n, quote = [], 0, len(command), ""
+        while i < n:
+            z = command[i]
+            if z == "\\" and quote != "'":
+                out.append(command[i : i + 2])
+                i += 2
+                continue
+            if quote:
+                quote = "" if z == quote else quote
+            elif z == "$" and command[i + 1 : i + 2] == "'":
+                end = Gate._ansi_c_end(command, i + 2)
+                end = n - 1 if end is None else end
+                out.append(command[i : end + 1])
+                i = end + 1
+                continue
+            elif z in "'\"":
+                quote = z
+            if quote != "'" and z == "$" and (m := Gate.DEFAULT_EXPANSION.match(command, i)):
+                depth, j = 1, m.end()
+                while j < n and depth:
+                    depth += (command[j] == "{") - (command[j] == "}")
+                    j += 1
+                word = command[m.end() : j - 1]
+                if depth or re.search(r"[$`'\"\\(){}\n]", re.sub(r"\$(?:\w+|\{\w+\})", "", word)):
+                    return None
+                out.append(word)
+                i = j
+                continue
+            out.append(z)
+            i += 1
+        return "".join(out)
+
+    def _checked_default_words(self, command: str, files: bool) -> Reason | None:
+        replaced = self._default_words_replaced(command)
+        if replaced is None:
+            return Reason("piigate: command denied — a `${x:-word}` (or `:=`, `:+`, `:?`) whose word the gate cannot cut out of the line: it "
+                          f"cannot tell which path the word spells; write the word plainly. {HINT}", "cannot-parse")
+        if replaced == command:
+            return None
+        raw, overflow, cwd = self._raw, self._cd_overflow, self.cwd  # the state a judgement of another text must not leave changed
+        try:
+            return Gate.bash(self, replaced, files)
+        finally:
+            self._raw, self._cd_overflow, self.cwd = raw, overflow, cwd
 
     def _checked_after_substitution(self, command: str, tokens: list[str]) -> Reason | str | None:
         words = self._after_substitution(tokens)
@@ -3037,7 +3169,15 @@ class Gate:
         return True
 
     def _through_links(self, t: str) -> tuple[str, str] | None:
-        """`t` is a directory a link-following reader walks: a link below it that leads to a sensitive place makes it sensitive."""
+        """`t` is a directory a link-following reader walks: a link below it that leads to a sensitive place makes it sensitive. An
+        operand the shell may still expand (a glob, braces, `$`, a backtick, a `~` beyond the start) names directories the gate does
+        not see: refused."""
+        quote = getattr(t, "quote", "") if isinstance(t, QuotedToken) else ""
+        if quote != "'" and (self.sensitive or self.project_sensitive or self.sensitive_name) and (
+            (not quote and (re.search(r"[*?\[]", t) or re.search(r"\{[^{}]*(?:,|\.\.)[^{}]*\}", t) or "~" in t[1:]))
+            or re.search(r"[$`]", t)
+        ):
+            return ("sensitive", t)
         p = _path(t, self.cwd)
         if not os.path.isdir(p):
             return None
@@ -3599,8 +3739,14 @@ class Gate:
         if (self.sensitive or self.project_sensitive or self.sensitive_name) and self._locale_quoted(command):
             return Reason("piigate: command denied — `$\"…\"`: bash reads the bare string, zsh a literal `$` before it, two different "
                           f"paths; write the word without `$`. {HINT}", "locale-quote")
+        if (self.sensitive or self.project_sensitive or self.sensitive_name) and self._ansi_c_unportable(command):
+            return Reason("piigate: command denied — a `$'…'` with an escape that bash and zsh read differently (`\\u`, `\\x` without "
+                          "digits, `\\c`, a byte of 0x80 or more, a NUL, an unknown sequence): the gate cannot tell which path it "
+                          f"spells; write the word plainly. {HINT}", "ansi-c-escape")
         if tokens is not None and (self.sensitive or self.project_sensitive or self.sensitive_name):
             if reason := self._checked_after_substitution(command, tokens):
+                return reason
+            if reason := self._checked_default_words(command, files):
                 return reason
         if reason := self._human_only(command, tokens):
             return reason
