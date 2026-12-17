@@ -209,8 +209,8 @@ Without `/etc/piigate/config.json` nothing changes: the user install behaves as 
 the release's `SHA256SUMS`:
 
 ```bash
-git clone --branch v1.1.6 https://github.com/DragonKing026/piigate && cd piigate
-install/system.sh install 1.1.6 <sha256> [<rootwhy-version>] [--documents <dir>]
+git clone --branch v1.1.7 https://github.com/DragonKing026/piigate && cd piigate
+install/system.sh install 1.1.7 <sha256> [<rootwhy-version>] [--documents <dir>]
 ```
 
 Started without root, `system.sh` asks for the password itself: in the system password dialog (polkit, `pkexec`) when
