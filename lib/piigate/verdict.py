@@ -84,6 +84,7 @@ def check_text(t: str, cfg: dict) -> dict[str, int]:
     counter: dict[str, int] = {}
     addresses = [(m.start(), m.end()) for m in URL_RE.finditer(t)]
     own = project.labels(cfg)
+    view = rules.detection_view(t)  # the `n` of an escaped line break is not a letter glued to a number
     for f in rules.detect(t, dates="none", drugs=False) + project.fragments(t, cfg):
         if f.type_ in own:  # project pattern — none of the general rules' exceptions
             counter[f.type_] = counter.get(f.type_, 0) + 1
@@ -96,8 +97,8 @@ def check_text(t: str, cfg: dict) -> dict[str, int]:
             continue
         if f.type_ in NUMERIC and (
             any(s <= f.start and f.end <= k for s, k in addresses)
-            or t[f.start - 1 : f.start].isalpha()
-            or t[f.end : f.end + 1].isalpha()
+            or view[f.start - 1 : f.start].isalpha()
+            or view[f.end : f.end + 1].isalpha()
         ):
             continue
         counter[f.type_] = counter.get(f.type_, 0) + 1

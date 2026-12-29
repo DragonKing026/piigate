@@ -218,9 +218,11 @@ MONTHS = (
 )
 STREET_PREFIXES = r"(?:ul\.|ulica|ulicy|al\.|aleja|alei|aleje|os\.|osiedle|pl\.|plac|placu|skwer|rondo|ul)"
 
+# only a neighbouring digit ends the match: a letter glued to an account number does not hide it (as for cards)
+ACCOUNT_RE = re.compile(r"(?<!\d)(?:PL\s?)?\d{2}(?: ?\d{4}){6}(?!\d)")
 PATTERNS: list[tuple[str, re.Pattern, int]] = [
     ("EMAIL", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), 3),
-    ("ACCOUNT", re.compile(r"\b(?:PL\s?)?\d{2}(?:[ ]?\d{4}){6}\b"), 3),
+    ("ACCOUNT", ACCOUNT_RE, 3),
     ("PRESCRIPTION", re.compile(r"\b\d{22}\b|\b\d{44}\b"), 3),
     (
         "PRESCRIPTION",
@@ -470,7 +472,38 @@ def drop_inside_uuids(text: str, fragments: list[Fragment]) -> list[Fragment]:
     return [f for f in fragments if not any(s <= f.start and f.end <= k for s, k in spans)]
 
 
+_ESCAPED_BLANK_RE = re.compile(r"\\([nrtbf])")
+_ESCAPED_BLANK_NOT_LOWER_RE = re.compile(rf"\\([nrtbf])(?![{LOWER}])")
+_BLANKS = str.maketrans({"\u00a0": " ", "\u2007": " ", "\u202f": " ", "\u2010": "-", "\u2011": "-"})
+
+
+def detection_view(text: str, *, before_lowercase: bool = True) -> str:
+    """The text as the detectors should see it, with the SAME length (offsets are valid in both): the letter of an
+    escaped blank (`\\n`, `\\t`… of a JSON string) is not glued to the word after it, a non-breaking space or hyphen is
+    an ordinary one. `before_lowercase=False` leaves an escape followed by a lowercase letter alone — it may be a path
+    or a login (`DOMAIN\\nowak`). Returns `text` itself when there is nothing to change."""
+    view = text.translate(_BLANKS)
+    if "\\" in view:
+        regex = _ESCAPED_BLANK_RE if before_lowercase else _ESCAPED_BLANK_NOT_LOWER_RE
+        view = regex.sub(lambda m: " \n" if m.group(1) in "nr" else "  ", view)
+    return text if view == text else view
+
+
+def in_both_views(find, text: str) -> list[Fragment]:
+    """`find(text)` plus what it finds only in the detection view: the view adds hits, it never takes one away."""
+    result = find(text)
+    view = detection_view(text)
+    if view is not text:
+        seen = {(f.start, f.end, f.type_) for f in result}
+        result = result + [f for f in find(view) if (f.start, f.end, f.type_) not in seen]
+    return result
+
+
 def detect(text: str, *, dates: str = "all", drugs: bool = True) -> list[Fragment]:
+    return in_both_views(lambda t: _detect(t, dates=dates, drugs=drugs), text)
+
+
+def _detect(text: str, *, dates: str, drugs: bool) -> list[Fragment]:
     result: list[Fragment] = []
     lists = [m.span() for m in NUMBER_LIST_RE.finditer(text) if not PHONE_LABEL_RE.search(text, max(0, m.start() - 24), m.start())]
     list_starts = [a for a, _ in lists]  # the spans are sorted and do not overlap
