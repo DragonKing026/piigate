@@ -1,0 +1,66 @@
+---
+# One-click release, started by the maintainer: Actions -> release -> Run workflow (branch main).
+# Runs the tests, tags the version from plugin.json, computes SHA256SUMS of the tag's source archive
+# (what `install/system.sh install|update` checks) and publishes the GitHub release.
+# Bump the version on main first. Release notes: .github/release-notes/<version>.md, else generated ones.
+name: release
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/test.yml  # zizmor: ignore[self-repository]
+
+  release:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # to create the tag and the release
+    steps:
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Tag, checksum and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="$(jq -r .version .claude-plugin/plugin.json)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::bad version: $version" >&2
+            exit 1
+          fi
+          tag="v$version"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "::error::$tag is already released: bump the version on main first" >&2
+            exit 1
+          fi
+          # A tag left by a failed run is reused only when it points at this very commit.
+          if sha="$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2> /dev/null)"; then
+            if [[ "$sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::$tag already exists on another commit" >&2
+              exit 1
+            fi
+          else
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
+          fi
+          mkdir -p "$RUNNER_TEMP/out"
+          install/release-sums.sh "$version" "$RUNNER_TEMP/out"
+          notes=".github/release-notes/$version.md"
+          if [[ -f "$notes" ]]; then
+            args=(--notes-file "$notes")
+          else
+            args=(--generate-notes)
+          fi
+          gh release create "$tag" "$RUNNER_TEMP/out/SHA256SUMS" --verify-tag --title "$version" "${args[@]}"
