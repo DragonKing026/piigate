@@ -24,7 +24,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-from . import FilterError, config
+from . import FilterError, config, rules
 from .rules import Fragment
 from .schema import probe as _probe
 from .schema import safe_pattern as _safe_tree
@@ -419,9 +419,12 @@ def apply(cfg: dict, cwd: str | list[str | None] | None) -> dict:
 
 
 def fragments(text: str, cfg: dict) -> list[Fragment]:
-    p = cfg.get("project")
-    if not p:
+    if not cfg.get("project"):
         return []
+    return rules.in_both_views(lambda t: _fragments(t, cfg["project"]), text)
+
+
+def _fragments(text: str, p: dict) -> list[Fragment]:
     result = []
     for r, label in p["patterns_re"]:
         for m in r.finditer(text):

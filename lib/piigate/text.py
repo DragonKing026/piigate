@@ -12,6 +12,20 @@ FILENAME_RE = re.compile(
 )
 
 
+UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9A-Fa-f]{4})")
+
+
+def without_unicode_escapes(text: str) -> str:
+    """`\\u0144` of an ASCII-only JSON serializer → `ń`, so that the rules and NER see whole words. ASCII characters
+    (quotes, control characters) and surrogates stay escaped: JSON stays JSON."""
+
+    def letter(m: re.Match) -> str:
+        code = int(m.group(1), 16)
+        return m.group() if code < 0xA0 or 0xD800 <= code <= 0xDFFF else chr(code)
+
+    return UNICODE_ESCAPE_RE.sub(letter, text)
+
+
 def _merge(fragments: list[Fragment], text: str) -> list[Fragment]:
     """Merges overlapping (and adjacent same-type) fragments into one — the type with the highest weight wins."""
     result: list[Fragment] = []
@@ -140,6 +154,9 @@ def filter_text(
     project.require_valid(cfg)
     fragments = rules.detect(text, dates=t.get("dates", "all"), drugs=t.get("drugs", True)) + (extra or [])
     fragments += project.fragments(text, cfg)
+    # from here on the text is read through the detection view (the same offsets): `\\n` of a JSON string is a line break
+    # to the engine and in the values, not the letter `n` glued to a surname or a phone number
+    original, text = text, rules.detection_view(text, before_lowercase=False)
     for m in FILENAME_RE.finditer(text):  # Recepty_Kowalska.xlsx in a mail body / JSON from MCP
         fragments += [
             Fragment(m.start() + s, m.start() + k, "PERSON", 2)
@@ -192,11 +209,11 @@ def filter_text(
             pseudonym_map.pseudonym("PERSON", label, m.group(), number=int(number))
             assigned.append((Fragment(m.start(), m.end(), "PERSON"), p))
 
-    result = text
+    result = original
     counter: dict[str, int] = {}
     for f, p in sorted(assigned, key=lambda x: x[0].start, reverse=True):
         # a hit that spans lines (NER sometimes does) keeps its line breaks: the output has as many lines as the input
-        breaks = "".join(re.findall(r"\r\n|\r|\n", text[f.start : f.end]))
+        breaks = "".join(re.findall(r"\r\n|\r|\n", original[f.start : f.end]))
         result = result[: f.start] + p + breaks + result[f.end :]
         label = p.rsplit("_", 1)[0]
         counter[label] = counter.get(label, 0) + 1
@@ -253,4 +270,4 @@ def summary(counter: dict[str, int]) -> str:
     return f"[piigate: pseudonyms {parts}; originals only in the local map]"
 
 
-__all__ = ["FilterError", "filter_text", "filter_name", "summary", "tokens", "forbidden_words"]
+__all__ = ["FilterError", "filter_text", "without_unicode_escapes", "filter_name", "summary", "tokens", "forbidden_words"]

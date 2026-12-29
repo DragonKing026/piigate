@@ -488,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
                 end="",
             )
         elif arg.command == "text":
-            result, counts = text.filter_text(table._decode(_input(arg.file, cfg)), cfg, source=arg.source)
+            result, counts = text.filter_text(text.without_unicode_escapes(table._decode(_input(arg.file, cfg))), cfg, source=arg.source)
             print(text.summary(counts))
             print(result, end="" if result.endswith("\n") else "\n")
         elif arg.command == "anonymize":

@@ -56,7 +56,7 @@ def set_config(changes: dict | None) -> None:
 set_config(None)
 import fixtures as dt
 import hook as hook_module
-from piigate import FilterError, analysis, anonymization, gate, config, files, table, text, verdict, engines
+from piigate import FilterError, analysis, anonymization, gate, config, files, table, text, verdict, engines, rules
 from piigate.pseudonym_map import PseudonymMap
 
 FILES = dt.write_all(TMP / "sources")
@@ -5958,6 +5958,134 @@ def sensors_mask(value: str) -> tuple[str, int]:
     from piigate import sensors
 
     return sensors.mask(value, CONFIG)
+
+
+class TestDetectionView(unittest.TestCase):
+    """Values next to an escaped line break, a non-breaking space or an HTML entity are found like any other (the offline
+    rules alone: the engine is replaced by one that finds nothing)."""
+
+    ACCOUNT = "PL61109010140000071219812874"  # the example number of the IBAN registry
+    PESEL = "44051401359"
+    VALUES = (
+        "501 502 503", ACCOUNT, "61 1090 1014 0000 0712 1981 2874", "Wiśniewska", "00-950 Testowo", "ul. Testowa 5",
+        "1985-03-14", "526-104-08-28", "ABC123456",
+    )
+
+    def mail(self, body: str) -> str:
+        data = mcp_mail("")
+        data["tool_response"] = [{"type": "text", "text": json.dumps({"id": "1", "body": body}, ensure_ascii=False)}]
+        with unittest.mock.patch.object(engines, "presidio", lambda t, cfg: []):
+            return hook_module.output_filter(data)["hookSpecificOutput"]["updatedToolOutput"][0]["text"]
+
+    def test_view_keeps_the_length(self):
+        for t in ("a\\nb", "a\\\\tB", "\u00a0\u202f\u2011", "C:\\new\\Table", "plain", "\\"):
+            for before_lowercase in (True, False):
+                self.assertEqual(len(rules.detection_view(t, before_lowercase=before_lowercase)), len(t), t)
+        self.assertEqual(rules.detection_view("DOMAIN\\nowak", before_lowercase=False), "DOMAIN\\nowak")
+
+    def test_the_view_only_adds_hits(self):
+        for t in ("C:\\tel. 501502503", "x\\nip: 5261040828", "Jan\u00a0Kowalski\\nAnna", "\\nr karty: AB12345"):
+            found = {(f.start, f.end, f.type_) for f in rules.detect(t)}
+            before = {(f.start, f.end, f.type_) for f in rules._detect(t, dates="all", drugs=True)}
+            self.assertLessEqual(before, found, t)
+
+    def test_mail_values_at_the_start_of_a_line(self):
+        for value in self.VALUES:
+            for blank in ("\n", "\r\n", "\t", "\n\n"):
+                out = self.mail(f"Dane:{blank}{value}{blank}koniec")
+                self.assertNotIn(value, out)
+                self.assertEqual(len(json.loads(out)), 2, out)  # still JSON
+
+    def test_mail_non_breaking_blanks_and_entities(self):
+        for body in ("tel 501\u00a0502\u00a0503.", "501\u2011502\u2011503", "501&nbsp;502&nbsp;503", "501&#160;502&#xA0;503"):
+            self.assertRegex(self.mail(body), r"PHONE_\d", body)
+        self.assertNotIn("niewska", self.mail("Pani Wi&#347;niewska"))
+        self.assertIn("?a=1&copy=2", self.mail("https://example.com/?a=1&copy=2"))  # not an entity
+
+    def test_unicode_escapes_of_json(self):
+        name = {"pacjent": "Bogumiła Wiśniewska", "x": "a\"b\n\U0001f600"}
+        decoded = text.without_unicode_escapes(json.dumps(name))
+        self.assertIn("Bogumiła Wiśniewska", decoded)
+        self.assertEqual(json.loads(decoded), name)
+        with unittest.mock.patch.object(engines, "presidio", lambda t, cfg: []):
+            out = hook_module._consented_output("Bash", {"stdout": json.dumps(name), "stderr": ""}, CONFIG)
+        self.assertNotIn("niewska", json.dumps(out))
+
+    def test_the_engine_gets_the_view(self):
+        seen = []
+        with unittest.mock.patch.object(engines, "presidio", lambda t, cfg: seen.append(t) or []):
+            text.filter_text('{"b": "x\\nTestowa"}', CONFIG)
+        self.assertEqual(seen, ['{"b": "x \nTestowa"}'])
+
+    def test_verdict_after_an_escaped_line_break(self):
+        self.assertIn("PHONE", verdict.check_text("INSERT INTO t VALUES ('Kontakt:\\n501 502 503');", CONFIG))
+
+    def test_sensors_account_next_to_a_letter(self):
+        for t in (f'{{"a": "x\\n{self.ACCOUNT}"}}', f"konto_{self.ACCOUNT}", self.ACCOUNT.replace("PL", "PL\u00a0")):
+            masked, n = sensors_mask(t)
+            self.assertEqual((n, self.ACCOUNT[2:] in masked), (1, False), t)
+        self.assertEqual(sensors_mask(self.ACCOUNT[:-1] + "5")[1], 0)  # wrong checksum
+        self.assertEqual(sensors_mask(self.ACCOUNT + "1")[1], 0)  # a longer number
+
+    def result(self, tool: str, response, tool_input: dict, cfg: dict | None = None):
+        with unittest.mock.patch.object(config, "load", lambda cwd=None: cfg or CONFIG):
+            return hook_module.output_filter({"tool_name": tool, "tool_input": tool_input, "tool_response": response, "cwd": str(TMP)})
+
+    def test_sensors_read_every_text_of_a_result(self):
+        notebook = {
+            "type": "notebook",
+            "file": {"filePath": "/x/a.ipynb", "cells": [
+                {"cellType": "code", "source": f"x = {self.PESEL}", "outputs": [{"output_type": "stream", "text": self.ACCOUNT}]}
+            ]},
+        }
+        for tool, response, tool_input in (
+            ("Read", notebook, {"file_path": "/x/a.ipynb"}),
+            ("Grep", {"mode": "files_with_matches", "filenames": [f"/x/{self.PESEL}.php"], "numFiles": 1}, {"pattern": "x"}),
+            ("Bash", f"x {self.PESEL}", {"command": "true"}),
+        ):
+            out = self.result(tool, response, tool_input)["hookSpecificOutput"]["updatedToolOutput"]
+            shown = json.dumps(out)
+            self.assertIn("hidden by piigate", shown, tool)
+            self.assertNotIn(self.PESEL, shown, tool)
+            self.assertNotIn(self.ACCOUNT, shown, tool)
+            self.assertIs(type(out), type(response))
+        self.assertIsNone(self.result("Read", {"type": "image", "file": {"base64": "AAAA"}}, {"file_path": "/x/a.png"}))
+
+    def test_sensors_in_an_embedded_resource(self):
+        cfg = json.loads(json.dumps(CONFIG))
+        cfg["unfiltered_tools"] = [{"name": "other", "mcp_tools": "^mcp__other__"}]
+        response = [{"type": "resource", "resource": {"uri": "x:/a", "text": f"pesel {self.PESEL}"}}]
+        out = self.result("mcp__other__read", response, {}, cfg)["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertEqual(out, [{"type": "resource", "resource": {"uri": "x:/a", "text": "pesel [PESEL hidden by piigate]"}}])
+
+
+class TestPseudonymMapSafety(unittest.TestCase):
+    def test_a_short_key_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(config, "data_dir", lambda: Path(folder)):
+            PseudonymMap()  # creates the key
+            (Path(folder) / "key").write_bytes(b"")
+            with self.assertRaises(FilterError):
+                PseudonymMap()
+
+    def test_parallel_writers_never_share_a_number(self):
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from piigate.pseudonym_map import PseudonymMap\n"
+            "m = PseudonymMap()\n"
+            "for i in range(40):\n"
+            "    print(m.pseudonym('PERSON', 'PERSON', f'x{sys.argv[2]}-{i}'), m.mail_handle(f'x{sys.argv[2]}-{i}@h.test'))\n"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            running = [
+                subprocess.Popen(
+                    [sys.executable, "-c", code, str(ROOT / "lib"), str(i)],
+                    stdout=subprocess.PIPE, text=True, env={**os.environ, "PIIGATE_DATA_DIR": folder},
+                )
+                for i in range(4)
+            ]
+            names = [w for p in running for w in p.communicate(timeout=120)[0].split()]
+        self.assertEqual(len(names), 4 * 40 * 2)
+        self.assertEqual(len(set(names)), len(names))
 
 
 class TestSqlScripts(unittest.TestCase):

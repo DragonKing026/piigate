@@ -5,6 +5,7 @@ Deny by default: any exception → the gate denies, the filter replaces the outp
 errors are caught here, and hooks/run.sh guards the Python start-up and the time limit.)
 """
 
+import html
 import json
 import re
 import sys
@@ -455,6 +456,21 @@ ENCODED_RUN = re.compile(
 )
 
 
+ENTITY_RE = re.compile(r"&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+
+
+def _without_entities(v):
+    """HTML entities in the strings of a mail result → the characters (an HTML body: `&nbsp;`, `&#347;`), so that the
+    rules and NER see whole words and numbers."""
+    if isinstance(v, str):
+        return ENTITY_RE.sub(lambda m: html.unescape(m.group()), v)
+    if isinstance(v, list):
+        return [_without_entities(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _without_entities(x) for k, x in v.items()}
+    return v
+
+
 def _filtered_mail_block(t: str, cfg: dict, pseudonym_map) -> tuple[str, dict[str, int]]:
     """One mail MCP text block through the filter. A raw RFC 2822 source (the whole block, or a JSON field such as
     `rawSource`) is rendered exactly like `piigate_show` of an .eml: decoded body, attachment list without content.
@@ -477,11 +493,10 @@ def _filtered_mail_block(t: str, cfg: dict, pseudonym_map) -> tuple[str, dict[st
         # (an ASCII-only serializer) hide `Bogumiła` from the rules and NER, and a replacement could cut one in half
         parsed = mail_handles(parsed, pseudonym_map)
     if not raw:
-        if parsed is not None:
-            t = json.dumps(parsed, ensure_ascii=False)
+        t = _without_entities(t) if parsed is None else json.dumps(_without_entities(parsed), ensure_ascii=False)
         return text.filter_text(t, cfg, source="mail", pseudonym_map=pseudonym_map)
     rest = {k: v for k, v in parsed.items() if k not in raw}
-    head, counts = text.filter_text(json.dumps(rest, ensure_ascii=False), cfg, source="mail", pseudonym_map=pseudonym_map)
+    head, counts = text.filter_text(json.dumps(_without_entities(rest), ensure_ascii=False), cfg, source="mail", pseudonym_map=pseudonym_map)
     return head + "\n\n" + "\n".join(show(parsed[k]) for k in raw), counts
 
 
@@ -561,7 +576,7 @@ def _consented_output(tool: str, resp, cfg: dict) -> dict:
     def run(t: str) -> str:
         if not t:
             return t
-        t, counts = text.filter_text(t, cfg, pseudonym_map=pseudonym_map)
+        t, counts = text.filter_text(text.without_unicode_escapes(t), cfg, pseudonym_map=pseudonym_map)
         for k, v in counts.items():
             overall[k] = overall.get(k, 0) + v
         t, n = sensors.mask(t, cfg)
@@ -678,7 +693,11 @@ def output_filter(data: dict):
                 t, k = sensors.mask(str(block.get("text", "")), cfg)
                 n += k
                 blocks.append({"type": "text", "text": t})
-            else:
+            elif isinstance(block, dict) and block.get("type") in ("image", "audio"):
+                blocks.append(block)
+            else:  # an embedded resource, a link, an unknown block: text may sit in any of its fields
+                block, k = sensors.mask_leaves(block, cfg)
+                n += k
                 blocks.append(block)
         if n:
             _log({"hook": "filter", "tool": tool, "decision": "sensors", "count": n})
@@ -721,7 +740,10 @@ def output_filter(data: dict):
                 w["file"]["content"] = new_text
                 _log({"hook": "filter", "tool": tool, "decision": "sensors", "count": n})
                 return _replacement(w)
-        return None
+            return None
+        if resp.get("type") in ("image", "pdf"):
+            return None
+        return _masked_result(tool, resp, cfg)  # a notebook (cells and their outputs), an unknown shape
 
     if tool == "Bash" and isinstance(resp, dict):
         command = inp.get("command", "")
@@ -736,22 +758,18 @@ def output_filter(data: dict):
                 _log({"hook": "filter", "tool": tool, "decision": "personal-content", "pseudonyms": counter})
                 error = f"the output contains personal data ({verdict.describe_counter(counter)}) — use piigate_show / `| piigate text`"
                 return _replacement(error_result("Bash", resp, ERROR_MESSAGE.format(error=error)))
-        w = dict(resp)
-        n = 0
-        for field_name in ("stdout", "stderr"):
-            if isinstance(w.get(field_name), str) and w[field_name]:
-                w[field_name], k = sensors.mask(w[field_name], cfg)
-                n += k
-        if n:
-            _log({"hook": "filter", "tool": tool, "decision": "sensors", "count": n})
-            return _replacement(w)
-        return None
+    return _masked_result(tool, resp, cfg)
 
-    if tool == "Grep" and isinstance(resp, dict) and isinstance(resp.get("content"), str):
-        new_text, n = sensors.mask(resp["content"], cfg)
-        if n:
-            return _replacement(dict(resp, content=new_text))
-    return None
+
+def _masked_result(tool: str, resp, cfg: dict) -> dict | None:
+    """The result with the sensors run over every text in it, or None when they hide nothing."""
+    from piigate import sensors
+
+    masked, n = sensors.mask_leaves(resp, cfg)
+    if not n:
+        return None
+    _log({"hook": "filter", "tool": tool, "decision": "sensors", "count": n})
+    return _replacement(masked)
 
 
 def _location(e: Exception) -> str:
