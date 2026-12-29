@@ -1,5 +1,5 @@
 #!/bin/bash
-# Release helper, run by hand when a version is tagged (there is no CI workflow for it): downloads the tag's source
+# Release helper, run by .github/workflows/release.yml (or by hand) when a version is tagged: downloads the tag's source
 # archive from GitHub, computes its sha256 and writes SHA256SUMS. It does NOT publish: it prints the command.
 set -euo pipefail
 usage() {
