@@ -12,11 +12,13 @@ import os
 import re
 import secrets
 import sqlite3
+import time
 import unicodedata
 from pathlib import Path
 
-from . import config
+from . import FilterError, config
 
+KEY_BYTES = 32
 PSEUDONYM_RE = re.compile(r"\b([A-Z][A-Z_]*[A-Z])_(\d+)\b")
 MAIL_HANDLE = "MAILREF"
 MAIL_HANDLE_RE = re.compile(rf"\b{MAIL_HANDLE}_([0-9]+)\b", re.ASCII)  # ASCII digits only (\d matches ٣ too)
@@ -31,11 +33,20 @@ def _prepare_dir() -> Path:
 
 def _key(folder: Path) -> bytes:
     file = folder / "key"
-    if not file.exists():
+    try:
         fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
         with os.fdopen(fd, "wb") as f:
-            f.write(secrets.token_bytes(32))
-    return file.read_bytes()
+            f.write(secrets.token_bytes(KEY_BYTES))
+    # an empty or short key would make every mask guessable: another process may be writing it right now, so wait a
+    # moment, then refuse
+    for _ in range(20):
+        if len(key := file.read_bytes()) >= KEY_BYTES:
+            return key
+        time.sleep(0.05)
+    raise FilterError("the key of the pseudonym map is damaged (too short) — nothing can be masked with it")
 
 
 def normalize(type_: str, value: str) -> str:
@@ -82,12 +93,17 @@ class PseudonymMap:
         if row:
             return f"{row[0]}_{row[1]}"
         with self._db:
+            # the number is chosen under the write lock: two hooks at once must not give one number to two values
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute("SELECT label, number FROM pseudonyms WHERE digest = ?", (digest,)).fetchone()
+            if row:
+                return f"{row[0]}_{row[1]}"
             if number is None:
                 number = self._db.execute(
                     "SELECT COALESCE(MAX(number), 0) + 1 FROM pseudonyms WHERE label = ?", (label,)
                 ).fetchone()[0]
             self._db.execute(
-                "INSERT OR IGNORE INTO pseudonyms (digest, label, number, original) VALUES (?, ?, ?, ?)",
+                "INSERT INTO pseudonyms (digest, label, number, original) VALUES (?, ?, ?, ?)",
                 (digest, label, number, value),
             )
         return f"{label}_{number}"
@@ -109,6 +125,10 @@ class PseudonymMap:
         if row:
             return f"{MAIL_HANDLE}_{row[0]}"
         with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute("SELECT number FROM mail_handles WHERE digest = ?", (digest,)).fetchone()
+            if row:
+                return f"{MAIL_HANDLE}_{row[0]}"
             number = self._db.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM mail_handles").fetchone()[0]
             self._db.execute("INSERT INTO mail_handles (digest, number, original) VALUES (?, ?, ?)", (digest, number, value))
         return f"{MAIL_HANDLE}_{number}"
